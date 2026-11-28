@@ -1,19 +1,19 @@
 {
-  "version": "0.9.1",
-  "notes": "Nothing hidden in a narrow window, and Discs back.\n\n- **Family facts below the tools:** it opens under the toolbar of the tree, the timeline or the map, so every tool stays in reach while it's open.\n- **The family's name in a narrow window:** beside **In step** it's shortened rather than lost, and pointing at it shows it whole. Below 1024 pixels the top bar's buttons sit a little closer, and a long name for Me is shortened first.\n- **Every family named whole:** the Centre menu is wider, and a long family name goes onto a second line rather than being cut short.\n- **Charts that read clearly:** in Family facts, where there isn't room to name every decade of *Births by decade*, every other one is named; every bar is still there.\n- **Discs back:** under **Married-in families** in the Layout menu, **Discs** again places each married-in family on whole rings of its own, apart from the others, as before 0.9.0. A computer that used it before keeps Fans until you choose Discs again; Settled fans stays retired.\n",
-  "pub_date": "2026-11-21T16:44:31Z",
+  "version": "0.9.2",
+  "notes": "Show everyone shows every ring.\n\n- **Show everyone shows every ring:** **Show everyone**, or **F**, now frames each family's rings and their names as well as everyone's photos: with **Discs**, the topmost married-in family and its name are no longer under the toolbar, and the outermost ring is whole at the foot. The fan chart's outer half-circles and a family tree's rows are framed the same way.\n- **Fans and Discs side by side:** the guide's *Families who married in* shows one family placed both ways.\n",
+  "pub_date": "2026-11-28T11:26:09Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUWEdOcW1sTCtNL2FocmJ0OFR0K2lNTjBrcUl2MVhxQzZ1djlXQ2lrTmJQSWhuWXgwVnVrYVpicmdGU3pwOHUzU29sd1RacjJUSkFBRTVnY2tOUHM1eEdVOXh2dmp2dGdrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODU1NDU3CWZpbGU6QW5jZXNUcmVlXzAuOS4xX2FhcmNoNjQuYXBwLnRhci5negl2ZXJzaW9uOjAuOS4xCndkRHpoMzVNcEsralVrWXUyRXZtZ0w3Mms4SGQxVlFwNDZzVHBPT3pSSTNNQ3RDMUtvQUNoWng2N1A3VEorcWV3Ri83VUNyUlVuQkhEY0ZVbnJhbkJnPT0K",
-      "url": "https://github.com/khilfi/ancestree/releases/download/v0.9.1/AncesTree_0.9.1_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUWEdOcW1sTCtNL1ZDTm9hZlIxUW1uVU1RaWlRYndsdU5FMWlPSC8xaHRXK2g0R3IycS9JbmhtbnZ1dFVmNFRnQ01FYVd3YTV1cFE1Z1dkOVJ2RDQwSXlTNmQyVTRubkFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODY1ODg3CWZpbGU6QW5jZXNUcmVlXzAuOS4yX2FhcmNoNjQuYXBwLnRhci5negl2ZXJzaW9uOjAuOS4yCnBEYkM1Vmp5NVhkZGxlSTczOFlZR2krbjFSczhvdnZiY3NsdUlHNWE1ZkF2RTdES2phLzJzTWxwUFowZGxyL3l5NlF4ZExlMGhSd1lzSUdUMXoxb0FRPT0K",
+      "url": "https://github.com/khilfi/ancestree/releases/download/v0.9.2/AncesTree_0.9.2_aarch64.app.tar.gz"
     },
     "linux-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUWEdOcW1sTCtNL2ViM0tZUHlUbW9UMnVtUmdkajB2TmNmM0g4c0hHY3JNdUo1UzlNWjJFYW16Q1BoUWJoTGIxWWJLQTZsc0UxdGkwMHU4L2pEb0NxVnEvczZaOFJZV2dnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODU1NDU3CWZpbGU6QW5jZXNUcmVlXzAuOS4xX2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC45LjEKZHZkeXRFOGMvb2JCVktyNmZWdGVqQWtMSk9wNHBRNmdQSm9JTjBOKzJLYWl3Z0liMXB2WWU1UFhPbEQxMkNxbmlKRWgwYmxWeDFzbHhzWTU4M2ZYRHc9PQo=",
-      "url": "https://github.com/khilfi/ancestree/releases/download/v0.9.1/AncesTree_0.9.1_amd64.AppImage"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUWEdOcW1sTCtNL1dwdEdyT1VVZkV4S1pEYjg5QXV6b1BNQ1BIMy9oaDExckxKaDB5bmpWc3dEQ1B2YXZRZHliOFVWMHF0SW1aRk1NN3NCWDVZSHo4NS84VzMrVXJYN2djPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODY1ODg4CWZpbGU6QW5jZXNUcmVlXzAuOS4yX2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC45LjIKSTBPQlYxWXUrMHdhNWtsandXM2lMazlnRWVLRi9OVjEzUWZiVmlZUjVkbTVYQWVHNHFndk54c3ZaMlZGYTRna2pOc0VlL1pRdGVqNTFxdlJxV3o3RGc9PQo=",
+      "url": "https://github.com/khilfi/ancestree/releases/download/v0.9.2/AncesTree_0.9.2_amd64.AppImage"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUWEdOcW1sTCtNL1NEcmZ3ak9UeGIvL1YxbWFxUzZPYm1WSGZibFIvZ1R1Q2FQWG0yZGtOMHNNb29qRXl6TTRYak9meHUzT3VMc0J1YzZFTE1icEwwa3FxZWpVeE9NNUE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODU1NDU3CWZpbGU6QW5jZXNUcmVlXzAuOS4xX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjkuMQpObyt3L1hTMzM3c05mOE9oTmZDVGNmckM5NDI2TEc3ZXA1R1dYUCs5bWlCdlNDSUlRV0JycUJUNUpjTDJkN1dJeFlaSzVYTGxqQ1JNd0NrMGRKWGFEZz09Cg==",
-      "url": "https://github.com/khilfi/ancestree/releases/download/v0.9.1/AncesTree_0.9.1_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUWEdOcW1sTCtNL2Rnd0xxVWh6NXZMckVrZ2txU2VxUFE5c0pWeTNLK0VwN0MvUm1xaDFXckVBN3FmaTNna1JrL2h5aHQvNUlBQjJlZFQxN2YyR1lBQ0tGdVB2MEI0VlFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODY1ODg3CWZpbGU6QW5jZXNUcmVlXzAuOS4yX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjkuMgo0WUFIeitVQTdidVptei9DU2NwZmpINzM0cGc0YXVwUW80UmxhNHIvSEJqNHJmSFQ2MThFMVAvSGdIbW9CR2hzMnVVLzlTWHRhdTl3WG9sMmV6RHZBQT09Cg==",
+      "url": "https://github.com/khilfi/ancestree/releases/download/v0.9.2/AncesTree_0.9.2_x64-setup.exe"
     }
   }
 }
