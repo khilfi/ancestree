@@ -33,6 +33,7 @@ import { showError } from "@/lib/notify";
 import { cn } from "@/lib/utils";
 import { DRAWING } from "@/styles/drawing";
 import { AddBeside } from "./AddBeside";
+import { drawingBounds } from "./bounds";
 import { ChildEdge, type ChildEdgeData, PairEdge, SpouseEdge, type SpouseEdgeData } from "./edges";
 import { familyMembers } from "./families";
 import { applyFilter, drawnFrom, NO_FILTER, type TreeView, writeView } from "./filters";
@@ -222,27 +223,41 @@ export function TreeCanvas({
   const { mutate: savePositions } = useSavePositions();
   const {
     fitView,
+    fitBounds,
     zoomIn,
     zoomOut,
     setCenter,
     getZoom,
     getNode,
+    getNodes,
     getViewport,
     setViewport,
     flowToScreenPosition,
   } = useReactFlow();
   const people = useMemo(() => new Map(graph.people.map((person) => [person.id, person])), [graph]);
+  // Everything drawn (D101): the people, each family's rings and what they say, the tray, and
+  // the other layouts' rows and bands. The rings are drawn apart from the people, so React
+  // Flow's own fitting, to its nodes, would leave them past the canvas's edges.
+  const drawing = useMemo(
+    () =>
+      drawingBounds({
+        nodes: flow.nodes,
+        rings: layout.rings,
+        tray: layout.tray,
+        guides: layout.guides,
+      }),
+    [flow.nodes, layout],
+  );
   // Zooming out stops once the whole family fits in a few hundred pixels, however big.
   const minZoom = useMemo(() => {
-    const xs = flow.nodes.map((node) => node.position.x);
-    const ys = flow.nodes.map((node) => node.position.y);
-    const size = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+    const size = drawing ? Math.max(drawing.width, drawing.height) : 0;
     return size > 0 ? Math.min(0.03, 400 / size) : 0.03;
-  }, [flow.nodes]);
+  }, [drawing]);
   // The first view: names that can be read, around the family at the centre on the rings,
   // its oldest generations at the top of a family tree, or whom a chart is drawn from; the whole
-  // family where it can be read so. Only what's on screen is drawn, so 2,000 people open as
-  // quickly as 60. Show everyone, and F, frame the whole family.
+  // family where it can be read so, with its rings where they fit so too (D101). Only what's on
+  // screen is drawn, so 2,000 people open as quickly as 60. Show everyone, and F, frame the whole
+  // family, rings and all.
   const opensAround = useMemo((): Around | null => {
     if (layout.layout === "rings") {
       const middle = layout.middles.get(graph.layout.units[0]?.id ?? "");
@@ -259,11 +274,22 @@ export function TreeCanvas({
     (duration: number) => {
       const size = { width: box.current?.clientWidth ?? 0, height: box.current?.clientHeight ?? 0 };
       // Whoever a filter hides isn't among the nodes.
-      const view = firstView(flow.nodes, opensAround, size);
+      const view = firstView(flow.nodes, opensAround, size, drawing);
       if (view) setCenter(view.centre.x, view.centre.y, { zoom: view.zoom, duration });
     },
-    [flow.nodes, opensAround, setCenter],
+    [flow.nodes, opensAround, drawing, setCenter],
   );
+  // Show everyone, and F: all that's drawn in view, with React Flow's own room around
+  // it, the people where they are now, dragged or not.
+  const showEveryone = useCallback(() => {
+    const now = drawingBounds({
+      nodes: getNodes(),
+      rings: layout.rings,
+      tray: layout.tray,
+      guides: layout.guides,
+    });
+    if (now) void fitBounds(now, { duration: 400 });
+  }, [getNodes, layout, fitBounds]);
   // React Flow calls onInit a moment after it's ready: by then a search's person may have been
   // flown to (below), which the first view mustn't undo.
   const flown = useRef(false);
@@ -430,13 +456,13 @@ export function TreeCanvas({
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (typing(event.target) || event.ctrlKey || event.metaKey || event.altKey) return;
-      if (event.key === "f" || event.key === "F") fitView({ duration: 400 });
+      if (event.key === "f" || event.key === "F") showEveryone();
       else if (event.key === "+" || event.key === "=") zoomIn({ duration: 200 });
       else if (event.key === "-") zoomOut({ duration: 200 });
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [fitView, zoomIn, zoomOut]);
+  }, [showEveryone, zoomIn, zoomOut]);
 
   const onConnect = useCallback(
     ({ source, target }: Connection) => {
@@ -645,6 +671,7 @@ export function TreeCanvas({
             onFoldAll={(mode) => setFolding(everything(mode))}
             onShowFamily={showFamily}
             onHighlight={setHighlight}
+            onShowEveryone={showEveryone}
           />
         )}
       </ViewHead>

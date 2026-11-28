@@ -1,11 +1,13 @@
+import type { Box } from "./bounds";
 import { NODE_HEIGHT, NODE_WIDTH, PHOTO } from "./geometry";
 import type { Point } from "./rings";
 
 /*
  * Where the tree opens: names that can be read, not everyone as dots. A name is 12
  * pixels high at life size, so at READABLE or nearer it's 11 pixels or larger on screen. The
- * whole family is shown where it fits so, never larger than life; otherwise as many as fit at
- * READABLE, around the family's centre. **Show everyone** (and F) still frames the whole family.
+ * whole family is shown where it fits so, never larger than life, its rings and what they say
+ * too where they fit so as well (D101); otherwise as many as fit at READABLE, around the family's
+ * centre. **Show everyone** (and F) still frames the whole family, rings and all.
  */
 
 /** The zoom at which a name, 12 pixels at life size, is 11 on screen: 11.04, clear of rounding. */
@@ -25,13 +27,24 @@ export type Around = { point: Point; at: "middle" | "top" };
 
 export type View = { centre: Point; zoom: number };
 
-/** The view the tree opens on, in a canvas of `size`; null when nobody's shown. */
+/** The view the tree opens on, in a canvas of `size`; null when nobody's shown. `drawn` is all
+ *  that's drawn (`drawingBounds`): where it fits readable, the family's rings and what they say
+ *  are framed with its people (D101); where only the people fit so, they are, as before. */
 export function firstView(
   nodes: readonly Placed[],
   around: Around | null,
   size: { width: number; height: number },
+  drawn: Box | null = null,
 ): View | null {
   if (nodes.length === 0 || size.width <= 0 || size.height <= 0) return null;
+  if (drawn) {
+    const fits = Math.min(
+      size.width / ((1 + FIT_PADDING) * Math.max(drawn.width, 1)),
+      size.height / ((1 + FIT_PADDING) * Math.max(drawn.height, 1)),
+    );
+    const middle = { x: drawn.x + drawn.width / 2, y: drawn.y + drawn.height / 2 };
+    if (fits >= READABLE) return { centre: middle, zoom: Math.min(fits, 1) };
+  }
   let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity];
   for (const { position, width = NODE_WIDTH, height = NODE_HEIGHT } of nodes) {
     left = Math.min(left, position.x);

@@ -351,7 +351,7 @@ async function viewStill(page: Page): Promise<void> {
 }
 
 /** Settled: the view still, nothing on its way, the fonts in, every picture in view drawn. */
-async function settled(page: Page): Promise<void> {
+export async function settled(page: Page): Promise<void> {
   await viewStill(page);
   await (quietOf.get(page) ?? (async () => {}))();
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
@@ -417,6 +417,48 @@ export async function shoot(page: Page, name: string, shot: Shot = {}): Promise<
   );
   if (made.status !== 0) throw new Error(`${name}: not made smaller: ${made.stderr}`);
   console.log(`${name}: ${made.stdout.trim()}`);
+}
+
+/** A piece of the page, its picture and its size in the page's own pixels. */
+export type Piece = { picture: Buffer; width: number; height: number };
+
+/** A piece of the page as it is now, settled, to be put beside another in one picture. */
+export async function piece(page: Page, clip: Box): Promise<Piece> {
+  await settled(page);
+  await page.mouse.move(0, 0);
+  await page.waitForTimeout(200);
+  const picture = await page.screenshot({ clip, animations: "disabled", caret: "hide" });
+  return { picture, width: clip.width, height: clip.height };
+}
+
+/**
+ * Pieces side by side, their middles in line, each at its own size and framed in the app's own border
+ * colour, on its page's background, as one page to shoot: the app's page gives way to them, and
+ * the window widens if it must to hold them. The element holding them is returned.
+ */
+export async function sideBySide(page: Page, pieces: Piece[]): Promise<Locator> {
+  const { border, background } = await page.evaluate(() => ({
+    border: getComputedStyle(document.querySelector("header") ?? document.body).borderBottomColor,
+    background: getComputedStyle(document.body).backgroundColor,
+  }));
+  const gap = 16;
+  const pictures = pieces
+    .map(
+      ({ picture, width, height }) =>
+        `<img src="data:image/png;base64,${picture.toString("base64")}" width="${width}" height="${height}" style="display:block;border:1px solid ${border}">`,
+    )
+    .join("");
+  const window = page.viewportSize() ?? { width: 1280, height: 800 };
+  const wide = pieces.reduce((sum, { width }) => sum + width + 2, 0) + gap * (pieces.length - 1);
+  const high = Math.max(...pieces.map(({ height }) => height + 2));
+  await page.setViewportSize({
+    width: Math.max(window.width, wide),
+    height: Math.max(window.height, high),
+  });
+  await page.setContent(
+    `<body style="margin:0;background:${background}"><div id="side-by-side" style="display:inline-flex;gap:${gap}px;align-items:center">${pictures}</div></body>`,
+  );
+  return page.locator("#side-by-side");
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -17,11 +17,15 @@ import {
   KEEPER,
   keeper,
   noFolder,
+  type Piece,
   PROJECT,
+  piece,
   RECOVERY,
   RELATIVE,
   relative,
+  settled,
   shoot,
+  sideBySide,
   stage,
   test,
 } from "./walk";
@@ -39,6 +43,188 @@ async function open(page: Page, name: string): Promise<Locator> {
 }
 
 const banner = (page: Page) => page.getByRole("banner");
+
+/** A married-in family on the tree: its couple first, then the rest of its people; the person it
+ *  hangs off; and what its rings say, its couple's name. */
+type Family = { people: string[]; anchor: string; name: string };
+
+/** Where a married-in family is drawn now, on screen: its people's photos and names, the person
+ *  it hangs off, its own rings (a fan's arcs over its people, or a disc's circles round its
+ *  couple) and its name. And how many arcs the tree has: none as Discs. */
+async function around(page: Page, family: Family) {
+  return page.evaluate(({ people, anchor, name }) => {
+    const boxes: DOMRect[] = [];
+    const photos = new Map<string, DOMRect>();
+    for (const node of document.querySelectorAll(".react-flow__node")) {
+      const who = node.getAttribute("aria-label") ?? "";
+      if (!people.includes(who) && who !== anchor) continue;
+      for (const each of node.querySelectorAll(".person-photo, .person-label")) {
+        const box = each.getBoundingClientRect();
+        if (box.width > 0) boxes.push(box);
+      }
+      const photo = node.querySelector(".person-photo")?.getBoundingClientRect();
+      if (photo && who !== anchor) photos.set(who, photo);
+    }
+    const theirs = [...photos.values()];
+    const [left, top, right, bottom] = [
+      Math.min(...theirs.map((box) => box.left)),
+      Math.min(...theirs.map((box) => box.top)),
+      Math.max(...theirs.map((box) => box.right)),
+      Math.max(...theirs.map((box) => box.bottom)),
+    ];
+    const middle = (box?: DOMRect) => (box ? [box.x + box.width / 2, box.y + box.height / 2] : []);
+    const [ax, ay] = middle(photos.get(people[0] ?? ""));
+    const [bx, by] = middle(photos.get(people[1] ?? ""));
+    const couple = [((ax ?? 0) + (bx ?? 0)) / 2, ((ay ?? 0) + (by ?? 0)) / 2];
+    const rings = document.querySelector('.react-flow svg[width="1"][height="1"]');
+    for (const ring of rings?.querySelectorAll("circle, path") ?? []) {
+      const box = ring.getBoundingClientRect();
+      const [x, y] = middle(box);
+      const disc =
+        ring.tagName === "circle" &&
+        Math.hypot((x ?? 0) - (couple[0] ?? 0), (y ?? 0) - (couple[1] ?? 0)) < 4;
+      const arc =
+        ring.tagName === "path" &&
+        box.left < right &&
+        box.right > left &&
+        box.top < bottom &&
+        box.bottom > top;
+      if (disc || arc) boxes.push(box);
+    }
+    for (const label of rings?.parentElement?.querySelectorAll(":scope > div.whitespace-nowrap") ??
+      []) {
+      if (label.textContent?.trim() === name) boxes.push(label.getBoundingClientRect());
+    }
+    const edges = {
+      left: Math.min(...boxes.map((box) => box.left)),
+      top: Math.min(...boxes.map((box) => box.top)),
+      right: Math.max(...boxes.map((box) => box.right)),
+      bottom: Math.max(...boxes.map((box) => box.bottom)),
+    };
+    // Everyone else drawn, each their photo and name.
+    const others: Edges[] = [];
+    for (const node of document.querySelectorAll(".react-flow__node")) {
+      const who = node.getAttribute("aria-label") ?? "";
+      if (people.includes(who) || who === anchor) continue;
+      const parts = [...node.querySelectorAll(".person-photo, .person-label")]
+        .map((each) => each.getBoundingClientRect())
+        .filter((box) => box.width > 0);
+      if (!parts.length) continue;
+      others.push({
+        left: Math.min(...parts.map((box) => box.left)),
+        top: Math.min(...parts.map((box) => box.top)),
+        right: Math.max(...parts.map((box) => box.right)),
+        bottom: Math.max(...parts.map((box) => box.bottom)),
+      });
+    }
+    return { arcs: rings?.querySelectorAll("path").length ?? 0, ...edges, others };
+  }, family);
+}
+
+type Edges = { left: number; top: number; right: number; bottom: number };
+
+/** The family's box with `room` round it, never cutting anyone else: drawn back past them on a
+ *  side where the family's own box leaves room for it, or else holding them whole. */
+function roomRound(box: Edges, others: Edges[], room: number): Edges {
+  const clip = {
+    left: box.left - room,
+    top: box.top - room,
+    right: box.right + room,
+    bottom: box.bottom + room,
+  };
+  for (let pass = 0; pass < 5; pass += 1) {
+    let changed = false;
+    for (const other of others) {
+      const touches =
+        other.left < clip.right &&
+        other.right > clip.left &&
+        other.top < clip.bottom &&
+        other.bottom > clip.top;
+      const inside =
+        other.left >= clip.left &&
+        other.right <= clip.right &&
+        other.top >= clip.top &&
+        other.bottom <= clip.bottom;
+      if (!touches || inside) continue;
+      changed = true;
+      const backs: { side: keyof Edges; to: number; loss: number }[] = [];
+      if (other.right + 2 <= box.left) {
+        backs.push({ side: "left", to: other.right + 2, loss: other.right + 2 - clip.left });
+      }
+      if (other.left - 2 >= box.right) {
+        backs.push({ side: "right", to: other.left - 2, loss: clip.right - other.left + 2 });
+      }
+      if (other.bottom + 2 <= box.top) {
+        backs.push({ side: "top", to: other.bottom + 2, loss: other.bottom + 2 - clip.top });
+      }
+      if (other.top - 2 >= box.bottom) {
+        backs.push({ side: "bottom", to: other.top - 2, loss: clip.bottom - other.top + 2 });
+      }
+      const back = backs.toSorted((a, b) => a.loss - b.loss)[0];
+      if (back) {
+        clip[back.side] = back.to;
+        continue;
+      }
+      clip.left = Math.min(clip.left, other.left);
+      clip.top = Math.min(clip.top, other.top);
+      clip.right = Math.max(clip.right, other.right);
+      clip.bottom = Math.max(clip.bottom, other.bottom);
+    }
+    if (!changed) break;
+  }
+  return clip;
+}
+
+/** The tree's zoom now, from its view's style: "translate(…) scale(Z)". */
+async function zoomNow(page: Page): Promise<number> {
+  const style = await page.evaluate(
+    () => document.querySelector(".react-flow__viewport")?.getAttribute("style") ?? "",
+  );
+  return Number(/scale\(([\d.]+)\)/.exec(style)?.[1] ?? 1);
+}
+
+/** Where the tree draws names, as `TreeCanvas.tsx`'s FAR has it: nearer than this. */
+const NAMES_DRAWN = 0.45;
+
+/** Round a married-in family as it's drawn, with room round it, inside the canvas: from where
+ *  the Centre menu's Show put it, a step out at a time until it fits; and, given `near`, a step
+ *  in or out until it's that near, give or take a tenth. Never so far out that names go. */
+async function familyClip(
+  page: Page,
+  family: Family,
+  near?: number,
+): Promise<{ clip: Box; zoom: number }> {
+  const canvas = await page.getByRole("application", { name: "The family tree" }).boundingBox();
+  if (!canvas) throw new Error("no tree");
+  const room = 24;
+  for (let step = 0; step < 8; step += 1) {
+    await settled(page);
+    const { others, ...box } = await around(page, family);
+    const edges = roomRound(box, others, room);
+    const clip = {
+      x: Math.round(edges.left),
+      y: Math.round(edges.top),
+      width: Math.round(edges.right - edges.left),
+      height: Math.round(edges.bottom - edges.top),
+    };
+    const fits =
+      clip.x >= canvas.x &&
+      clip.y >= canvas.y &&
+      clip.x + clip.width <= canvas.x + canvas.width &&
+      clip.y + clip.height <= canvas.y + canvas.height;
+    const zoom = await zoomNow(page);
+    if (zoom < NAMES_DRAWN) throw new Error(`${family.name}: too far out for names, at ${zoom}`);
+    const further = near !== undefined && zoom < near / 1.1;
+    const nearer = near !== undefined && zoom > near * 1.1;
+    if (fits && !further && !nearer) {
+      console.log(`${family.name}: in view, at ${zoom}`);
+      return { clip, zoom };
+    }
+    const closer = fits && further;
+    await page.getByRole("button", { name: closer ? "Zoom in" : "Zoom out" }).click();
+  }
+  throw new Error(`${family.name}: not in view, after eight steps`);
+}
 
 // ---------------------------------------------------------------------------------------------
 // The window, at 1600 × 1000
@@ -496,6 +682,54 @@ test.describe("parts of the window", () => {
     await shoot(page, "app-tree-layout", {
       clip: { x: 0, y: tools.y - 12, width: 360, height: box.y + box.height + 12 - (tools.y - 12) },
     });
+  });
+
+  test("app-tree-fans-discs", async ({ page }) => {
+    await stage(page);
+    await openTree(page);
+    // Rashid & Kamariah's family, hanging off Faizal, their son, who married into the family:
+    // as Fans and as Discs, side by side, each brought into view by the Centre menu's Show, at
+    // much the same zoom. Discs first, which Show leaves the further out.
+    const family: Family = {
+      people: ["Rashid bin Yaacob", "Kamariah binti Said", "Firdaus bin Rashid"],
+      anchor: "Faizal bin Rashid",
+      name: "Rashid & Kamariah",
+    };
+    // The way chosen, saved, and the tree settled, before Show: what follows the save could
+    // otherwise bring back the first view after it.
+    const way = async (name: RegExp, arcs: (count: number) => boolean) => {
+      await page.getByRole("button", { name: /^Layout: / }).click();
+      const saved = page.waitForResponse(
+        (answer) => answer.url().endsWith("/api/settings") && answer.request().method() === "PUT",
+      );
+      await page.getByRole("menuitemradio", { name }).click();
+      expect((await saved).ok(), `${name} saved`).toBe(true);
+      await expect(page.getByRole("menu")).toBeHidden();
+      await expect.poll(async () => arcs((await around(page, family)).arcs)).toBe(true);
+      await settled(page);
+    };
+    const shown = async (near?: number) => {
+      await page.getByRole("button", { name: /^Centre/ }).click();
+      await page
+        .getByRole("dialog", { name: "Families in the tree" })
+        .getByRole("listitem")
+        .filter({ hasText: family.name })
+        .getByRole("button", { name: "Show" })
+        .click();
+      await page.mouse.move(0, 0);
+      // Brought into view: its couple's name inside the canvas.
+      await expect(
+        page.locator(".react-flow div.whitespace-nowrap").filter({ hasText: family.name }),
+      ).toBeInViewport();
+      const { clip, zoom } = await familyClip(page, family, near);
+      return { piece: await piece(page, clip), zoom };
+    };
+    await way(/^Discs/, (count) => count === 0);
+    const discs = await shown();
+    await way(/^Fans/, (count) => count > 0);
+    const fans = await shown(discs.zoom);
+    const halves: Piece[] = [fans.piece, discs.piece];
+    await shoot(page, "app-tree-fans-discs", { element: await sideBySide(page, halves) });
   });
 
   test("app-tree-filter", async ({ page }) => {

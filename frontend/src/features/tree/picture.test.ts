@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { GraphPerson } from "@/api/types";
+import type { Graph, GraphPerson } from "@/api/types";
+import graphFile from "@/features/timeline/example-graph.json";
+import { ringsArrangement } from "./layouts";
 import type { PersonFlowNode } from "./PersonNode";
 import { drawTree, type Measure, type TreeSnapshot, wrapName } from "./picture";
-import type { TreeEdge } from "./toFlow";
+import { allFamilies, WAYS } from "./placing";
+import { ringText } from "./rings";
+import { type TreeEdge, toFlow } from "./toFlow";
 
 // Every character 6.5 pixels wide: close to the 12px name font, and predictable.
 const measure: Measure = (text) => text.length * 6.5;
@@ -157,6 +161,48 @@ describe("the picture", () => {
     const high = Number(/height="([\d.]+)"/.exec(lines[hassan - 1] ?? "")?.[1]);
     expect(high).toBeGreaterThanOrEqual(30);
   });
+});
+
+describe("the picture of the example family, every way (D101)", () => {
+  // The whole tree, as Show everyone shows it: each ring whole, and each of their words, inside
+  // the picture, a married-in family's discs and their couples' names too.
+  const graph = graphFile as unknown as Graph;
+  for (const { way } of WAYS) {
+    it(`holds every ring and what it says, as ${way}`, () => {
+      const layout = ringsArrangement(graph, allFamilies(graph), null, way);
+      const flow = toFlow(graph, layout, "off", { saved: true });
+      const { svg } = drawTree(
+        { nodes: flow.nodes, edges: flow.edges, rings: layout.rings, tray: layout.tray },
+        { photos: new Map(), fontFace: "", measure },
+      );
+      const [left, top, width, height] =
+        /viewBox="([-\d.]+) ([-\d.]+) ([\d.]+) ([\d.]+)"/.exec(svg)?.slice(1).map(Number) ?? [];
+      const inside = (x1: number, y1: number, x2: number, y2: number) =>
+        x1 >= (left ?? 0) &&
+        y1 >= (top ?? 0) &&
+        x2 <= (left ?? 0) + (width ?? 0) &&
+        y2 <= (top ?? 0) + (height ?? 0);
+      const number = (tag: string, name: string) =>
+        Number(new RegExp(` ${name}="([-\\d.]+)"`).exec(tag)?.[1]);
+      // The rings drawn as whole circles, 1.5 wide; a person's coloured ring is 3.
+      const circles = svg.match(/<circle [^>]*fill="none"[^>]*stroke-width="1.5"\/>/g) ?? [];
+      expect(circles.length, "whole rings").toBe(layout.rings.filter((ring) => !ring.span).length);
+      for (const circle of circles) {
+        const [x, y, r] = [number(circle, "cx"), number(circle, "cy"), number(circle, "r")];
+        expect(inside(x - r, y - r, x + r, y + r), circle).toBe(true);
+      }
+      // Each ring's words, on their soft background.
+      const words = svg.match(/<rect [^>]*fill-opacity="0.8"\/>/g) ?? [];
+      expect(words.length, "rings named").toBe(
+        layout.rings.filter((ring) => ringText(ring)).length,
+      );
+      for (const rect of words) {
+        const [x, y] = [number(rect, "x"), number(rect, "y")];
+        const [w, h] = [number(rect, "width"), number(rect, "height")];
+        expect(inside(x, y, x + w, y + h), rect).toBe(true);
+      }
+    });
+  }
 });
 
 describe("the rings' words in the picture", () => {

@@ -63,6 +63,7 @@ export function TreeToolbar({
   onFoldAll,
   onShowFamily,
   onHighlight,
+  onShowEveryone,
 }: {
   graph: Graph;
   readOnly?: boolean; // the made-up sample: nothing to save
@@ -76,6 +77,7 @@ export function TreeToolbar({
   onFoldAll: (mode: "open" | "folded") => void;
   onShowFamily: (unit: string) => void; // bring a family into view, unfolded
   onHighlight: (people: ReadonlySet<string> | null) => void; // light these up; null: nobody
+  onShowEveryone: () => void; // everything drawn in view, rings and all (D101)
 }) {
   const settings = useTreeSettings();
   const save = useSaveTreeSettings();
@@ -250,7 +252,7 @@ export function TreeToolbar({
     <>
       <ViewToolbar label="The tree's tools" className="@container flex-nowrap">
         <ToolsThatFit tools={tools} />
-        <Zoom />
+        <Zoom onShowEveryone={onShowEveryone} />
       </ViewToolbar>
       {!readOnly && current.colours === "closeness" && (
         <div className="shrink-0 border-b border-border bg-card px-3 py-1.5">
@@ -271,9 +273,10 @@ export function TreeToolbar({
   );
 }
 
-/** Zooming, and **Show everyone**, always at the toolbar's end, as the timeline's are. */
-function Zoom() {
-  const { zoomIn, zoomOut, fitView } = useReactFlow();
+/** Zooming, and **Show everyone**, always at the toolbar's end, as the timeline's are:
+ *  everything drawn, each family's rings and what they say with the people (D101). */
+function Zoom({ onShowEveryone }: { onShowEveryone: () => void }) {
+  const { zoomIn, zoomOut } = useReactFlow();
   return (
     <div className="flex shrink-0 items-center gap-1">
       <Hint label="Zoom out (−)">
@@ -297,7 +300,7 @@ function Zoom() {
         </Button>
       </Hint>
       <Hint label="Show the whole tree (F)">
-        <Button variant="outline" size="sm" onClick={() => fitView({ duration: 400 })}>
+        <Button variant="outline" size="sm" onClick={onShowEveryone}>
           <MaximizeIcon />
           {/* Its words only where the toolbar has room, so the layout keeps its place at the
               start; its name stays for the keyboard and the hint. */}

@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { drawingBounds } from "./bounds";
 import { FIT_PADDING, firstView, READABLE, readingOrder } from "./firstView";
 import { NODE_HEIGHT, NODE_WIDTH, PHOTO } from "./geometry";
-import type { Point } from "./rings";
+import { type Point, polar } from "./rings";
 
 /*
  * Where the tree opens: names that can be read, 11 pixels or more on screen, around
@@ -79,6 +80,45 @@ describe("the first view", () => {
     expect(photo).toBeGreaterThan(0);
     expect(photo).toBeLessThan(SCREEN.height / 4);
     expect(view?.centre.x).toBe(0);
+  });
+
+  describe("a small family on its rings, whole (D101)", () => {
+    // A couple, and their three children on the ring around them: two above the couple, one
+    // below. The ring reaches higher than the two above, and says "Generation 2" above its top.
+    const people = [
+      at({ x: -68, y: 0 }),
+      at({ x: 68, y: 0 }),
+      ...[1, 3, 5].map((sixth) => at(polar(210, (sixth * Math.PI) / 3))),
+    ];
+    const drawn = drawingBounds({
+      nodes: people.map((one) => ({ ...one, width: NODE_WIDTH, height: NODE_HEIGHT })),
+      rings: [{ unit: "main:0", generation: 2, x: 0, y: 0, radius: 210, cluster: false }],
+      tray: null,
+      guides: [],
+    });
+    /** The tree's coordinates in view, top and bottom. */
+    const seen = (view: ReturnType<typeof firstView>, height: number) => ({
+      top: (view?.centre.y ?? 0) - height / 2 / (view?.zoom ?? 1),
+      bottom: (view?.centre.y ?? 0) + height / 2 / (view?.zoom ?? 1),
+    });
+
+    it("frames its ring and what it says, where it all fits readable", () => {
+      const screen = { width: 1000, height: 560 };
+      const view = firstView(people, { point: { x: 0, y: 0 }, at: "middle" }, screen, drawn);
+      expect(view?.zoom).toBeGreaterThanOrEqual(READABLE);
+      const { top, bottom } = seen(view, screen.height);
+      expect(top, "the ring's words, above its top").toBeLessThanOrEqual(-210 - 22.4);
+      expect(bottom, "the child below, and their name").toBeGreaterThanOrEqual(210 + 84);
+    });
+
+    it("keeps to the people, names first, where only they fit readable", () => {
+      // At 800 × 600, the canvas 502 high: the people fit at life size, their ring doesn't at
+      // READABLE: as before, the people whole, the ring's top past the canvas's.
+      const screen = { width: 800, height: 502 };
+      const view = firstView(people, { point: { x: 0, y: 0 }, at: "middle" }, screen, drawn);
+      expect(view).toEqual(firstView(people, { point: { x: 0, y: 0 }, at: "middle" }, screen));
+      expect(view?.zoom).toBe(1);
+    });
   });
 
   it("has nothing to show for nobody, or no canvas", () => {

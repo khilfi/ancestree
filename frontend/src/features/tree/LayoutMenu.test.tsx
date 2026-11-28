@@ -96,6 +96,7 @@ async function show() {
             onFoldAll={() => {}}
             onShowFamily={() => {}}
             onHighlight={() => {}}
+            onShowEveryone={() => {}}
           />
         </ReactFlowProvider>
       </QueryClientProvider>,

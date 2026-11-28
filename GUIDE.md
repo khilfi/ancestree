@@ -294,7 +294,7 @@ To find someone quickly, click **Search people…** (or press **Ctrl+K**), and t
 
 The tree starts with the family's oldest ancestor at the centre. Each ring around them is a generation: their children on the next ring, their grandchildren on the next, and so on. Each ring says which, once, at its top. Each person is a circle with their photo, or their first letters, and their name and years underneath. While a photo is still on its way, their first letters show in its place.
 
-It opens close enough to read the names, around the oldest ancestor: in a big family, that's the first few generations. Click **Show everyone**, or press **F**, to see everyone at once.
+It opens close enough to read the names, around the oldest ancestor: in a big family, that's the first few generations. Click **Show everyone**, or press **F**, to see everyone at once, with every ring and what it says, those of families who married in too.
 
 *Moving around:*
 
@@ -325,7 +325,7 @@ Names sit on a soft background of their own, so a line passes behind a name, nev
 - **Colour by branch** chooses what the colours mean.
 - **Fold all** and **Unfold all** hide and show families who married in.
 - **Centre:** chooses which family is in the middle.
-- **−**, **+** and **Show everyone**, at the right, zoom in and out, and frame the whole family.
+- **−**, **+** and **Show everyone**, at the right, zoom in and out, and frame the whole family, its rings and their names too.
 
 In a narrow window, or with someone's panel open, the tools that don't fit wait under **⋯** at the end of the line.
 
@@ -357,6 +357,10 @@ On the rings you can drag people to where you'd like them; AncesTree remembers. 
 | **Fans** | Each family opens out from the person who married in, their parents nearest, each later generation further out. AncesTree starts with this. |
 | **Discs** | Each family on whole rings of its own, apart from the others. |
 | **Tucked in** | Their people on the family's own rings, at their generations. Unfolding one moves the others. |
+
+<img src="guide/app-tree-fans-discs.png" alt="Rashid and Kamariah's family, hanging off their son Faizal, as Fans on the left and as Discs on the right" width="900">
+
+Rashid & Kamariah's family, who hang off their son Faizal, as **Fans**, on the left, opening out from him; and as **Discs**, on the right, on a ring of its own, a line from it to him.
 
 Whichever you choose, nobody's photo covers another's. Each computer keeps its own choice. Discs were away in 0.9.0, and are back from 0.9.1: a computer that used them before 0.9.0 shows its families as fans until you choose Discs again. Before 0.9.0 there was one more way, Settled fans: a computer that chose it shows its families as fans now, and keeps to that. Where a family who married in has rings of its own, they're in the family's generations, but don't say the number, which the main rings already say: the first of them is named for the couple in its middle, such as *Rashid & Kamariah*. The line from each of these families to the person who married in finds its way between the others, never over anyone's photo.
 
