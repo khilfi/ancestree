@@ -2,7 +2,8 @@ import { getViewportForBounds, type Viewport } from "@xyflow/react";
 import { describe, expect, it } from "vitest";
 import type { Graph } from "@/api/types";
 import graphFile from "@/features/timeline/example-graph.json";
-import { type Box, drawingBounds, estimate } from "./bounds";
+import { type Box, drawingBounds, estimate, familyBounds } from "./bounds";
+import { familyMembers } from "./families";
 import {
   type Arrangement,
   familyTreeLayout,
@@ -18,6 +19,7 @@ import { toFlow } from "./toFlow";
  * Everything drawn on the tree, in one box (D101): what Show everyone, and F, fit the view to.
  * First each part alone, then the example family, as the engine answers it, every way and every
  * layout, fitted as React Flow fits a box, at the journeys' two sizes: nothing past the canvas.
+ * Then one family's box, what the Centre menu's Show fits (D102), the same way.
  */
 
 const person = (x: number, y: number, type = "person") => ({
@@ -145,16 +147,27 @@ const CANVASES = [
 
 type Edges = { left: number; top: number; right: number; bottom: number };
 
+/** A part of what's drawn: what it is, whose (a person's id, or a ring's family), and where. */
+type Part = { what: string; of: string; edges: Edges };
+
 /** What's drawn, each part's box on its own: whom, and where, in the tree's coordinates. Worked
  *  out here as the canvas draws it, not by the box under test. */
-function parts(layout: Arrangement): { what: string; edges: Edges }[] {
+function parts(layout: Arrangement): Part[] {
   const { nodes } = toFlow(graph, layout, "off", { saved: layout.layout === "rings" });
-  const found: { what: string; edges: Edges }[] = [];
+  const found: Part[] = [];
   for (const node of nodes) {
     const { x, y } = node.position;
+    // A name's soft background, 4 pixels past the person's width each side (`-mx-1`).
+    const past = node.type === "unknown" ? 0 : 4;
     found.push({
       what: node.data.person.full_name,
-      edges: { left: x, top: y, right: x + (node.width ?? 0), bottom: y + (node.height ?? 0) },
+      of: node.id,
+      edges: {
+        left: x - past,
+        top: y,
+        right: x + (node.width ?? 0) + past,
+        bottom: y + (node.height ?? 0),
+      },
     });
   }
   const words = (text: string, x: number, top: number) => {
@@ -164,41 +177,52 @@ function parts(layout: Arrangement): { what: string; edges: Edges }[] {
   for (const each of layout.rings) {
     const name = `${each.unit}'s ring ${each.generation}`;
     const text = ringText(each);
+    const of = each.unit;
     if (each.span) {
       // Along the arc, a point every few degrees.
       const { from, to } = each.span;
       for (let step = 0; step <= 64; step++) {
         const at = polar(each.radius, from + ((to - from) * step) / 64);
         const [x, y] = [each.x + at.x, each.y + at.y];
-        found.push({ what: name, edges: { left: x, top: y, right: x, bottom: y } });
+        found.push({ what: name, of, edges: { left: x, top: y, right: x, bottom: y } });
       }
       if (text) {
         const at = polar(each.radius, from - ARC_LABEL / each.radius);
-        found.push({ what: `"${text}"`, edges: words(text, each.x + at.x, each.y + at.y - 8) });
+        found.push({
+          what: `"${text}"`,
+          of,
+          edges: words(text, each.x + at.x, each.y + at.y - 8),
+        });
       }
       continue;
     }
     const r = each.radius;
     found.push({
       what: name,
+      of,
       edges: { left: each.x - r, top: each.y - r, right: each.x + r, bottom: each.y + r },
     });
-    if (text) found.push({ what: `"${text}"`, edges: words(text, each.x, each.y - r - 22.4) });
+    if (text) {
+      found.push({ what: `"${text}"`, of, edges: words(text, each.x, each.y - r - 22.4) });
+    }
   }
   for (const guide of layout.guides) {
+    const of = layout.layout; // the whole layout's
     if (guide.kind === "row") {
       found.push({
         what: `"${guide.label}"`,
+        of,
         edges: { left: guide.x1, top: guide.y - 22, right: guide.x2, bottom: guide.y },
       });
     } else if (guide.kind === "arc") {
       found.push({
         what: `${guide.label}'s band`,
+        of,
         edges: { left: -guide.radius, top: -guide.radius, right: guide.radius, bottom: 0 },
       });
-      found.push({ what: `"${guide.label}"`, edges: words(guide.label, -guide.radius, 8) });
+      found.push({ what: `"${guide.label}"`, of, edges: words(guide.label, -guide.radius, 8) });
     } else if (guide.kind === "text") {
-      found.push({ what: `"${guide.label}"`, edges: words(guide.label, guide.x, guide.y) });
+      found.push({ what: `"${guide.label}"`, of, edges: words(guide.label, guide.x, guide.y) });
     }
   }
   return found;
@@ -279,6 +303,116 @@ describe("Show everyone, on the example family (D101)", () => {
     const layout = familyTreeLayout(graph, new Set(), kept);
     for (const canvas of CANVASES) {
       expect(cut(layout, canvas), `at ${canvas.width} × ${canvas.height}`).toEqual([]);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Show, in the Centre menu, for one family (D102)
+
+/** Show's room round what it frames, as React Flow counts it: a share of the canvas. */
+const SHOW_ROOM = 0.2;
+
+/** Whatever of one family is past Show's view of it, or in the room it leaves round it: its
+ *  people and their names, its own rings and what they say. Fitted as Show fits it, never nearer
+ *  than life. */
+function cutByShow(
+  layout: Arrangement,
+  unit: string,
+  canvas: { width: number; height: number },
+): string[] {
+  const { nodes } = toFlow(graph, layout, "off", { saved: layout.layout === "rings" });
+  const people = new Set(familyMembers(graph, unit));
+  const box = familyBounds(nodes, layout.rings, { unit, people });
+  if (!box) return ["nothing drawn"];
+  const view = getViewportForBounds(box, canvas.width, canvas.height, 0.03, 1, SHOW_ROOM);
+  const { x, y, zoom } = view;
+  // The room each side, less a pixel for rounding, as the journeys allow.
+  const room = (size: number) => Math.floor((size - size / (1 + SHOW_ROOM)) / 2) - 1;
+  const [across, down] = [room(canvas.width), room(canvas.height)];
+  const cut = parts(layout)
+    .filter(({ of }) => of === unit || people.has(of))
+    .filter(
+      ({ edges }) =>
+        edges.left * zoom + x < across ||
+        edges.top * zoom + y < down ||
+        edges.right * zoom + x > canvas.width - across ||
+        edges.bottom * zoom + y > canvas.height - down,
+    )
+    .map(({ what }) => what);
+  return [...new Set(cut)]; // an arc once, not each of its points
+}
+
+describe("one family's box, for Show (D102)", () => {
+  const of = (people: string[], unit = "cluster:1") => ({ unit, people: new Set(people) });
+  const nodes = [
+    { id: "a", ...person(0, 0) },
+    { id: "b", ...person(400, 0) },
+  ];
+
+  it("holds its people and their names, and nobody else", () => {
+    expect(familyBounds(nodes, [], of(["a"]))).toEqual({ x: -4, y: 0, width: 136, height: 112 });
+  });
+
+  it("holds its own rings, whole or an arc, and what they say; no other family's", () => {
+    // Its person inside its disc, the disc's top and its name above them.
+    const disc = ring({ unit: "cluster:1", cluster: true, x: 64, y: 200, label: "Pak & Mak" });
+    const other = ring({ unit: "main:0", radius: 2000 });
+    const box = familyBounds(nodes, [disc, other], of(["a"]));
+    expect(box?.x).toBe(64 - 300);
+    expect(box?.y).toBeCloseTo(200 - 300 - 22.4); // its name, lifted above its top
+    expect(box?.width).toBe(600);
+    expect((box?.y ?? 0) + (box?.height ?? 0)).toBe(500); // the circle's foot
+    const arc = ring({
+      unit: "cluster:1",
+      cluster: true,
+      radius: 200,
+      span: { from: -0.5, to: 0.5 },
+      label: "Pak & Mak",
+    });
+    expect(familyBounds([], [arc, other], of([]))).toEqual(
+      drawingBounds({ ...nothing, rings: [arc] }),
+    );
+  });
+
+  it("is its people alone where it has no rings of its own, tucked in", () => {
+    const main = ring({ unit: "main:0" });
+    expect(familyBounds(nodes, [main], of(["a", "b"]))).toEqual({
+      x: -4,
+      y: 0,
+      width: 536,
+      height: 112,
+    });
+  });
+
+  it("is nothing where none of it is drawn", () => {
+    expect(familyBounds(nodes, [], of(["c"]))).toBeNull();
+  });
+});
+
+describe("Show, for one family, on the example family (D102)", () => {
+  const families = graph.layout.units.map((unit) => unit.id);
+
+  for (const { way } of WAYS) {
+    it(`frames each family's people, their names, its rings and what they say, as ${way}`, () => {
+      const layout = ringsArrangement(graph, open, null, way);
+      const cut = families.flatMap((unit) =>
+        CANVASES.flatMap((canvas) =>
+          cutByShow(layout, unit, canvas).map(
+            (what) => `${unit} at ${canvas.width} × ${canvas.height}: ${what}`,
+          ),
+        ),
+      );
+      expect(cut).toEqual([]);
+    });
+  }
+
+  it("frames each family's people and their names in the family tree", () => {
+    const layout = familyTreeLayout(graph, open, null);
+    for (const unit of families) {
+      for (const canvas of CANVASES) {
+        expect(cutByShow(layout, unit, canvas), `${unit} at ${canvas.width}`).toEqual([]);
+      }
     }
   });
 });

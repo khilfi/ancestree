@@ -1,13 +1,32 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { StrictMode } from "react";
+import { type CSSProperties, StrictMode } from "react";
 import { type createBrowserRouter, RouterProvider } from "react-router";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { useNotesPlace } from "@/lib/notesBeside";
+import { watchNotes } from "@/lib/notesBox";
 import { type CopyAbout, CopyProvider } from "./copy";
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { staleTime: 30_000, retry: 1 } },
 });
+
+/** The notes in the corner, at the bottom right; while someone's panel is open beside a view, at
+ *  the foot of the view beside it, clear of the panel, a note narrowed to the view where that's
+ *  narrower (D103). Sonner's own rules for a phone-wide window are left as they are. */
+export function Notes() {
+  const place = useNotesPlace();
+  return (
+    <Toaster
+      ref={watchNotes}
+      theme="light"
+      position="bottom-right"
+      closeButton
+      offset={place ? { right: place.right } : undefined}
+      style={place ? ({ "--width": `${place.width}px` } as CSSProperties) : undefined}
+    />
+  );
+}
 
 /** Everything around the pages, for the app (main.tsx) and a copy (viewer/main.tsx), which
  *  says what copy it is. */
@@ -24,7 +43,7 @@ export function Root({
         <CopyProvider value={copy}>
           <TooltipProvider>
             <RouterProvider router={router} />
-            <Toaster theme="light" position="bottom-right" closeButton />
+            <Notes />
           </TooltipProvider>
         </CopyProvider>
       </QueryClientProvider>

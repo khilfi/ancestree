@@ -2,6 +2,7 @@ import {
   Background,
   type Connection,
   type Edge,
+  getViewportForBounds,
   type NodeChange,
   ReactFlow,
   useEdgesState,
@@ -33,7 +34,7 @@ import { showError } from "@/lib/notify";
 import { cn } from "@/lib/utils";
 import { DRAWING } from "@/styles/drawing";
 import { AddBeside } from "./AddBeside";
-import { drawingBounds } from "./bounds";
+import { drawingBounds, familyBounds } from "./bounds";
 import { ChildEdge, type ChildEdgeData, PairEdge, SpouseEdge, type SpouseEdgeData } from "./edges";
 import { familyMembers } from "./families";
 import { applyFilter, drawnFrom, NO_FILTER, type TreeView, writeView } from "./filters";
@@ -219,7 +220,9 @@ export function TreeCanvas({
   const [moving, setMoving] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);
   const box = useRef<HTMLDivElement>(null);
-  useKeepInView(box, selectedId, focusId !== null); // never under their panel
+  // Never under their panel, nor, with their + buttons, under the notes beside it (D103);
+  // which never move the tree under a hand panning, zooming or dragging on it.
+  const onHand = useKeepInView(box, selectedId, focusId !== null, !fixed && !relating);
   const { mutate: savePositions } = useSavePositions();
   const {
     fitView,
@@ -400,25 +403,37 @@ export function TreeCanvas({
   }, [nodes, fitView]);
 
   // Show, in the Centre menu: a family unfolds, if it was folded away, and comes into
-  // view. Whoever a filter hides is left out of the framing.
-  const [showing, setShowing] = useState<string[] | null>(null);
+  // view, its own rings and what they say with its people and their names (D102), as Show
+  // everyone frames them all: React Flow's fitting, to the people alone, cut the top of a
+  // married-in family's disc and its name where its people sat inside it. Whoever a filter
+  // hides is left out of the framing.
+  const [showing, setShowing] = useState<{ unit: string; ids: string[] } | null>(null);
   const showFamily = useCallback(
     (unit: string) => {
       const ids = familyMembers(graphNow.current, unit).filter(
         (id) => !hideOthers || kept === null || kept.has(id),
       );
       if (clusters.includes(unit)) setFolding((now) => unfolded(now, [unit]));
-      if (ids.length) setShowing(ids);
+      if (ids.length) setShowing({ unit, ids });
     },
     [clusters, hideOthers, kept],
   );
   useEffect(() => {
     if (!showing) return;
     const shown = new Set(nodes.map((node) => node.id));
-    if (!showing.every((id) => shown.has(id))) return;
+    if (!showing.ids.every((id) => shown.has(id))) return;
     setShowing(null);
-    fitView({ nodes: showing.map((id) => ({ id })), duration: 600, padding: 0.2, maxZoom: 1 });
-  }, [showing, nodes, fitView]);
+    const family = familyBounds(nodes, layout.rings, {
+      unit: showing.unit,
+      people: new Set(showing.ids),
+    });
+    const [width, height] = [box.current?.clientWidth ?? 0, box.current?.clientHeight ?? 0];
+    if (!family || width <= 0 || height <= 0) return;
+    // Its room round it as before (0.2 of the canvas, as React Flow counts it), and never nearer
+    // than life.
+    const view = getViewportForBounds(family, width, height, minZoom, 1, 0.2);
+    void setViewport(view, { duration: 600 });
+  }, [showing, nodes, layout, minZoom, setViewport]);
 
   // Fly to someone found by search, keeping the zoom readable.
   useEffect(() => {
@@ -606,15 +621,30 @@ export function TreeCanvas({
   // Only places on the rings are kept: in the other layouts a move lasts until you
   // leave, as they're always worked out afresh.
   const keepsMoves = !fixed && layout.layout === "rings";
+  // A move by hand comes with its event; the app's own with none, one cut short by a hand too.
+  const onMoveStart = useCallback(
+    (event: unknown) => {
+      if (event) onHand(true);
+    },
+    [onHand],
+  );
+  const onMoveEnd = useCallback(
+    (event: unknown) => {
+      if (event) onHand(false);
+    },
+    [onHand],
+  );
+  const onNodeDragStart = useCallback(() => onHand(true), [onHand]);
   const onNodeDragStop = useCallback(
     (_: unknown, __: unknown, dragged: PersonFlowNode[]) => {
+      onHand(false);
       if (!keepsMoves) return;
       savePositions(
         dragged.map((node) => ({ id: node.id, x: node.position.x, y: node.position.y })),
         { onError: showError },
       );
     },
-    [keepsMoves, savePositions],
+    [keepsMoves, savePositions, onHand],
   );
   const onMove = useCallback(
     (_: unknown, viewport: Viewport) => setDistance(distanceAt(viewport.zoom)),
@@ -704,8 +734,11 @@ export function TreeCanvas({
             onPaneClick={onPaneClick}
             onConnect={onConnect}
             isValidConnection={isValidConnection}
+            onNodeDragStart={onNodeDragStart}
             onNodeDragStop={onNodeDragStop}
             onMove={onMove}
+            onMoveStart={onMoveStart}
+            onMoveEnd={onMoveEnd}
             // The made-up sample: moves aren't saved. A view-only copy: nothing moves at all.
             nodesDraggable={canEdit}
             nodesConnectable={!fixed}

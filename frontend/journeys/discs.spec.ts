@@ -9,6 +9,8 @@ import { expect, settle, test } from "./fixtures";
  * Discs when the page loads again. Show everyone, and F, frame all that's drawn (D101): every
  * ring and what it says, with every photo and name, inside the canvas and below its toolbar,
  * the topmost married-in family's disc and its couple's name too; as Fans and Tucked in as well.
+ * The Centre menu's Show frames one family's the same way (D102): its disc and its name with its
+ * people, where they sit well inside it.
  */
 
 type Graph = {
@@ -69,40 +71,88 @@ async function everyone(page: Page, graph: Graph): Promise<Drawn> {
   return drawn(page);
 }
 
+/** A family as the Centre menu names it, the couple at its middle, and everyone Show frames: its
+ *  people, and the person it hangs off. */
+type Family = { name: string; couple: [string, string]; people: string[] };
+
+/** Hamid & Hawa's family, hanging off Rosli, their son, who married Kak Long. As discs, the two
+ *  of them are at its middle, well inside its disc, its top and its name above them, and Rosli
+ *  outside it, on the rings of the family he married into: Show framed the three of them alone,
+ *  and cut the disc's top and its name off at the canvas's top (D102). */
+const HAMID_AND_HAWA: Family = {
+  name: "Hamid & Hawa",
+  couple: ["Hamid bin Kassim", "Hawa binti Jaafar"],
+  people: ["Hamid bin Kassim", "Hawa binti Jaafar", "Rosli bin Hamid"],
+};
+
 /**
  * Whatever is drawn but not in view (D101): each ring, whole or a fan's arc, and what it says;
  * each photo, and each name under it where names are drawn. In view is inside the canvas, below
  * the tree's toolbar, with the room React Flow leaves round what it fits: a share of the canvas's
- * width and height, less a pixel for rounding.
+ * width and height (`room`: 0.1 for Show everyone, 0.2 for Show), less a pixel for rounding. For
+ * one family (D102), its own alone: its rings, round its couple at their middle, its name, and
+ * its people.
  */
-async function outOfView(page: Page): Promise<string[]> {
+async function outOfView(
+  page: Page,
+  { room: share = 0.1, family }: { room?: number; family?: Family } = {},
+): Promise<string[]> {
   const tools = await page.getByRole("group", { name: "The tree's tools" }).boundingBox();
   return page.evaluate(
-    (toolsFoot) => {
+    ({ toolsFoot, share, family }) => {
       const canvas = document.querySelector(".react-flow")?.getBoundingClientRect();
       if (!canvas) return ["no canvas"];
-      const room = (size: number) => Math.floor((size - size / 1.1) / 2) - 1;
+      const room = (size: number) => Math.floor((size - size / (1 + share)) / 2) - 1;
       const [across, down] = [room(canvas.width), room(canvas.height)];
       const top = Math.max(canvas.top, toolsFoot);
+      const middleOf = (element: Element | null | undefined) => {
+        const box = element?.getBoundingClientRect();
+        return box ? { x: box.x + box.width / 2, y: box.y + box.height / 2 } : null;
+      };
+      const people = [...document.querySelectorAll(".react-flow__node")].filter(
+        (node) => !family || family.people.includes(node.getAttribute("aria-label") ?? ""),
+      );
+      // A family's rings are round its couple, at the middle between their photos.
+      let middle: { x: number; y: number } | null = null;
+      if (family) {
+        const [one, other] = family.couple.map((name) =>
+          middleOf(
+            people
+              .find((node) => node.getAttribute("aria-label") === name)
+              ?.querySelector(".person-photo"),
+          ),
+        );
+        if (!one || !other) return [`${family.name}: its couple not drawn`];
+        middle = { x: (one.x + other.x) / 2, y: (one.y + other.y) / 2 };
+      }
+      const around = (ring: Element) => {
+        const at = middleOf(ring);
+        return !middle || (!!at && Math.hypot(at.x - middle.x, at.y - middle.y) < 1);
+      };
       const rings = document.querySelector('.react-flow svg[width="1"][height="1"]');
+      const own = [...(rings?.querySelectorAll("circle, path") ?? [])]
+        .map((ring, index): [string, Element] => [`ring ${index + 1}`, ring])
+        .filter(([, ring]) => around(ring));
+      const labels = [
+        ...(rings?.parentElement?.querySelectorAll(":scope > div.whitespace-nowrap") ?? []),
+      ]
+        .map((label): [string, Element] => [`"${label.textContent?.trim()}"`, label])
+        .filter(([what]) => !family || what === `"${family.name}"`);
+      if (family && (own.length === 0 || labels.length !== 1)) {
+        return [`${family.name}: ${own.length} rings round its couple, ${labels.length} names`];
+      }
       const parts: [string, Element][] = [
-        ...[...(rings?.querySelectorAll("circle, path") ?? [])].map(
-          (ring, index): [string, Element] => [`ring ${index + 1}`, ring],
-        ),
-        ...[
-          ...(rings?.parentElement?.querySelectorAll(":scope > div.whitespace-nowrap") ?? []),
-        ].map((label): [string, Element] => [`"${label.textContent?.trim()}"`, label]),
-        ...[...document.querySelectorAll(".react-flow__node")].flatMap(
-          (node): [string, Element][] => {
-            const who = node.getAttribute("aria-label") ?? "someone";
-            const photo = node.querySelector(".person-photo");
-            const name = node.querySelector(".person-label");
-            return [
-              ...(photo ? [[`${who}'s photo`, photo] as [string, Element]] : []),
-              ...(name ? [[`${who}'s name`, name] as [string, Element]] : []),
-            ];
-          },
-        ),
+        ...own,
+        ...labels,
+        ...people.flatMap((node): [string, Element][] => {
+          const who = node.getAttribute("aria-label") ?? "someone";
+          const photo = node.querySelector(".person-photo");
+          const name = node.querySelector(".person-label");
+          return [
+            ...(photo ? [[`${who}'s photo`, photo] as [string, Element]] : []),
+            ...(name ? [[`${who}'s name`, name] as [string, Element]] : []),
+          ];
+        }),
       ];
       return parts
         .filter(([, element]) => {
@@ -118,7 +168,7 @@ async function outOfView(page: Page): Promise<string[]> {
         })
         .map(([what]) => what);
     },
-    (tools?.y ?? 0) + (tools?.height ?? 0),
+    { toolsFoot: (tools?.y ?? 0) + (tools?.height ?? 0), share, family },
   );
 }
 
@@ -193,7 +243,7 @@ function placeOf(style: string | null): number[] {
   return [...(style ?? "").matchAll(/-?[\d.]+(?:e-?\d+)?/g)].map(([number]) => Number(number));
 }
 
-test("Discs: each married-in family on whole rings of its own, kept when the page loads again; Show everyone frames every ring", async ({
+test("Discs: each married-in family on whole rings of its own, kept when the page loads again; Show everyone frames every ring, and Show a family's", async ({
   page,
   picture,
   request,
@@ -249,6 +299,38 @@ test("Discs: each married-in family on whole rings of its own, kept when the pag
       expect(again[index], "the same view").toBeCloseTo(part, index === 2 ? 3 : 0);
     });
     expect.soft(await outOfView(page), "out of view, after F").toEqual([]);
+  });
+
+  await test.step("Show, in the Centre menu, frames a family's disc and its name", async () => {
+    // In the toolbar where it fits; in ⋯ where it doesn't, as at 800 pixels.
+    const centre = tools.getByRole("button", { name: /^Centre/ });
+    if (!(await centre.isVisible())) {
+      await tools.getByRole("button", { name: "More tools" }).click();
+    }
+    await page.getByRole("button", { name: /^Centre/ }).click();
+    const menu = page.getByRole("dialog", { name: "Families in the tree" });
+    await menu
+      .getByRole("listitem")
+      .filter({ hasText: HAMID_AND_HAWA.name })
+      .getByRole("button", { name: "Show" })
+      .click();
+    await expect(menu).toBeHidden();
+    // ⋯ closed, where it held the menu, and the focus off it, which would show its hint.
+    const more = page.getByRole("dialog", { name: "More tools" });
+    if (await more.isVisible()) {
+      await page.keyboard.press("Escape");
+      await expect(more).toBeHidden();
+      await tools.getByRole("button", { name: "More tools" }).blur();
+      await expect(page.getByRole("tooltip")).toHaveCount(0);
+    }
+    // The pointer off the tree, where the menu was: a photo pointed at grows.
+    await page.mouse.move(1, 1);
+    await settle(page);
+    // Its ring, its name and its people, with Show's own room round them (D102).
+    expect
+      .soft(await outOfView(page, { room: 0.2, family: HAMID_AND_HAWA }), "out of view, Show")
+      .toEqual([]);
+    await picture("discs-show-family");
   });
 
   await test.step("still Discs when the page loads again", async () => {

@@ -1,4 +1,5 @@
 import { type GroupProps, type PanelProps, usePanelRef } from "react-resizable-panels";
+import { holdPanel, panelResized } from "@/lib/notesBeside";
 
 const KEY = "ancestree:person-panel-width";
 export const PANEL_WIDTH = 440; // px, until it's made wider or narrower
@@ -26,10 +27,15 @@ export function saveWidth(width: number): void {
  * The person panel's width remembered: beside the tree, the timeline and the map,
  * it opens as wide as it was last made, by its handle or the keyboard. A change of the
  * window's size isn't a choice, and isn't kept. The group takes `group`, the panel `panel`.
+ * Docked so, it tells the notes in the corner where it is, as it opens and as its handle moves,
+ * so they stand beside it rather than over it (D103).
  */
 export function usePanelWidth(): {
   group: Pick<GroupProps, "onLayoutChanged">;
-  panel: Pick<PanelProps, "panelRef" | "defaultSize" | "minSize" | "maxSize">;
+  panel: Pick<
+    PanelProps,
+    "panelRef" | "defaultSize" | "minSize" | "maxSize" | "elementRef" | "onResize"
+  >;
 } {
   const panelRef = usePanelRef();
   return {
@@ -39,7 +45,14 @@ export function usePanelWidth(): {
         if (isUserInteraction && size) saveWidth(size.inPixels);
       },
     },
-    // Read as it opens, so a width chosen on one view is the next view's too.
-    panel: { panelRef, defaultSize: loadWidth(), minSize: NARROWEST, maxSize: "60" },
+    panel: {
+      panelRef,
+      // Read as it opens, so a width chosen on one view is the next view's too.
+      defaultSize: loadWidth(),
+      minSize: NARROWEST,
+      maxSize: "60",
+      elementRef: holdPanel,
+      onResize: panelResized,
+    },
   };
 }

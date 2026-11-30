@@ -282,7 +282,7 @@ On the tree, the timeline and the map, **Show everyone**, or **F**, shows everyt
 
 Undo works for almost everything: adding, changing, linking and removing people. Press **Ctrl+Z** to undo and **Ctrl+Y** to redo. Undo reaches back to when AncesTree last started. An undo is done whole or not at all: if part of it can't be put back, nothing is, and it says why.
 
-*Notes:* after a change, one note at the bottom right says what was done. Anything worth a second look is inside it, such as someone who may be in the tree already, each with its own button, and its **Undo** or **Open** stays beside it. Point at a note to keep it there.
+*Notes:* after a change, one note at the bottom right says what was done; while someone's panel is open beside the tree, the timeline or the map, at the foot of the view beside it, clear of the panel, and on the map clear of the place list too, where there's the room. On the tree, the person you've chosen and their **+** buttons move up, clear of it. Anything worth a second look is inside it, such as someone who may be in the tree already, each with its own button, and its **Undo** or **Open** stays beside it. Point at a note to keep it there.
 
 To find someone quickly, click **Search people…** (or press **Ctrl+K**), and type part of their name or nickname. Click a name to fly to them on the tree. Typing the start of two words also works: "sit rah" finds Siti binti Rahman.
 
@@ -381,7 +381,7 @@ What you choose shows as small labels under the tools. Click **×** on a label t
 
 <img src="guide/app-tree-centre.png" alt="The Centre menu, listing the families in the tree" width="929">
 
-Click **Centre:** to see the families in the tree: the main one, its branches, and the families who married in. Click **Centre the tree here** to put one in the middle, or **Show** to light it up. **Use the oldest ancestor** puts the tree back as it was. "Centre" always means this: whom the tree has in its middle.
+Click **Centre:** to see the families in the tree: the main one, its branches, and the families who married in. Point at one to light up its people on the tree. Click **Show** to bring it into view, its people with its rings and their names, or **Centre the tree here** to put it in the middle. **Use the oldest ancestor** puts the tree back as it was. "Centre" always means this: whom the tree has in its middle.
 
 ### Colours
 

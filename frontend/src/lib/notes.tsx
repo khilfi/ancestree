@@ -20,7 +20,9 @@ export function NoteLines({ lines, close }: { lines: NoteLine[]; close: () => vo
           {line.warning && (
             <TriangleAlertIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-warning" />
           )}
-          <span className="min-w-0 flex-1">{line.words}</span>
+          {/* Asking for 96 pixels: with less beside its button, the button drops below (D103). At the
+              usual width of a note they have 104. */}
+          <span className="min-w-0 flex-1 basis-24">{line.words}</span>
           {line.button && (
             <Button
               size="xs"

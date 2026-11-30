@@ -1,5 +1,5 @@
 import type { Locator, Page } from "@playwright/test";
-import { expect, test } from "./fixtures";
+import { expect, slowly, test, underNotes } from "./fixtures";
 
 /*
  * Adding people faster: someone new, then her parents, her husband and three
@@ -34,6 +34,18 @@ async function add(
   await expect(page.getByText(`Added ${someone.name}.`)).toBeVisible();
 }
 
+/** The + buttons beside her, free of the notes that are up (D103), as each is wanted: once, at a
+ *  small size, a note of 15 seconds was over them. */
+async function clearOfNotes(page: Page): Promise<void> {
+  await expect(page.locator("[data-sonner-toast]").first()).toBeVisible();
+  await expect
+    .poll(() => underNotes(page), {
+      message: "the + buttons under a note",
+      timeout: slowly(2_000),
+    })
+    .toEqual([]);
+}
+
 test("a new person with parents, a spouse and three children, in under 2 minutes", async ({
   page,
   picture,
@@ -61,6 +73,7 @@ test("a new person with parents, a spouse and three children, in under 2 minutes
   // Beside her on the tree: + Parent, + Spouse and + Child.
   const beside = page.getByRole("group", { name: "Add to Aina" });
   await expect(beside).toBeVisible();
+  await clearOfNotes(page); // her own note, up for 4 seconds
   await picture("add-beside");
 
   await test.step("her parents, one after the other", async () => {
@@ -87,6 +100,7 @@ test("a new person with parents, a spouse and three children, in under 2 minutes
   });
 
   await test.step("her husband", async () => {
+    await clearOfNotes(page);
     await beside.getByRole("button", { name: "+ Spouse" }).click();
     const spouse = page.getByRole("dialog", { name: "Add a husband or wife of Aina binti Johari" });
     await expect(spouse.getByRole("combobox", { name: "Gender" })).toHaveText("Male");
@@ -100,6 +114,7 @@ test("a new person with parents, a spouse and three children, in under 2 minutes
   });
 
   await test.step("their three children", async () => {
+    await clearOfNotes(page);
     await beside.getByRole("button", { name: "+ Child" }).click();
     const children = page.getByRole("dialog", { name: "Add a child of Aina binti Johari" });
     await expect(children.getByRole("combobox", { name: "Other parent" })).toHaveText(
@@ -145,7 +160,8 @@ test("a new person with parents, a spouse and three children, in under 2 minutes
   await picture("added-family");
   expect(Date.now() - started, "the whole family added in under 2 minutes").toBeLessThan(120_000);
 
-  // Each date kept as it was read.
+  // Each date kept as it was read. The notes are still up, beside the panel (D103): on GitHub's
+  // Linux machine, they were once over Adam, low in her relatives, and took his click.
   await panel.getByRole("button", { name: /^Adam bin Hafiz / }).click();
   await expect(panel.getByRole("heading", { name: "Adam bin Hafiz", level: 2 })).toBeVisible();
   await expect(panel.getByText("between 1976 and 1978", { exact: true })).toBeVisible();

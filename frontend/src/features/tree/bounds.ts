@@ -8,7 +8,9 @@ import { ARC_LABEL, polar, type Ring, type RingLayout, ringText } from "./rings"
  * other layouts' rows and bands with their words. **Show everyone**, and F, fit the view to it,
  * not to the people alone as React Flow's own fitting does: the rings are drawn apart from them
  * (`RingsBackdrop.tsx`), and with Discs the topmost married-in family's ring and its couple's
- * name were left past the canvas's top. The first view frames it too, where it all fits.
+ * name were left past the canvas's top. The first view frames it too, where it all fits. The
+ * Centre menu's **Show** frames one family's part of it (`familyBounds`, D102): with Discs, a
+ * married-in family whose people sat inside its disc had the disc's top and its name cut.
  */
 
 /** A box: its top-left corner and its size, as React Flow's `fitBounds` takes it. */
@@ -119,4 +121,26 @@ export function drawingBounds(drawing: Drawing, measure: Measure = estimate): Bo
     width: edges.right - edges.left,
     height: edges.bottom - edges.top,
   };
+}
+
+/** One family, as the Centre menu's **Show** frames it (D102): its people (those of `people` on
+ *  the canvas) with their names, and its own rings, whole or a fan's arcs, with what they say;
+ *  nobody else, and no other family's rings. Tucked in, a married-in family has no rings of its
+ *  own, its people being on its host's: they and their names alone. Null when none of it is
+ *  drawn. */
+export function familyBounds(
+  nodes: readonly (Placed & { id: string })[],
+  rings: readonly Ring[],
+  family: { unit: string; people: ReadonlySet<string> },
+  measure: Measure = estimate,
+): Box | null {
+  return drawingBounds(
+    {
+      nodes: nodes.filter((node) => family.people.has(node.id)),
+      rings: rings.filter((ring) => ring.unit === family.unit),
+      tray: null,
+      guides: [],
+    },
+    measure,
+  );
 }

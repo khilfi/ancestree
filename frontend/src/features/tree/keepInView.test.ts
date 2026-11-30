@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { anyoneInView, nudge } from "./keepInView";
+import { anyoneInView, lift, nudge } from "./keepInView";
 
 /*
  * The person clicked stays in view: when their panel opens, the canvas narrows from
@@ -74,6 +74,49 @@ describe("nudge", () => {
 
   it("leaves someone bigger than the canvas as they are", () => {
     expect(nudge({ left: -500, top: 0, right: 1500, bottom: 100 }, CANVAS).x).toBe(0);
+  });
+});
+
+/*
+ * The notes in the corner (D103), at the foot of the tree beside the panel: someone chosen, and
+ * the buttons below them, are lifted clear of them, as far as the canvas's top lets them be.
+ */
+describe("lift", () => {
+  // At 800 × 600 the canvas beside the panel: one note, 58 high, 24 from the foot; a whole stack
+  // of them would be 28 higher.
+  const note = { left: 24, top: 355, right: 336, bottom: 413, stackTop: 327 };
+  const someone = (top: number, left = 80) => ({ left, top, right: left + 200, bottom: top + 138 });
+
+  it("leaves them where they are while no note is over them or their buttons", () => {
+    expect(lift(someone(100), note)).toBe(0);
+    expect(lift(someone(209), note)).toBe(0); // their buttons' foot 8 above the note
+    expect(lift(someone(210), note)).toBe(327 - 20 - 348); // and nearer
+    expect(lift(someone(300, 360), note)).toBe(0); // beside it
+    expect(lift(someone(430), note)).toBe(0); // below it, going off the canvas's foot
+    expect(lift(someone(300), null)).toBe(0);
+  });
+
+  it("lifts them clear of a whole stack, so the notes that stack up after move nothing", () => {
+    const up = lift(someone(250), note);
+    expect(250 + 138 + up).toBe(327 - 20);
+    const stacked = { ...note, top: 327 };
+    expect(lift(someone(250 + up), stacked)).toBe(0);
+    // Nor do notes a little taller, as one with a button of its own is.
+    expect(lift(someone(250 + up), { ...note, top: 318, stackTop: 318 })).toBe(0);
+  });
+
+  it("lifts them again for a taller note, and never back down as one goes", () => {
+    const tall = { ...note, top: 289, stackTop: 261 };
+    expect(181 + 138 + lift(someone(181), tall)).toBe(261 - 20);
+    expect(lift(someone(115), note)).toBe(0);
+    expect(lift(someone(115), null)).toBe(0);
+  });
+
+  it("stops at the canvas's top, below the toolbar, where there isn't the room", () => {
+    const huge = { ...note, top: 60, stackTop: 32 };
+    expect(lift(someone(200), huge)).toBe(8 - 200);
+    expect(lift(someone(8), huge)).toBe(0); // there already
+    expect(lift(someone(-40), huge)).toBe(0); // and never pulled down
   });
 });
 

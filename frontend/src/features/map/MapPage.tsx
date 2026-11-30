@@ -44,6 +44,7 @@ import { FilterChips, FilterMenu } from "@/features/tree/FilterMenu";
 import { applyFilter, readView, withView, writeView } from "@/features/tree/filters";
 import { colourer } from "@/features/tree/toFlow";
 import { useNarrow, useTouch } from "@/lib/media";
+import { holdList, listMoved } from "@/lib/notesBeside";
 import { showError } from "@/lib/notify";
 import { formatPlace } from "@/lib/people";
 import { onPlane } from "./geo";
@@ -143,6 +144,9 @@ export function MapPage() {
       setListOpen(true);
     }
   }, [panelOpen, beside, listOpen, areaWidth]);
+  // The notes stand clear of the list (D103), wherever the map's area leaves it.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the area's width moves it
+  useEffect(listMoved, [areaWidth]);
 
   const settings = useTreeSettings();
   const colours = sample ? "branch" : (settings.data?.colours ?? "branch");
@@ -425,12 +429,18 @@ export function MapPage() {
             (narrow ? (
               <div className="absolute inset-0 z-10 overflow-y-auto bg-card">{list}</div>
             ) : beside ? (
-              <div className="w-72 shrink-0 overflow-y-auto border-l border-border bg-card">
+              <div
+                ref={holdList}
+                className="w-72 shrink-0 overflow-y-auto border-l border-border bg-card"
+              >
                 {list}
               </div>
             ) : (
               // Over the map, at its side, where beside it would leave the map too little.
-              <div className="absolute inset-y-0 right-0 z-10 w-72 max-w-full overflow-y-auto border-l border-border bg-card shadow-lg">
+              <div
+                ref={holdList}
+                className="absolute inset-y-0 right-0 z-10 w-72 max-w-full overflow-y-auto border-l border-border bg-card shadow-lg"
+              >
                 {list}
               </div>
             ))}

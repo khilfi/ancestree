@@ -112,6 +112,9 @@ test("Esc ends Find relationship, then closes the panel, back on them on the tre
 test("Esc in Add a relative asks before a typed name goes", async ({ page }) => {
   await page.goto("/tree");
   await findPerson(page, "Rokiah binti Salleh");
+  // The tree still first: it glides to her, and once, a click on + Child as it moved opened
+  // nothing: your answer of 28 Nov 2026.
+  await treeStill(page);
   await page
     .getByRole("group", { name: "Add to Rokiah" })
     .getByRole("button", { name: "+ Child" })

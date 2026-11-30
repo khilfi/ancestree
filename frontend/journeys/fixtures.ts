@@ -155,6 +155,54 @@ function changing(page: Page): Locator[] {
   ];
 }
 
+/** No note left, the pointer moved off them, as one pointed at stays open, and each waited out:
+ *  once the pointer leaves, each takes its whole time again (sonner counts by the pages' clock,
+ *  which stands still), and six held notes took 16 seconds to go. */
+export async function notesGone(page: Page): Promise<void> {
+  await page.mouse.move(1, 1);
+  await expect(page.locator("[data-sonner-toast]")).toHaveCount(0, { timeout: slowly(45_000) });
+}
+
+/** The + buttons beside the person chosen on the tree that a note is over (D103), by their
+ *  words; "not drawn" where there are none. */
+export async function underNotes(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const buttons = [...document.querySelectorAll('[role="group"][aria-label^="Add to "] button')];
+    if (!buttons.length) return ["not drawn"];
+    const notes = [...document.querySelectorAll('[data-sonner-toast][data-visible="true"]')].map(
+      (note) => note.getBoundingClientRect(),
+    );
+    return buttons.flatMap((button) => {
+      const box = button.getBoundingClientRect();
+      const over = notes.some(
+        (note) =>
+          note.left < box.right &&
+          note.right > box.left &&
+          note.top < box.bottom &&
+          note.bottom > box.top,
+      );
+      return over ? [button.textContent ?? ""] : [];
+    });
+  });
+}
+
+/** Taken without Family facts' *This month* (D103), which follows the engine's clock, the
+ *  computer's own: its row left out, not masked, as it's as high as its month has birthdays and
+ *  moves what's under it. Put back after. */
+async function withoutThisMonth(page: Page, take: () => Promise<void>): Promise<void> {
+  const row = page.locator("div:has(> dt)").filter({ has: page.getByText(/^This month \(/) });
+  const show = (display: string) =>
+    row.evaluateAll((rows, value) => {
+      for (const each of rows) (each as HTMLElement).style.display = value;
+    }, display);
+  await show("none");
+  try {
+    await take();
+  } finally {
+    await show("");
+  }
+}
+
 /** What the top bar names, opened as a user does: its button or link where the bar has room for
  *  its words, else its item in **More**. */
 export async function fromTopBar(page: Page, name: string | RegExp): Promise<void> {
@@ -249,9 +297,11 @@ export const test = base.extend<Fixtures & Options>({
     await use(async (name, options = {}) => {
       await settled(page, quietOf.get(page) ?? (async () => {}));
       const size = page.viewportSize();
-      await expect(page).toHaveScreenshot(`${name}-${size?.width}x${size?.height}.png`, {
-        mask: [...changing(page), ...(options.mask ?? [])],
-      });
+      await withoutThisMonth(page, () =>
+        expect(page).toHaveScreenshot(`${name}-${size?.width}x${size?.height}.png`, {
+          mask: [...changing(page), ...(options.mask ?? [])],
+        }),
+      );
     });
   },
 });
