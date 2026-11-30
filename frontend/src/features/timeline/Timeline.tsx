@@ -451,6 +451,9 @@ export function Timeline({
                 onSelect={onSelect}
                 onFocus={() => setFocused(row.key)}
                 onBlur={(event) => {
+                  // Where the list has been scrolled to, its scroll not yet heard of on a busy
+                  // computer: the lanes there stay drawn as the focus leaves them.
+                  if (scroller.current) setScrollTop(scroller.current.scrollTop);
                   // Gone from the lanes, rather than on to the next.
                   const lanes = event.currentTarget.parentElement;
                   if (!lanes?.contains(event.relatedTarget)) setFocused(null);

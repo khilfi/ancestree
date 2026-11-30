@@ -222,6 +222,14 @@ test("the note in the window's corner once the panel closes, and beside it once 
   await page.goBack();
   await expect(panel).toBeVisible();
   await expect(note).toBeVisible();
+  // The panel has its width a moment after it's drawn, and the note its place a moment after that:
+  // on GitHub's Mac, it was looked at in between, 14 pixels in from the corner.
+  await expect
+    .poll(async () => {
+      const now = await placed(page, note);
+      return now.note.x + now.note.width < now.handle.x;
+    }, "the note, beside the panel as it opens again")
+    .toBe(true);
   beside(await placed(page, note));
 });
 

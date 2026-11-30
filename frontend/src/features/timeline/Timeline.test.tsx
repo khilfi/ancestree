@@ -206,4 +206,40 @@ describe("the timeline by keyboard", () => {
       if (tall) Object.defineProperty(HTMLElement.prototype, "clientHeight", tall);
     }
   });
+
+  it("keeps the lanes Tab has reached, as the focus leaves them before the scroll catches up", () => {
+    // The browser has scrolled the list to the lane reached; the page hears of it a frame later.
+    // Tab on, quicker than that, the last lane was taken away as the focus left the timeline,
+    // and drawn again after: on GitHub's Mac, at 800 × 600, the keyboard journey never reached
+    // the lane drawn again (21 Nov and 1 Dec 2026).
+    const tall = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get: () => 344, // the list at 800 × 600
+    });
+    try {
+      const container = show();
+      const list = scroller(container);
+      const furthest =
+        Number.parseFloat((list.firstElementChild as HTMLElement).style.height) - 344;
+      const reached = new Set<HTMLElement>();
+      let at = -1;
+      for (;;) {
+        const next = drawn(container).find(({ top }) => top > at);
+        if (!next) break;
+        act(() => next.button.focus());
+        reached.add(next.button);
+        at = next.top;
+        list.scrollTop = Math.min(Math.max(0, at - 172), furthest); // to its middle, unheard
+      }
+      expect(reached.size).toBeGreaterThan(40);
+
+      act(() => container.querySelector<HTMLButtonElement>("button:not([aria-label])")?.focus());
+      const left = drawn(container);
+      expect(left.at(-1)?.top).toBe(at); // the last is there still
+      expect(left.filter(({ button }) => !reached.has(button))).toEqual([]);
+    } finally {
+      if (tall) Object.defineProperty(HTMLElement.prototype, "clientHeight", tall);
+    }
+  });
 });
