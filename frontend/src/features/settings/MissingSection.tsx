@@ -6,9 +6,20 @@ import {
   ChevronRightIcon,
   ExternalLinkIcon,
 } from "lucide-react";
-import { lazy, type ReactNode, Suspense, useMemo, useState } from "react";
+import {
+  type FocusEvent,
+  lazy,
+  type ReactNode,
+  type RefObject,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link } from "react-router";
 import { toast } from "sonner";
+import { useKeepersAlone } from "@/api/familyFolder";
 import { useMapPacks } from "@/api/mapPacks";
 import {
   useChildrenOrder,
@@ -31,7 +42,7 @@ import type {
   ParentLoop,
   Place,
 } from "@/api/types";
-import { CanEdit } from "@/app/copy";
+import { CanEdit, useCanEdit } from "@/app/copy";
 import { Failed } from "@/components/Failed";
 import { Hint } from "@/components/Hint";
 import { PersonAvatar } from "@/components/PersonAvatar";
@@ -91,6 +102,36 @@ function whoIs(graph: Graph, byId: Map<string, GraphPerson>) {
   };
 }
 
+/**
+ * The keyboard's place in a list that shrinks as you go: a row filled in goes, and the focus with
+ * it, back to the top of the window. It goes to the row that takes its place, or to the list's
+ * heading after the last one.
+ */
+function useKeepPlace(own: RefObject<HTMLElement | null>) {
+  const had = useRef<{ row: Element; at: number } | null>(null);
+  const rows = () => [...(own.current?.querySelectorAll<HTMLElement>("ul > li") ?? [])];
+  useEffect(() => {
+    const was = had.current;
+    if (!was || was.row.isConnected) return;
+    had.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const left = rows();
+    const next = left[Math.min(was.at, left.length - 1)];
+    if (next) next.tabIndex = -1;
+    (next ?? own.current?.querySelector("button"))?.focus({ preventScroll: true });
+  });
+  return {
+    onFocus: (event: FocusEvent) => {
+      const row = event.target.closest("ul > li");
+      had.current = row ? { row, at: rows().indexOf(row as HTMLElement) } : null;
+    },
+    // A button switched off while its answer is on its way still had it last.
+    onBlur: (event: FocusEvent) => {
+      if (!event.target.matches(":disabled")) had.current = null;
+    },
+  };
+}
+
 function Section({
   title,
   count,
@@ -106,9 +147,15 @@ function Section({
   showing?: string; // what that link says
   children: ReactNode;
 }) {
-  const [open, setOpen] = useState(count > 0);
+  // Open once there's something in it, which may be a moment after the rest: the map and the
+  // family's facts answer later. Then as you leave it, saying it's done once it's emptied.
+  const [chosen, setOpen] = useState<boolean | null>(null);
+  if (chosen === null && count > 0) setOpen(true);
+  const open = chosen === true;
+  const own = useRef<HTMLElement>(null);
+  const place = useKeepPlace(own);
   return (
-    <section className="rounded-xl border border-border bg-card">
+    <section ref={own} {...place} className="rounded-xl border border-border bg-card">
       <header className="flex items-center gap-2 px-4 py-3">
         <button
           type="button"
@@ -196,12 +243,19 @@ function GenderRow({ person, about }: { person: GraphPerson; about: string }) {
   return (
     <li className="flex flex-wrap items-center gap-2 py-2">
       <Who person={person} about={about} />
-      <Button variant="outline" size="sm" disabled={patch.isPending} onClick={() => set("male")}>
-        Man
-      </Button>
-      <Button variant="outline" size="sm" disabled={patch.isPending} onClick={() => set("female")}>
-        Woman
-      </Button>
+      <CanEdit>
+        <Button variant="outline" size="sm" disabled={patch.isPending} onClick={() => set("male")}>
+          Man
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={patch.isPending}
+          onClick={() => set("female")}
+        >
+          Woman
+        </Button>
+      </CanEdit>
       <Open id={person.id} />
     </li>
   );
@@ -229,27 +283,43 @@ function BirthRow({ person, about }: { person: GraphPerson; about: string }) {
         <Who person={person} about={about} />
         <Open id={person.id} />
       </div>
-      <div className="flex flex-wrap items-start gap-2 pl-10">
-        <DatePicker
-          id={`born-${person.id}`}
-          label={`${person.full_name}'s date of birth`}
-          value={date}
-          onChange={setDate}
-        />
-        <Button size="sm" disabled={!ready || patch.isPending} onClick={save}>
-          Save
-        </Button>
-      </div>
+      <CanEdit>
+        <div className="flex flex-wrap items-start gap-2 pl-10">
+          <DatePicker
+            id={`born-${person.id}`}
+            label={`${person.full_name}'s date of birth`}
+            value={date}
+            onChange={setDate}
+          />
+          <Button size="sm" disabled={!ready || patch.isPending} onClick={save}>
+            Save
+          </Button>
+        </div>
+      </CanEdit>
     </li>
   );
 }
 
-function OrderGroup({ parents, kids }: { parents: FactPerson[]; kids: FactPerson[] }) {
+/** An arrow with nowhere to go looks switched off, but keeps the keyboard's place: it may be the
+ *  one just pressed. */
+const ARROW = "aria-disabled:pointer-events-none aria-disabled:opacity-50";
+
+function OrderGroup({
+  parents,
+  kids,
+  unknown,
+}: {
+  parents: FactPerson[]; // named; none where neither is known
+  kids: FactPerson[];
+  unknown: string; // the unknown parent they share, where no parent is named
+}) {
   const [order, setOrder] = useState(kids);
-  const parent = parents[0]?.id ?? "";
+  const canEdit = useCanEdit();
+  const parent = parents[0]?.id ?? unknown;
   const save = useChildrenOrder(parent);
   const move = (index: number, by: number) =>
     setOrder((now) => {
+      if (index + by < 0 || index + by >= now.length) return now;
       const next = [...now];
       const [item] = next.splice(index, 1);
       if (item) next.splice(index + by, 0, item);
@@ -262,46 +332,50 @@ function OrderGroup({ parents, kids }: { parents: FactPerson[]; kids: FactPerson
         <span className="font-medium">
           {parents.map((p) => p.name).join(" & ") || "unknown parents"}
         </span>
-        , eldest first:
+        {canEdit ? ", eldest first:" : `: ${order.map((child) => child.name).join(", ")}`}
       </p>
-      <ol className="space-y-1 pl-2">
-        {order.map((child, index) => (
-          <li key={child.id} className="flex items-center gap-2 text-sm">
-            <span className="w-5 text-right text-faint tabular-nums">{index + 1}</span>
-            <span className="min-w-0 flex-1 truncate">{child.name}</span>
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              aria-label={`Move ${child.name} up`}
-              disabled={index === 0}
-              onClick={() => move(index, -1)}
-            >
-              <ArrowUpIcon />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              aria-label={`Move ${child.name} down`}
-              disabled={index === order.length - 1}
-              onClick={() => move(index, 1)}
-            >
-              <ArrowDownIcon />
-            </Button>
-          </li>
-        ))}
-      </ol>
-      <Button
-        size="sm"
-        disabled={!parent || save.isPending}
-        onClick={() =>
-          save.mutate(
-            order.map((child) => child.id),
-            { onSuccess: () => toast.success("Saved the birth order."), onError: showError },
-          )
-        }
-      >
-        Save this order
-      </Button>
+      <CanEdit>
+        <ol className="space-y-1 pl-2">
+          {order.map((child, index) => (
+            <li key={child.id} className="flex items-center gap-2 text-sm">
+              <span className="w-5 text-right text-faint tabular-nums">{index + 1}</span>
+              <span className="min-w-0 flex-1 truncate">{child.name}</span>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label={`Move ${child.name} up`}
+                aria-disabled={index === 0}
+                className={ARROW}
+                onClick={() => move(index, -1)}
+              >
+                <ArrowUpIcon />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label={`Move ${child.name} down`}
+                aria-disabled={index === order.length - 1}
+                className={ARROW}
+                onClick={() => move(index, 1)}
+              >
+                <ArrowDownIcon />
+              </Button>
+            </li>
+          ))}
+        </ol>
+        <Button
+          size="sm"
+          disabled={!parent || save.isPending}
+          onClick={() =>
+            save.mutate(
+              order.map((child) => child.id),
+              { onSuccess: () => toast.success("Saved the birth order."), onError: showError },
+            )
+          }
+        >
+          Save this order
+        </Button>
+      </CanEdit>
     </li>
   );
 }
@@ -391,6 +465,7 @@ function BirthParentsRow({ found, byId }: { found: BirthParents; byId: Map<strin
 
 function UnknownRow({ id, kids }: { id: string; kids: GraphPerson[] }) {
   const fill = useFillIn(id);
+  const canEdit = useCanEdit();
   const [name, setName] = useState("");
   const first = kids[0];
   const submit = () =>
@@ -415,21 +490,25 @@ function UnknownRow({ id, kids }: { id: string; kids: GraphPerson[] }) {
           {kids.map((kid) => shortName(kid)).join(", ") || "no one"}
         </span>
       </span>
-      <GrowingText
-        aria-label="Their name"
-        placeholder="Their name…"
-        className="w-48"
-        value={name}
-        onChange={(event) => setName(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && name.trim()) submit();
-        }}
-      />
-      <Button size="sm" disabled={!name.trim() || fill.isPending} onClick={submit}>
-        Fill in
-      </Button>
+      <CanEdit>
+        <GrowingText
+          aria-label="Their name"
+          placeholder="Their name…"
+          className="w-48"
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && name.trim() && !fill.isPending) submit();
+          }}
+        />
+        <Button size="sm" disabled={!name.trim() || fill.isPending} onClick={submit}>
+          Fill in
+        </Button>
+      </CanEdit>
       {first && (
-        <Hint label="Or choose someone already in the tree">
+        <Hint
+          label={canEdit ? "Or choose someone already in the tree" : "Where they are on the tree"}
+        >
           <Button asChild variant="ghost" size="sm">
             <Link to={`/tree?person=${first.id}&focus=1`}>On the tree</Link>
           </Button>
@@ -445,9 +524,11 @@ function PhotoRow({ person, about }: { person: GraphPerson; about: string }) {
   return (
     <li className="flex flex-wrap items-center gap-2 py-2">
       <Who person={person} about={about} />
-      <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
-        Add a photo
-      </Button>
+      <CanEdit>
+        <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
+          Add a photo
+        </Button>
+      </CanEdit>
       {open && detail.data && (
         <PhotoDialog person={detail.data} open={open} onOpenChange={setOpen} />
       )}
@@ -462,9 +543,11 @@ function PlaceRow({ person, about }: { person: GraphPerson; about: string }) {
         <Who person={person} about={about} />
         <Open id={person.id} />
       </div>
-      <div className="pl-10">
-        <PlaceFix person={person} field="residence" />
-      </div>
+      <CanEdit>
+        <div className="pl-10">
+          <PlaceFix person={person} field="residence" />
+        </div>
+      </CanEdit>
     </li>
   );
 }
@@ -511,21 +594,23 @@ function ExactRow({
     <li className="space-y-1.5 py-2">
       <div className="flex items-center gap-2">
         <Who person={person} about={[about, where, MARK[located.exact ?? "town"]].join(" · ")} />
-        {here && (
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={patch.isPending}
-            onClick={() =>
-              put(here, `${shortName(person)}'s place is confirmed: a pin on the map.`)
-            }
-          >
-            Confirm
+        <CanEdit>
+          {here && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={patch.isPending}
+              onClick={() =>
+                put(here, `${shortName(person)}'s place is confirmed: a pin on the map.`)
+              }
+            >
+              Confirm
+            </Button>
+          )}
+          <Button variant="outline" size="sm" onClick={() => setOpen((now) => !now)}>
+            Place it
           </Button>
-        )}
-        <Button variant="outline" size="sm" onClick={() => setOpen((now) => !now)}>
-          Place it
-        </Button>
+        </CanEdit>
         <Open id={person.id} />
       </div>
       {open && located.lat != null && located.lon != null && (
@@ -597,9 +682,11 @@ function MovedRow({ person, entry, wrong, about }: Mixed & { about: string }) {
     <li className="py-2">
       <div className="flex items-center gap-2">
         <Who person={person} about={[about, what].filter(Boolean).join(" · ")} />
-        <Button variant="outline" size="sm" onClick={move} disabled={patch.isPending}>
-          {wrong.home ? "Move it to Where they live" : "Clear the place of death"}
-        </Button>
+        <CanEdit>
+          <Button variant="outline" size="sm" onClick={move} disabled={patch.isPending}>
+            {wrong.home ? "Move it to Where they live" : "Clear the place of death"}
+          </Button>
+        </CanEdit>
         <Open id={person.id} />
       </div>
     </li>
@@ -683,6 +770,8 @@ export function MissingSection() {
   const graph = useGraph();
   const facts = useFamilyFacts(true);
   const map = useFamilyMap();
+  const canEdit = useCanEdit(); // where nothing can be changed, only what's missing is said
+  const offered = useKeepersAlone() === "offered"; // the keeper's own, until it's answered
   const data = graph.data;
   const lives = map.data;
   const lists = useMemo(() => {
@@ -749,8 +838,11 @@ export function MissingSection() {
       <section className="space-y-1 rounded-xl border border-border bg-card p-5">
         <h2 className="font-semibold">What's missing</h2>
         <p className="max-w-2xl text-sm text-faint">
-          What your family's record doesn't say yet, each with a quick way to fill it in. Every fix
-          can be undone, and nothing is guessed.
+          {canEdit
+            ? "What your family's record doesn't say yet, each with a quick way to fill it in. Every fix can be undone, and nothing is guessed."
+            : offered
+              ? "What your family's record doesn't say yet. It can't be filled in until your offer of the family is answered."
+              : "What your family's record doesn't say yet. It can't be filled in on this computer: if you know any of it, tell the family's keeper."}
         </p>
         <p className="text-sm text-foreground">
           Genders {share(total - lists.gender.length, total)} · birth years{" "}
@@ -767,8 +859,8 @@ export function MissingSection() {
         <Section title="A loop of parents" count={lists.loops.length} done="">
           <p className="py-1 text-sm text-faint">
             Someone is recorded as their own ancestor, so one of these links is wrong. The tree is
-            drawn without the newest of them, the likeliest mistake: take it out here, or open them
-            and put it right.
+            drawn without the newest of them, the likeliest mistake
+            {canEdit && ": take it out here, or open them and put it right"}.
           </p>
           <ul className="divide-y divide-border">
             {lists.loops.map((loop) => (
@@ -782,8 +874,8 @@ export function MissingSection() {
         <Section title="A child with three birth parents" count={lists.crowded.length} done="">
           <p className="py-1 text-sm text-faint">
             No one has more than two birth parents, so one of these links is wrong. The newest is
-            the likeliest mistake: take it out here, or open them and change its kind, to adoptive,
-            say.
+            the likeliest mistake
+            {canEdit && ": take it out here, or open them and change its kind, to adoptive, say"}.
           </p>
           <ul className="divide-y divide-border">
             {lists.crowded.map((found) => (
@@ -832,6 +924,10 @@ export function MissingSection() {
               key={group.children.map((c) => c.id).join()}
               parents={group.parents}
               kids={group.children}
+              unknown={
+                lists.unknown.find(({ kids }) => kids.some((k) => k.id === group.children[0]?.id))
+                  ?.id ?? ""
+              }
             />
           ))}
         </ul>
@@ -936,8 +1032,9 @@ export function MissingSection() {
         done="No one seems to be in the tree twice."
       >
         <p className="py-1 text-sm text-faint">
-          The same name, and birth years close or not known. If two are one person, Same person as…
-          makes them one, and Undo takes it back.
+          The same name, and birth years close or not known.
+          {canEdit &&
+            " If two are one person, Same person as… makes them one, and Undo takes it back."}
         </p>
         <Rows
           items={lists.twice}

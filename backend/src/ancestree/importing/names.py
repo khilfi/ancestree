@@ -1,6 +1,7 @@
 """Names as written in older files: tidying them, matching them, and what they say about gender."""
 
 import re
+from unicodedata import category, normalize
 
 from ancestree.domain.person import Gender
 
@@ -19,7 +20,10 @@ def clean_spaces(text: str) -> str:
 
 
 def match_key(name: str) -> str:
-    """How names are compared: case, spacing, apostrophes, brackets and * don't count."""
+    """How names are compared: case, spacing, apostrophes, brackets and * don't count. Nor does
+    what can't be seen: an accent kept as a letter and its mark, as a Mac may write it, or the
+    marks that come with a name copied from a chat."""
+    name = "".join(c for c in normalize("NFC", name) if category(c) != "Cf")
     text = _BRACKETED.sub(" ", name.translate(_APOSTROPHES)).replace("*", " ")
     return clean_spaces(text).casefold()
 

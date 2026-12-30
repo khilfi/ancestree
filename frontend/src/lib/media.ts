@@ -15,8 +15,10 @@ function useMedia(query: string): boolean {
 }
 
 /** A phone, or a window as narrow (below Tailwind's md): panels take the whole screen. */
+export const NARROW = "(max-width: 767px)";
+
 export function useNarrow(): boolean {
-  return useMedia("(max-width: 767px)");
+  return useMedia(NARROW);
 }
 
 /** A finger rather than a mouse: say "tap", and leave out keyboard shortcuts. */

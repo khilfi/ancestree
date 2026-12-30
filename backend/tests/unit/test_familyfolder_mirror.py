@@ -4,6 +4,7 @@ stand-in for Drive's API."""
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -122,6 +123,24 @@ def test_a_file_gone_from_drive_goes_from_here_after_a_while(
     monkeypatch.setattr(mirror_module, "GONE_AFTER", 0.0)
     theirs.pull()
     assert not (theirs.local / "files/abcd.bin").exists()
+
+
+def test_a_file_gone_from_drive_goes_from_here_though_the_clock_was_ahead(
+    cloud: Cloud, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """First missed while the clock was a year ahead, it stayed here for that year: an offer
+    withdrawn, say, was still an offer."""
+    ours, theirs, _ = two_computers(cloud, tmp_path)
+    write(ours.local, "offers/abcd.bin", b"an offer")
+    ours.push()
+    theirs.pull()
+    cloud.as_account(KEEPER).delete(cloud.find("AncesTree family/offers/abcd.bin").id)
+    here = theirs.local / "offers/abcd.bin"
+    now = time.time()
+    for at, stays in ((now + 365 * 86_400, True), (now, True), (now + 301, False)):
+        monkeypatch.setattr(time, "time", lambda at=at: at)
+        theirs.pull()
+        assert here.exists() is stays
 
 
 def test_a_connection_lost_midway_sends_nothing_twice(cloud: Cloud, tmp_path: Path) -> None:

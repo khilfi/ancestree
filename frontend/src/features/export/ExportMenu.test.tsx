@@ -9,9 +9,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { createMemoryRouter, RouterProvider } from "react-router";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type CopyAbout, CopyProvider } from "@/app/copy";
 import type { TreeSnapshot } from "@/features/tree/picture";
+import { NARROW } from "@/lib/media";
 import { until } from "@/viewer/looking";
 import { CopyDialog } from "./CopyDialog";
 import { ExportMenu } from "./ExportMenu";
@@ -29,6 +31,14 @@ vi.hoisted(() => {
     }
   };
 });
+
+// The picture itself is drawn by a browser: here, one of the size a test asks for.
+const drawn = vi.hoisted(() => ({ width: 900, height: 900 }));
+vi.mock("@/features/tree/picture", async (original) => ({
+  ...(await original<typeof import("@/features/tree/picture")>()),
+  treePicture: async () => ({ svg: "<svg/>", ...drawn }),
+  asPng: async () => new Blob(["png"]),
+}));
 
 const COPY: CopyAbout = {
   title: "Keluarga Contoh",
@@ -63,6 +73,10 @@ function answer() {
     }
     if (path === "/api/backups") {
       return Response.json({ folder: "", reachable: true, backups: [], bin: "Recycle Bin" });
+    }
+    if (path === "/api/downloads/picture") {
+      const detail = { code: "browser_saves", message: "Here the browser saves downloads." };
+      return Response.json({ detail }, { status: 409 });
     }
     return Response.json({ detail: "not here" }, { status: 404 });
   });
@@ -177,6 +191,37 @@ describe("Export, a short menu", () => {
     expect(onCopy).toHaveBeenCalledOnce();
   });
 
+  it("says when a big tree's PNG is too small to read, and what to save instead", async () => {
+    answer();
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "", revokeObjectURL() {} }));
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const saved = vi.spyOn(toast, "success");
+    const page = (
+      <>
+        <TreeOnScreen />
+        <ExportMenu onCopy={() => {}} />
+      </>
+    );
+    await show(page);
+    for (const [width, kind, small] of [
+      [900, "PNG", false],
+      [51_000, "PNG", true],
+      [51_000, "SVG", false],
+    ] as const) {
+      drawn.width = width;
+      saved.mockClear();
+      await open();
+      await until("Stays sharp at any size");
+      const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((one) =>
+        said(one).startsWith(kind),
+      );
+      act(() => item?.click());
+      await vi.waitFor(() => expect(saved).toHaveBeenCalledOnce());
+      const words = JSON.stringify(saved.mock.calls[0]?.[1] ?? {});
+      expect(words.includes("too small to read. Save it as SVG")).toBe(small);
+    }
+  });
+
   it("leads to the tree for its picture, away from it", async () => {
     answer();
     await show(<ExportMenu onCopy={() => {}} />);
@@ -194,10 +239,47 @@ describe("Export, a short menu", () => {
     ]);
   });
 
+  it("lists the picture's kinds in the menu itself on a phone, with no room beside it", async () => {
+    answer();
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === NARROW,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    await show(
+      <>
+        <TreeOnScreen />
+        <ExportMenu onCopy={() => {}} />
+      </>,
+      COPY,
+    );
+    expect(await open()).toEqual([
+      "PNGA picture, for printing",
+      "SVGStays sharp at any size",
+      "Import templateTo add people or correct details in Excel, and send it back",
+    ]);
+  });
+
   it("makes a copy without the full archive", async () => {
     answer();
     await show(<CopyDialog open onOpenChange={() => {}} />);
     await until("Make a view-only copy");
     expect(document.body.textContent).not.toContain("Include the full archive");
+  });
+
+  it("says before a copy is made that iPhones and iPads can't open it", async () => {
+    answer();
+    await show(<CopyDialog open onOpenChange={() => {}} />);
+    await until("Make a view-only copy");
+    expect(document.body.textContent).not.toContain("any browser");
+    expect(document.body.textContent).toContain("iPhones and iPads can't open it");
+  });
+
+  it("says a locked copy's file name leaves its title out, as it does", async () => {
+    answer();
+    await show(<CopyDialog open onOpenChange={() => {}} />);
+    await until("Shown at the top of the copy, and in its file name.");
+    act(() => document.querySelector<HTMLButtonElement>('[role="checkbox"]')?.click());
+    await until("Shown at the top of the copy. A locked copy's file name leaves it out.");
   });
 });

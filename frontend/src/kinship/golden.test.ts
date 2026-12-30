@@ -25,6 +25,67 @@ describe.each(FAMILIES)("the %s family", (name) => {
   });
 });
 
+describe("in a copy's own family", () => {
+  const { kinds, kinship } = golden("seed");
+  const someone = (id: string, gender: "male" | "female", more = {}) =>
+    ({
+      id,
+      full_name: id,
+      nickname: null,
+      gender,
+      birth_order: null,
+      born: null,
+      ...more,
+    }) as never;
+  const parent = (source: string, target: string) =>
+    ({ id: `${source}-${target}`, type: "parent", source, target, kind: "biological" }) as never;
+  const people = [
+    someone("hassan", "male"),
+    someone("aminah", "female"),
+    someone("ali", "male"),
+    someone("siti", "female"),
+  ];
+  const [hassan, aminah] = [parent("hassan", "siti"), parent("aminah", "siti")];
+  const said = (links: never[]) =>
+    new KinshipTwin(people, links, kinds, kinship).answer("ali", "siti").relations[0]?.forward.term;
+
+  it("says half-sister only where both have two parents recorded", () => {
+    const zainab = someone("zainab", "female");
+    people.push(zainab);
+    expect(said([hassan, aminah, parent("hassan", "ali")])).toBe("sister");
+    expect(said([hassan, aminah, parent("hassan", "ali"), parent("zainab", "ali")])).toMatch(
+      /half-sister/,
+    );
+  });
+
+  it("finds the nearest line where there are too many to list", () => {
+    // A brother and a sister at the top of each of 14 generations: 16,384 lines up.
+    const closed = Array.from({ length: 14 }, (_, n) => [
+      someone(`man ${n}`, "male"),
+      someone(`woman ${n}`, "female"),
+    ]).flat();
+    const up = Array.from({ length: 13 }, (_, n) =>
+      ["man", "woman"].flatMap((child) => [
+        parent(`man ${n + 1}`, `${child} ${n}`),
+        parent(`woman ${n + 1}`, `${child} ${n}`),
+      ]),
+    ).flat();
+    const links = [...up, parent("man 0", "ali"), parent("woman 0", "siti")];
+    const twin = new KinshipTwin([...people, ...closed], links, kinds, kinship);
+    const { relations } = twin.answer("ali", "siti");
+    expect(relations.map(({ path }) => path)).toEqual([
+      ["ali", "man 0", "man 1", "woman 0", "siti"],
+    ]);
+    expect(relations[0]?.shared_ancestors).toEqual(["man 1", "woman 1"]);
+  });
+
+  it("asks for someone else when the same person is chosen twice", () => {
+    const { message, relations } = new KinshipTwin(people, [], kinds, kinship).answer("ali", "ali");
+    expect(message).toBe("That's ali again: pick someone else.");
+    expect(relations).toEqual([]);
+  });
+});
+
 describe("in a family of 2,000", () => {
   it("answers as fast as the app (under 300 ms)", () => {
     const data = golden("generated");

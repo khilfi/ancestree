@@ -228,6 +228,17 @@ class FakeDrive:
             and item.owner == self.email
         ]
 
+    def own_holding(self, name: str) -> list[str]:
+        self._touch("own_holding")
+        return [
+            item.parent
+            for item in self.cloud.items.values()
+            if item.name == name
+            and not item.folder
+            and item.owner == self.email
+            and item.parent is not None
+        ]
+
     def tamper(self, file_id: str, data: bytes) -> None:
         """What an editor could do in Drive's own web page: change anyone's file."""
         self.cloud.items[file_id].data = data

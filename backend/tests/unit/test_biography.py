@@ -12,6 +12,7 @@ from PIL import Image
 from ancestree.media.photos import DISPLAY_SIZE, process_picture
 from ancestree.services.biography import join_sources, split_sources, version_of
 from ancestree.storage import biography as storage
+from ancestree.storage.files import person_dir
 
 
 def test_sources_are_the_list_under_the_last_heading() -> None:
@@ -110,3 +111,13 @@ def test_story_pictures_are_upright_webp_no_bigger_than_needed(size: tuple[int, 
     assert picture.format == "WEBP"
     assert max(picture.size) == min(max(size), DISPLAY_SIZE)
     assert "exif" not in picture.info
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "cp1252", "utf-16"])
+def test_a_story_is_read_however_another_program_saved_it(tmp_path: Path, encoding: str) -> None:
+    """One saved by an old editor stopped every export of the whole family."""
+    person = uuid4()
+    storage.write_story(tmp_path, person, "x")
+    path = person_dir(tmp_path, person) / storage.BIOGRAPHY
+    path.write_bytes("He ran a café.\r\n".encode(encoding))
+    assert storage.read_story(tmp_path, person) == "He ran a café.\n"

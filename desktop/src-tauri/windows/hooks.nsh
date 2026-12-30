@@ -5,7 +5,11 @@
 ; 0.4.0 left each version's files beside the next. Taken away first, the folder then holds the
 ; new version's alone. Only a folder that's the engine's goes. An engine still running keeps
 ; its files; it tidies the rest at its start.
+;
+; First, whether AncesTree is running, as Tauri's template asks just after this. Asked only
+; there, Cancel left AncesTree running, and installed, without its engine.
 !macro NSIS_HOOK_PREINSTALL
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   ${If} ${FileExists} "$INSTDIR\engine\ancestree-engine.exe"
     RMDir /r "$INSTDIR\engine"
   ${EndIf}
@@ -159,8 +163,8 @@
 
   ; Each family's backups to Documents\AncesTree backups\<its name>, before the families go:
   ; the whole folder moved, at once, on the same disk; else each backup copied. If any can't be
-  ; kept, or there's no note to say where they are, nothing of the families goes, and that's
-  ; said: never a backup deleted that the page said would be kept.
+  ; kept, or there's no note to say where they are, or one that a power cut spoiled, nothing of
+  ; the families goes, and that's said: never a backup deleted that the page said would be kept.
   Function un.AncesTreeKeepBackups
     Push $R0
     Push $R1
@@ -172,11 +176,15 @@
       StrCpy $R4 1
     ${EndIf}
     ReadINIStr $R0 "${ANCESTREE_NOTE}" "AncesTree" "families"
+    ${If} $R0 < 1 ; a note always names one: this one can't be read
+      StrCpy $R4 1
+    ${EndIf}
     ${For} $R1 1 $R0
       ReadINIStr $R2 "${ANCESTREE_NOTE}" "family$R1" "backups"
       ReadINIStr $R3 "${ANCESTREE_NOTE}" "family$R1" "folder"
       ${If} $R2 == ""
       ${OrIf} $R3 == ""
+        IntOp $R4 $R4 + 1
         ${Continue}
       ${EndIf}
       StrCpy $R2 "$LOCALAPPDATA\${BUNDLEID}\$R2"

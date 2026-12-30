@@ -6,6 +6,7 @@ import { Hint } from "@/components/Hint";
 import { PersonAvatar } from "@/components/PersonAvatar";
 import { StoryMark } from "@/features/biography/StoryMark";
 import { ageOf } from "@/lib/dates";
+import { useToday } from "@/lib/today";
 import { cn } from "@/lib/utils";
 import { LINK_HANDLE, PHOTO, SMALL_PHOTO } from "./geometry";
 import type { Fold } from "./rings";
@@ -99,6 +100,7 @@ export const PersonNode = memo(function PersonNode({
 }: NodeProps<PersonFlowNode>) {
   const { readOnly } = useTreeActions();
   const { person, years, colour, folds } = data;
+  const today = useToday();
 
   if (type === "unknown") {
     return (
@@ -117,7 +119,7 @@ export const PersonNode = memo(function PersonNode({
   }
 
   const name = person.nickname || person.full_name;
-  const { age } = ageOf({ born: person.born, died: person.died, living: person.is_living });
+  const { age } = ageOf({ born: person.born, died: person.died, living: person.is_living }, today);
   // Their card, as the pointer rests on them or the keyboard reaches them: the full name
   // always, however long; then the nickname, years and age, as the panel says them; and
   // where they were born.

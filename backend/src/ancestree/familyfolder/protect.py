@@ -12,6 +12,8 @@ import os
 import sys
 from pathlib import Path
 
+from ancestree.storage.files import bytes_when_free, moved
+
 _PROTECTED = b"AncesTree protected 1\n"
 _PLAIN = b"AncesTree plain 1\n"
 _ENTROPY = b"AncesTree family folder"
@@ -104,13 +106,16 @@ def write_secret(path: Path, data: bytes) -> None:
     )
     with os.fdopen(handle, "wb") as written:
         written.write(protect(data))
-    os.replace(partial, path)
+        written.flush()
+        os.fsync(written.fileno())  # the keys are here alone: a power cut never leaves half
+    moved(partial, path)
 
 
 def read_secret(path: Path) -> bytes | None:
-    """The secret at `path`, or None if there's none."""
+    """The secret at `path`, or None if there's none; PermissionError while another program has
+    it to itself, after a moment's wait."""
     try:
-        stored = path.read_bytes()
+        stored = bytes_when_free(path)
     except FileNotFoundError:
         return None
     return unprotect(stored)

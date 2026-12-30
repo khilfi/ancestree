@@ -1,6 +1,7 @@
 import { PlusIcon } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { useKeepersAlone } from "@/api/familyFolder";
 import { useDeleteKind, useKinds, useUpdateKind } from "@/api/queries";
 import type { KindUpdate, KindView } from "@/api/types";
 import { Failed } from "@/components/Failed";
@@ -57,6 +58,8 @@ function Wording({
  *  on offer. */
 export function KindsSection() {
   const kinds = useKinds();
+  // On a relative's computer the kinds are the family's, set by the keeper: shown, not changed.
+  const keepers = useKeepersAlone();
   const update = useUpdateKind();
   const remove = useDeleteKind();
   const [editing, setEditing] = useState<KindView | "new" | null>(null);
@@ -77,12 +80,16 @@ export function KindsSection() {
           <p className="max-w-2xl text-sm text-faint">
             The kinds of parent and child link you can choose from. Biological is built in and is
             the only one that counts as blood, for lineage and the relationship finder.
+            {keepers === "keeper" &&
+              " The family's keeper sets them, for everyone: they arrive here from the family folder."}
           </p>
         </div>
-        <Button onClick={() => setEditing("new")}>
-          <PlusIcon />
-          Add kind
-        </Button>
+        {!keepers && (
+          <Button onClick={() => setEditing("new")}>
+            <PlusIcon />
+            Add kind
+          </Button>
+        )}
       </div>
 
       {kinds.isError ? (
@@ -137,7 +144,7 @@ export function KindsSection() {
                 <TableCell>
                   <Switch
                     checked={kind.in_layout}
-                    disabled={kind.builtin}
+                    disabled={kind.builtin || keepers !== null}
                     aria-label={`Place ${kind.label.toLowerCase()} children under the parent`}
                     onCheckedChange={(in_layout) =>
                       change(
@@ -153,7 +160,7 @@ export function KindsSection() {
                 <TableCell>
                   <Switch
                     checked={kind.active}
-                    disabled={kind.builtin}
+                    disabled={kind.builtin || keepers !== null}
                     aria-label={`Offer ${kind.label.toLowerCase()} when linking`}
                     onCheckedChange={(active) =>
                       change(
@@ -167,7 +174,7 @@ export function KindsSection() {
                   />
                 </TableCell>
                 <TableCell className="text-right whitespace-nowrap">
-                  {!kind.builtin && (
+                  {!kind.builtin && !keepers && (
                     <>
                       <Button variant="ghost" size="sm" onClick={() => setEditing(kind)}>
                         Edit
@@ -200,7 +207,7 @@ export function KindsSection() {
       <ul className="list-disc space-y-1 pl-5 text-xs text-faint">
         <li>
           <strong>In the tree</strong>: children linked this way are placed under this parent in the
-          lineage layout. Off, they're placed with their birth parents only.
+          tree. Off, they're placed with their birth parents only.
         </li>
         <li>
           <strong>Offered</strong>: a hidden kind stays on the links that use it, but isn't offered

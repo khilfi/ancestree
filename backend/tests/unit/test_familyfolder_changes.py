@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import json
+import os
+import tracemalloc
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -13,16 +16,23 @@ from typing import Any
 import pytest
 from PIL import Image
 
+from ancestree.domain.biography import Said
 from ancestree.familyfolder import changes
 from ancestree.familyfolder.changes import (
     UnpackError,
+    arranged,
+    changed_by_both,
     family_to_send,
     own_changes,
     pack,
     rebased,
     records,
     unpack,
+    with_stories_apart,
 )
+from ancestree.familyfolder.entries import build_archive, family_entries
+from ancestree.familyfolder.seals import RefusedError
+from ancestree.importing.returned import with_said, without_said
 
 HASSAN = "00000000-0000-4000-8000-000000000001"
 SITI = "00000000-0000-4000-8000-000000000002"
@@ -94,6 +104,98 @@ def test_once_answered_only_what_came_after_stays_and_where_people_sit_too() -> 
     assert family_here[f"person/{SITI}"]["occupation"] == "Teacher"
 
 
+def test_a_detail_emptied_here_stays_empty_whatever_the_keeper_changes() -> None:
+    received = RECEIVED | {
+        f"person/{SITI}": person(SITI, "Siti binti Hassan", occupation="Teacher", nickname="Ti")
+    }
+    mine = received | {f"person/{SITI}": person(SITI, "Siti binti Hassan", occupation="Teacher")}
+    now = received | {
+        f"person/{SITI}": person(SITI, "Siti binti Hassan", occupation="Head", nickname="Ti")
+    }
+    assert rebased(received, mine, now)[f"person/{SITI}"] == person(
+        SITI, "Siti binti Hassan", occupation="Head"
+    )
+
+
+def test_someone_put_back_on_the_rings_here_stays_there() -> None:
+    dragged = RECEIVED | {f"person/{SITI}": person(SITI, "Siti", layout_x=10.0, layout_y=20.0)}
+    here = RECEIVED | {f"person/{SITI}": person(SITI, "Siti")}
+    now = dragged | {f"person/{SITI}": person(SITI, "Siti Contoh", layout_x=10.0, layout_y=20.0)}
+    assert arranged(now, dragged, here)[f"person/{SITI}"] == person(SITI, "Siti Contoh")
+
+
+def test_a_story_or_a_photo_changed_by_the_keeper_too_is_said() -> None:
+    story = f"file/people/{SITI}/biography.md"
+    photo = f"file/people/{SITI}/profile/original.png"
+    earlier = f"file/people/{SITI}/profile/previous/1-original.png"
+
+    def with_files(said: str) -> dict[str, dict[str, Any]]:
+        return RECEIVED | {key: {"sha256": said} for key in (story, photo, earlier)}
+
+    was, mine, now = with_files("as it was"), with_files("mine"), with_files("the keeper's")
+    assert changed_by_both(was, was, mine, now) == {f"{SITI}:story", f"{SITI}:photo"}
+    assert changed_by_both(was, was, was | {photo: mine[photo]}, was | {photo: now[photo]}) == {
+        f"{SITI}:photo"
+    }
+    # An earlier photo is only ever added: no change to choose between.
+    assert not changed_by_both(was, was, was | {earlier: mine[earlier]}, now)
+    assert not changed_by_both(was, was, mine, was)  # the keeper left them alone
+
+
+def test_a_file_saved_again_is_read_again_and_a_relatives_story_kept_as_it_is(
+    tmp_path: Path,
+) -> None:
+    """An unchanged file isn't read again; one of the same size, or of the same time, is."""
+    story = tmp_path / "people" / SITI / "biography.md"
+    story.parent.mkdir(parents=True)
+    graph = {"schema_version": 9, "people": [], "links": [], "relationship_kinds": []}
+    named: dict[str, tuple[int, int, str, str]] = {}
+
+    def sent(words: bytes, saved_at: int) -> tuple[int, str]:
+        story.write_bytes(words)
+        os.utime(story, ns=(saved_at, saved_at))
+        entries = family_entries(graph, tmp_path, "Keluarga Contoh", lambda data: "blob", named)
+        entry = entries[f"file/people/{SITI}/biography.md"]
+        return entry["size"], entry["sha256"]
+
+    for words, saved_at in (
+        (b"Born in Ipoh", 1_000_000_000),
+        (b"Born in Kuah", 2_000_000_000),  # as long as before
+        (b"Born in Kuantan", 2_000_000_000),  # at the same moment
+        ("Café".encode("cp1252"), 3_000_000_000),
+    ):
+        assert sent(words, saved_at) == (len(words), hashlib.sha256(words).hexdigest())
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"people/{SITI}/../../../outside.txt",
+        "people/../settings/app.json",
+        "settings/app.json",
+        "people",
+    ],
+)
+def test_a_file_the_folder_names_outside_the_peoples_folders_is_refused(
+    path: str, tmp_path: Path
+) -> None:
+    data = b"not a family's file"
+    named = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "blob": "blob"}
+    dest = tmp_path / "a" / "b" / "c"
+    dest.mkdir(parents=True)
+    with pytest.raises(RefusedError, match="outside the people's folders"):
+        build_archive(RECEIVED | {f"file/{path}": named}, lambda _: data, tmp_path / "d", dest)
+    assert [file for file in tmp_path.rglob("*") if file.is_file()] == []
+
+
+def test_a_file_that_isnt_the_one_named_is_refused(tmp_path: Path) -> None:
+    named = {"size": 4, "sha256": hashlib.sha256(b"hers").hexdigest(), "blob": "blob"}
+    family_now = RECEIVED | {f"file/people/{SITI}/biography.md": named}
+    with pytest.raises(RefusedError, match="isn't the file its entry names"):
+        build_archive(family_now, lambda _: b"else", tmp_path / "data", tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_only_what_the_keeper_would_take_counts_as_changed() -> None:
     here = json.loads(json.dumps(RECEIVED))
     here[f"person/{HASSAN}"] |= {"layout_x": 10.0, "layout_y": 20.0, "updated_at": "2026-10-02"}
@@ -141,6 +243,17 @@ def test_what_is_sent_unpacks_with_a_limit(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(changes, "MOST_SENT", 100)
     with pytest.raises(UnpackError):
         unpack(pack({"long": "x" * 1000}))
+
+
+def test_a_small_sending_never_fills_the_memory() -> None:
+    """95 KB as they're sent, these took 400 MB to read; as many as were let through, 6 GB."""
+    tracemalloc.start()
+    try:
+        with pytest.raises(UnpackError, match="too big"):
+            unpack(pack({"family": {"people": [{}] * 5_000_000, "links": []}}))
+        assert tracemalloc.get_traced_memory()[1] < 150_000_000
+    finally:
+        tracemalloc.stop()
 
 
 def _png(colour: str) -> bytes:
@@ -191,6 +304,9 @@ def test_only_a_changed_storys_pictures_and_a_changed_photo_are_sent(tmp_path: P
 
 IPOH = {"residence_town": "Ipoh", "residence_state": "Perak", "residence_country": "Malaysia"}
 KUANTAN = {"residence_town": "Kuantan", "residence_state": "Pahang"}
+
+
+STORY = f"file/people/{HASSAN}/biography.md"
 
 
 def test_a_date_or_a_place_travels_whole() -> None:
@@ -257,3 +373,132 @@ def test_a_link_made_here_the_keepers_family_refuses_stays_out_and_is_said() -> 
     [sentence] = said
     assert "Ali bin Hassan" in sentence
     assert "Siti binti Hassan" in sentence
+
+
+def test_a_link_made_here_of_a_kind_the_keeper_took_out_stays_out_and_is_said() -> None:
+    """Unused in the keeper's family, a kind can be taken out of it. A link of it made here
+    meanwhile stopped every round of this computer's: no restore takes one."""
+    from ancestree.familyfolder.changes import checked
+
+    was = json.loads(json.dumps(RECEIVED))
+    was[f"person/{ALI}"] = person(ALI, "Ali bin Hassan")
+    was["kind/milk"] = {"key": "milk", "label": "Milk"}
+    mine = json.loads(json.dumps(was))
+    mine["link/l-here"] = link(ALI, SITI, "l-here")
+    mine["link/l-here"]["properties"]["kind"] = "milk"
+    mine[f"link/{LINK}"]["properties"]["kind"] = "milk"  # the keeper's, of that kind here
+    now = json.loads(json.dumps(was))
+    del now["kind/milk"]
+    now[f"person/{HASSAN}"]["nickname"] = "Pak Hassan"
+
+    family_here, said = checked(rebased(was, mine, now), now)
+
+    assert "link/l-here" not in family_here
+    assert family_here[f"link/{LINK}"] == now[f"link/{LINK}"]
+    assert len(said) == 2
+    assert any("Ali bin Hassan was to Siti binti Hassan" in sentence for sentence in said)
+
+
+def test_what_explains_a_folder_is_the_keepers_once_nothing_is_changed_here() -> None:
+    """Changed on this computer once, a person.json stayed as it was then for good, whatever
+    the keeper changed about them since."""
+
+    def explains(sha: str) -> dict[str, Any]:
+        return {"size": 1, "sha256": sha, "blob": sha}
+
+    hassan, siti = (f"file/people/{pid}/person.json" for pid in (HASSAN, SITI))
+    was = RECEIVED | {hassan: explains("a"), siti: explains("b")}
+    mine = json.loads(json.dumps(was)) | {hassan: explains("a-here"), siti: explains("b-here")}
+    mine[f"person/{SITI}"]["nickname"] = "Mak Siti"  # hers is changed here still
+    now = json.loads(json.dumps(was)) | {hassan: explains("a-now"), siti: explains("b-now")}
+    now[f"person/{HASSAN}"]["nickname"] = "Pak Hassan"
+
+    family_here = rebased(was, mine, now)
+
+    assert family_here[hassan] == now[hassan]
+    assert family_here[siti] == mine[siti]
+
+
+def test_a_picture_made_from_the_same_photo_is_no_change_to_send() -> None:
+    """Damaged here, or made again here by another version, it was sent to the keeper as a new
+    photo, smaller than the one the family has."""
+    profile = f"file/people/{SITI}/profile"
+    received = RECEIVED | {
+        f"{profile}/{name}": {"size": 1, "sha256": "a", "blob": "a"}
+        for name in ("original.jpg", "crop.json", "display.webp", "avatar-128.webp")
+    }
+    other = {"size": 1, "sha256": "b", "blob": "b"}
+    here = received | {f"{profile}/{name}": other for name in ("display.webp", "avatar-128.webp")}
+    assert own_changes(received, here) == {}
+    assert rebased(received, here, received) == received
+    for changed in ("original.jpg", "crop.json"):  # a new photo, or another crop of it
+        new = here | {f"{profile}/{changed}": other}
+        assert f"{profile}/display.webp" in own_changes(received, new)
+
+
+FIRST, BETTER, OURS = "The story, first.", "Told better by the keeper.", "Told by a cousin."
+WORDS = "I remember him."
+
+
+@pytest.mark.parametrize(
+    ("was", "mine", "now", "wanted", "story_is_ours"),
+    [
+        ((FIRST, []), (FIRST, [WORDS]), (BETTER, []), (BETTER, [WORDS]), False),
+        # What was sent, once answered: the story turned down, and words written after it.
+        ((OURS, []), (OURS, [WORDS]), (FIRST, []), (FIRST, [WORDS]), False),
+        ((FIRST, []), (OURS, [WORDS]), (BETTER, ["He was tall."]), (OURS, 2), True),
+        ((FIRST, [WORDS]), (FIRST, []), (BETTER, [WORDS]), (BETTER, []), False),  # taken back
+        ((FIRST, [WORDS]), (OURS, [WORDS]), (FIRST, []), (OURS, []), True),  # by the keeper
+        ((FIRST, []), (FIRST, [WORDS]), None, ("", [WORDS]), False),
+    ],
+)
+def test_what_people_say_never_keeps_the_keepers_story_out(
+    was: Any, mine: Any, now: Any, wanted: Any, story_is_ours: bool
+) -> None:
+    """A story's file holds both. Whole, words waiting for the keeper kept their next story
+    out, and sent back the one before it as if it had been changed here; and words written
+    after a story brought it again once it was turned down."""
+    blobs: dict[str, bytes] = {}
+
+    def store(data: bytes) -> str:
+        name = hashlib.sha256(data).hexdigest()
+        blobs[name] = data
+        return name
+
+    def family(told: tuple[str, list[str]] | None) -> dict[str, Any]:
+        if told is None:
+            return RECEIVED
+        story, said = told
+        ids = {WORDS: "0000000a", "He was tall.": "0000000b"}
+        text = with_said(story, [Said(id=ids[words], text=words, writer="Ali") for words in said])
+        name = store(text.encode())
+        return RECEIVED | {STORY: {"size": len(text), "sha256": name, "blob": name}}
+
+    then, here, theirs = family(was), family(mine), family(now)
+    merged, untouched = with_stories_apart(
+        rebased(then, here, theirs), then, here, theirs, blobs.get, store
+    )
+
+    story, said = without_said(blobs[merged[STORY]["blob"]].decode())
+    assert story.strip() == wanted[0]
+    assert (len(said) if wanted[1] == 2 else [each.text for each in said]) == wanted[1]
+    assert (f"{HASSAN}:story" not in untouched) == story_is_ours
+
+
+def test_a_photo_put_and_removed_again_is_no_change() -> None:
+    """The keeper was shown a computer's changes with nothing in them; and a photo of theirs,
+    put meanwhile, came in as none."""
+    mine = json.loads(json.dumps(RECEIVED))
+    mine[f"person/{HASSAN}"] |= {"has_photo": False, "photo_version": 2}
+    earlier = f"file/people/{HASSAN}/profile/previous/2026-12-30-original.png"
+    mine[earlier] = {"size": 1, "sha256": "a", "blob": "a"}  # kept here, as removed ones are
+    now = json.loads(json.dumps(RECEIVED))
+    now[f"person/{HASSAN}"] |= {"has_photo": True, "photo_version": 1}
+
+    assert own_changes(RECEIVED, mine) == {}
+    assert rebased(RECEIVED, mine, now)[f"person/{HASSAN}"] == now[f"person/{HASSAN}"]
+    assert earlier in rebased(RECEIVED, mine, now)
+    assert changed_by_both(RECEIVED, RECEIVED, mine, now) == set()
+
+    removed = json.loads(json.dumps(now)) | {f"person/{HASSAN}": mine[f"person/{HASSAN}"]}
+    assert list(own_changes(now, removed)) == [f"person/{HASSAN}"]  # the keeper's, removed here

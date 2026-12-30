@@ -2447,6 +2447,11 @@ export interface components {
              * @default
              */
             note: string;
+            /**
+             * Sending
+             * @default
+             */
+            sending: string;
         };
         /** @enum {string} */
         ChangeKind: "add_person" | "set" | "add_link" | "remove_person" | "remove_link" | "change_link" | "fill_in" | "order" | "story" | "photo" | "said";
@@ -2476,6 +2481,11 @@ export interface components {
             left_out: components["schemas"]["ImportLeftOut"][];
             /** Second Look */
             second_look: components["schemas"]["ImportSecondLook"][];
+            /**
+             * Sending
+             * @default
+             */
+            sending: string;
         };
         /**
          * ChildGroup
@@ -2854,8 +2864,9 @@ export interface components {
             /**
              * Trouble
              * @default
+             * @enum {string}
              */
-            trouble: string;
+            trouble: "" | "offline" | "certificate" | "signed_out" | "project" | "lost" | "foreign" | "problem" | "files" | "behind";
             /**
              * Lost
              * @default false
@@ -2878,8 +2889,15 @@ export interface components {
             offer_here?: components["schemas"]["OfferHere"] | null;
             handed?: components["schemas"]["HandedOver"] | null;
             helping?: components["schemas"]["HelpingView"] | null;
+            /**
+             * Coming Back
+             * @default false
+             */
+            coming_back: boolean;
             /** Helped */
             helped?: components["schemas"]["Helped"][];
+            /** Came In */
+            came_in?: string | null;
         };
         /**
          * FamilyMap
@@ -3271,6 +3289,11 @@ export interface components {
             before?: string | null;
             /** After */
             after?: string | null;
+            /**
+             * Whole
+             * @default
+             */
+            whole: string;
             /** Detail */
             detail?: string | null;
             /**
@@ -4902,6 +4925,16 @@ export interface components {
             restore_until: string;
             /** Link Count */
             link_count: number;
+            /**
+             * Damaged
+             * @default false
+             */
+            damaged: boolean;
+            /**
+             * In Tree
+             * @default false
+             */
+            in_tree: boolean;
         };
         /**
          * TreeSettings

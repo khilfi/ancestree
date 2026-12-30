@@ -210,6 +210,12 @@ async def parent_refused(
     parent_name, child_name = people[parent]["full_name"], people[child]["full_name"]
     if parent == child:
         return RuleError("self_link", rules.self_link())
+    if people[child].get("placeholder"):  # its link to a child of theirs, swapped, say
+        return RuleError(
+            "placeholder",
+            "An unknown parent only stands in for a missing parent; it can't have parents "
+            "of its own.",
+        )
     for existing in await links_repo.links_between(tx, parent, child):
         if existing["type"] == "PARENT_OF":
             return RuleError(

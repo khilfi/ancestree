@@ -13,7 +13,7 @@ import {
 import { useLocation, useNavigate } from "react-router";
 import { useFamilyFacts } from "@/api/queries";
 import type { FactPerson, FamilyFacts, NameCount } from "@/api/types";
-import { InAppOnly, useCopy } from "@/app/copy";
+import { InAppOnly, madeOn, useCopy } from "@/app/copy";
 import { Failed } from "@/components/Failed";
 import { Hint } from "@/components/Hint";
 import { Button } from "@/components/ui/button";
@@ -218,7 +218,7 @@ function Bars({
           >
             <span className="text-xs text-faint tabular-nums">{bar.count || ""}</span>
             <span
-              className="w-full max-w-5 rounded-sm bg-facts-bar group-enabled:group-hover:bg-facts-bar-pointed"
+              className="w-full max-w-5 rounded-sm bg-facts-bar forced-color-adjust-none group-enabled:group-hover:bg-facts-bar-pointed"
               style={{ height: `${Math.max(2, Math.round((bar.count / most) * 40))}px` }}
             />
             <span
@@ -236,11 +236,28 @@ function Bars({
   );
 }
 
+/** How many of everything, above the facts: no fact of the list's, a term and its answer each. */
+function Counts({ counts }: { counts: FamilyFacts["counts"] }) {
+  return (
+    <div className="border-b border-border pb-3 text-sm text-foreground">
+      <span className="font-semibold">{plural(counts.people, "person", "people")}</span>
+      {" · "}
+      {plural(counts.links, "link")}
+      {" · "}
+      {plural(counts.couples, "couple")}
+      {counts.unknown_parents > 0 && ` · ${plural(counts.unknown_parents, "unknown parent")}`}
+      {counts.families > 1 &&
+        ` · ${plural(counts.families, "separate family", "separate families")}`}
+      {counts.unlinked > 0 && ` · ${counts.unlinked} not linked yet`}
+    </div>
+  );
+}
+
 function Facts({ facts, onFillIn }: { facts: FamilyFacts; onFillIn: () => void }) {
   const open = useOpen();
   const person = open.person;
   const [missing, setMissing] = useState(false);
-  const { counts, to_fill_in: toFill } = facts;
+  const { to_fill_in: toFill } = facts;
   const about = (flag: boolean) => (flag ? "about " : "");
 
   const birthdays = facts.this_month.filter((a) => a.kind === "birthday");
@@ -250,18 +267,6 @@ function Facts({ facts, onFillIn }: { facts: FamilyFacts; onFillIn: () => void }
 
   return (
     <dl className="divide-y divide-border text-sm">
-      <div className="pb-3 text-foreground">
-        <span className="font-semibold">{plural(counts.people, "person", "people")}</span>
-        {" · "}
-        {plural(counts.links, "link")}
-        {" · "}
-        {plural(counts.couples, "couple")}
-        {counts.unknown_parents > 0 && ` · ${plural(counts.unknown_parents, "unknown parent")}`}
-        {counts.families > 1 &&
-          ` · ${plural(counts.families, "separate family", "separate families")}`}
-        {counts.unlinked > 0 && ` · ${counts.unlinked} not linked yet`}
-      </div>
-
       {facts.generations.length > 0 && (
         <Row label={plural(facts.generations.length, "generation")}>
           <Bars
@@ -594,13 +599,7 @@ export function FamilyFactsPanel({
           <h2 className="text-base font-semibold">Family facts</h2>
           {copy && (
             <p className="text-xs text-faint">
-              As on{" "}
-              {new Date(copy.made_at).toLocaleDateString("en-GB", {
-                day: "numeric",
-                month: "long",
-                year: "numeric",
-              })}
-              , when this copy was made
+              As on {madeOn(copy, "long")}, when this copy was made
             </p>
           )}
         </div>
@@ -630,6 +629,7 @@ export function FamilyFactsPanel({
               className="text-sm text-destructive"
             />
           )}
+          {facts.data && <Counts counts={facts.data.counts} />}
           {facts.data && <Facts facts={facts.data} onFillIn={() => onTab("missing")} />}
         </TabsContent>
         {Missing && (

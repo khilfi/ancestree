@@ -1,9 +1,13 @@
 from typing import Any
+from uuid import UUID
 
 import httpx
 import pytest
+from neo4j import AsyncDriver
 
 from ancestree.config import Settings
+from ancestree.domain.person import Person
+from ancestree.repo.people import upsert_people
 from tests.integration.conftest import create_person, get_person, link
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -158,6 +162,26 @@ async def test_delete_to_the_trash_and_restore_with_links_and_files(
     assert [(p["full_name"], p["label"]) for p in parents] == [("Hassan bin Ismail", "Father")]
     assert (folder / "person.json").exists()
     assert (await client.get("/api/trash")).json() == []
+
+
+async def test_the_trash_says_who_is_in_the_tree_again(
+    client: httpx.AsyncClient, driver: AsyncDriver, settings: Settings
+) -> None:
+    """Taken out here, and in the tree again by a relative's change coming in: still listed for
+    their 30 days, with a **Restore** that could only be refused."""
+    aminah = await create_person(client, "Aminah binti Hassan")
+    hassan = await create_person(client, "Hassan bin Ismail")
+    for person in (aminah, hassan):
+        assert (await client.delete(f"/api/persons/{person['id']}")).json()["in_tree"] is False
+    back = Person(id=UUID(aminah["id"]), full_name="Aminah binti Hassan")
+    await upsert_people(driver, settings.neo4j_database, [back])
+
+    trash = (await client.get("/api/trash")).json()
+
+    assert {item["full_name"]: item["in_tree"] for item in trash} == {
+        "Aminah binti Hassan": True,
+        "Hassan bin Ismail": False,
+    }
 
 
 async def test_an_unknown_parent_goes_with_their_last_child_and_comes_back_with_any(

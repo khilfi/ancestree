@@ -118,6 +118,7 @@ def test_half_siblings_share_exactly_one_of_two_recorded_parents() -> None:
     assert family.says("Hafiz", "Siti") == "Siti is Hafiz's half-sister"
     # With one parent unknown, "half" would be a guess.
     assert family.says("Siti", "Solo") == "Solo is Siti's sister"
+    assert family.says("Solo", "Siti") == "Siti is Solo's sister"
 
 
 def test_elder_and_younger_come_from_birth_dates() -> None:
@@ -176,3 +177,23 @@ def test_the_path_climbs_to_the_shared_ancestor_and_comes_down() -> None:
     assert relation.shared_ancestors == ("Tok", "Nek")
     assert relation.forward.detail == "his father's first cousin; one generation above him"
     assert relation.reverse.detail == "her first cousin's son; one generation below her"
+
+
+def test_the_nearest_line_is_found_where_there_are_too_many_to_list() -> None:
+    """A brother and a sister at the top of each of 14 generations: 16,384 lines up. The way
+    through who adopted them both is shorter, but not by blood."""
+    family = Builder()
+    family.people("A:m B:f Guardian:f")
+    for generation in range(14):
+        family.people(f"M{generation}:m W{generation}:f")
+    family.child("M0", "A")
+    family.child("W0", "B")
+    for generation in range(13):
+        above = (f"M{generation + 1}", f"W{generation + 1}")
+        family.parents(above, f"M{generation}", f"W{generation}")
+    family.child("Guardian", "A", "B", kind="adoptive")
+
+    [relation] = [found for found in family.relate("A", "B") if found.shared_ancestors]
+    assert relation.path == ("A", "M0", "M1", "W0", "B")
+    assert relation.links == ("M0>A", "M1>M0", "M1>W0", "W0>B")
+    assert relation.shared_ancestors == ("M1", "W1")

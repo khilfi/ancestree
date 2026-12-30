@@ -3,6 +3,7 @@
 from collections import defaultdict
 from collections.abc import Mapping
 from datetime import date, datetime
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -122,9 +123,8 @@ async def load_detail(
     detail = build_detail(
         props, kinds, parents, spouses, children, siblings, co_parents, book, kept=kept
     )
-    if detail.parents_apart and detail.lives_with is None and detail.residence_at_parents:
-        # Shown with the parent they sit under on the tree from its oldest ancestor:
-        # the whole family's seats, read for someone whose parents live apart alone.
+    if _needs_seat(detail):
+        # The whole family's seats, read for someone whose parents live apart alone.
         from ancestree.services.graph import seated_under  # here: that service uses this one
 
         under = seated_under(*await graph_repo.read_family_in(tx)).get(person_id)
@@ -134,6 +134,78 @@ async def load_detail(
                 kept=kept, under=under,
             )  # fmt: skip
     return detail
+
+
+class Everyone:
+    """The whole family, read from the database once, to make many people's details from: each
+    of them alone takes `load_detail` seven questions, and a copy asked them in every language."""
+
+    def __init__(self, family: list[people_repo.LinkedPerson], kinds: Kinds) -> None:
+        self.people = {str(person["id"]): person for person, *_ in family}
+        self._up = {str(person["id"]): parents for person, parents, _, _ in family}
+        self._down = {str(person["id"]): children for person, _, children, _ in family}
+        self._married = {str(person["id"]): spouses for person, _, _, spouses in family}
+        self.kinds = kinds
+
+    @classmethod
+    async def read(cls, tx: AsyncManagedTransaction) -> tuple[Everyone, dict[str, str]]:
+        """Everyone, and whom each sits under on the tree from its oldest ancestor."""
+        from ancestree.services.graph import seated_under  # here: that service uses this one
+
+        everyone = cls(await people_repo.fetch_everyone(tx), await kinds_repo.fetch_kinds(tx))
+        return everyone, seated_under(*await graph_repo.read_family_in(tx))
+
+    def _rows(self, linked: list[people_repo.Linked]) -> list[dict[str, Any]]:
+        return [{"person": self.people[pid], "link": link} for pid, link in linked]
+
+    def _parents_of(self, person_id: str) -> list[dict[str, Any]]:
+        return [{"id": pid, "kind": _kind(link)} for pid, link in self._up[person_id]]
+
+    def _siblings_of(self, person_id: str) -> list[dict[str, Any]]:
+        shared: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for parent, mine in self._up[person_id]:
+            for sibling, theirs in self._down[parent]:
+                if sibling != person_id:
+                    shared[sibling].append(
+                        {"id": parent, "mine": _kind(mine), "theirs": _kind(theirs)}
+                    )
+        return [
+            {"person": self.people[pid], "shared": rows, "parents": self._parents_of(pid)}
+            for pid, rows in shared.items()
+        ]
+
+    def detail(
+        self, person_id: str, under: Mapping[str, str], language: str = "en", *, kept: bool = False
+    ) -> PersonDetail | None:
+        """One person's, as `load_detail` makes it; None for someone not in the tree."""
+        props = self.people.get(person_id)
+        if props is None:
+            return None
+        children = [
+            row | {"parents": self._parents_of(row["person"]["id"])}
+            for row in self._rows(self._down[person_id])
+        ]
+        co_parents = {parent["id"] for row in children for parent in row["parents"]} - {person_id}
+        made = partial(
+            build_detail,
+            props,
+            self.kinds,
+            self._rows(self._up[person_id]),
+            self._rows(self._married[person_id]),
+            children,
+            self._siblings_of(person_id),
+            {pid: self.people[pid] for pid in co_parents},
+            TermBook.load(language),
+            kept=kept,
+        )
+        detail = made()
+        return made(under=under.get(person_id)) if _needs_seat(detail) else detail
+
+
+def _needs_seat(detail: PersonDetail) -> bool:
+    """Shown with the parent they sit under on the tree from its oldest ancestor: someone
+    with no place of their own, whose parents live apart."""
+    return detail.parents_apart and detail.lives_with is None and bool(detail.residence_at_parents)
 
 
 def build_detail(
@@ -166,6 +238,13 @@ def build_detail(
         ),
     )
     birth_parents = [row for row in parents if is_blood(kinds, _kind(row["link"]))]
+    # Nor the rest: where nothing else says who comes first, their ids do.
+    spouses = sorted(spouses, key=lambda row: (*_spouse_sort(row), str(row["link"]["id"])))
+    children = sorted(children, key=lambda row: str(row["link"]["id"]))
+    siblings = sorted(
+        (row | {"shared": sorted(row["shared"], key=lambda s: str(s["id"]))} for row in siblings),
+        key=lambda row: str(row["person"]["id"]),
+    )
     living = is_living(person, this_year=this_year)
     # With no place of their own, their parents', birth parents first: only those whose
     # place it can be: by birth or adoption, and not known to have died.
@@ -207,7 +286,7 @@ def build_detail(
         photo_version=person.photo_version if person.has_photo else None,
         sibling_position=_sibling_position(props, birth_parents, siblings, kinds),
         parents=[_parent(row, words) for row in parents],
-        spouses=[_spouse(row, words) for row in sorted(spouses, key=_spouse_sort)],
+        spouses=[_spouse(row, words) for row in spouses],
         siblings=_siblings(props, siblings, birth_parents, words),
         child_groups=_child_groups(str(person.id), children, co_parents, words),
         link_count=len(parents) + len(spouses) + len(children),
@@ -430,7 +509,8 @@ def _child_groups(
                 )
             )
         other_parents = sorted(
-            (co_parents[pid] for pid in others if pid in co_parents), key=lambda p: _gender(p)
+            (co_parents[pid] for pid in others if pid in co_parents),
+            key=lambda p: (_gender(p), str(p["id"])),
         )
         groups.append(
             ChildGroup(
@@ -441,12 +521,14 @@ def _child_groups(
             )
         )
 
-    def order(group: ChildGroup) -> tuple[int, int, int]:
+    def order(group: ChildGroup) -> tuple[int, int, int, str]:
         eldest = min((c.birth_year or 9999 for c in group.children), default=9999)
+        # No year to go by: the first added, not as the database happens to give them.
+        first = min((str(c.id) for c in group.children), default="")
         if group.kind is None:
-            return 0, 0, eldest
+            return 0, 0, eldest, first
         definition = kinds.get(group.kind)
-        return 1, definition.sort_order if definition else 0, eldest
+        return 1, definition.sort_order if definition else 0, eldest, first
 
     return sorted(groups, key=order)
 

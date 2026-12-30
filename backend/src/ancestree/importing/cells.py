@@ -6,8 +6,9 @@ or from "(father)".
 """
 
 import re
+import unicodedata
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from annotated_types import MaxLen
 from pydantic import ValidationError
@@ -35,6 +36,58 @@ def limit(field: str) -> int:
         if isinstance(item, MaxLen):
             return item.max_length
     raise KeyError(field)
+
+
+# What's written where there's nothing to say, in a file filled in by hand: "-", "n/a", "tiada".
+_NOTHING = frozenset(
+    {"n/a", "na", "nil", "none", "null", "unknown", "not known", "tiada", "tidak ada", "kosong"}
+    | {"tidak diketahui", "tidak tahu", "tak tahu", "tak ingat", "tiada maklumat"}
+)
+# And where there's no one to name, in Parents, Spouses or Children.
+_NO_ONE = _NOTHING | {
+    *("single", "not married", "unmarried", "no children", "bujang", "belum kahwin"),
+    *("belum berkahwin", "tidak berkahwin", "tiada anak", "tiada pasangan", "belum ada anak"),
+}
+# And in Died, of someone who hasn't.
+_ALIVE = frozenset(
+    {"alive", "still alive", "living", "still living", "not dead", "hidup", "masih hidup"}
+    | {"masih ada", "belum meninggal"}
+)
+# A formula's error, or the ##### of a date in a column too narrow to show it, which is what a
+# spreadsheet program saves in a CSV.
+_BROKEN = re.compile(r"#(?:N/A|REF!|VALUE!|NAME\?|DIV/0!|NUM!|NULL!|#{2,})", re.IGNORECASE)
+
+
+def _written(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def says_nothing(text: str, *, who: bool = False) -> bool:
+    """Whether a cell filled in by hand has nothing in it but a dash, a question mark or a word
+    for that; `who`: where people are named, a word for no one too."""
+    value = _written(text)
+    marks = all(unicodedata.category(char)[0] in "PZC" for char in value)
+    return marks or value in (_NO_ONE if who else _NOTHING)
+
+
+def says_alive(text: str) -> bool:
+    """Whether Died says they haven't: "masih hidup"."""
+    return _written(text) in _ALIVE
+
+
+def lost(text: str) -> str | None:
+    """Why there's nothing of a cell left to read, if the program that saved the file lost it."""
+    if _BROKEN.fullmatch(text.strip()):
+        return (
+            "What was here was lost when the file was saved: a formula that didn't work, or a "
+            "column too narrow for its date. Put it right in the spreadsheet, and save it again."
+        )
+    if "??" in text and not any(char.isalnum() for char in text):
+        return (
+            "Its letters were lost when the file was saved, as Excel's plain CSV can't hold Jawi, "
+            "Chinese or Tamil. Save it again as CSV UTF-8, from the file that still has them."
+        )
+    return None
 
 
 def read_text(text: str, field: str, *, lines: bool = False) -> str | None:
@@ -68,13 +121,19 @@ _YES = frozenset({"yes", "y", "ya", "true", "1"})
 _NO = frozenset({"no", "n", "tidak", "false", "0"})
 
 
+_DEAD = frozenset(
+    {"dead", "deceased", "died", "passed away", "mati", "meninggal", "meninggal dunia"}
+    | {"sudah meninggal", "telah meninggal", "arwah", "allahyarham", "allahyarhamah"}
+)
+
+
 def read_living(text: str) -> bool | None:
-    value = " ".join(text.split()).casefold()
+    value = _written(text)
     if not value:
         return None
-    if value in _YES:
+    if value in _YES or value in _ALIVE:
         return True
-    if value in _NO:
+    if value in _NO or value in _DEAD:
         return False
     raise CellError("Use yes or no, or leave it empty to work it out from the dates.")
 
@@ -218,19 +277,69 @@ class Mention:
 _LABELLED = re.compile(r"^(?P<who>.*?)\s*\((?P<label>[^()]*)\)$")
 
 
+# What a list has before each: "1. Ali", "2) Siti", "- Abu". Not a name that starts with a number.
+_LISTED = re.compile(r"^(?:\(?\d{1,2}[.)]|[-–—•*·])\s*(?=[^\W\d_])")  # noqa: RUF001
+
+
+def read_mention(text: str) -> Mention | None:
+    """One person, maybe with a label; None if there's nothing to read."""
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return None
+    match = _LABELLED.match(cleaned)
+    if match and match["who"]:
+        return Mention(match["who"], " ".join(match["label"].split()) or None)
+    return Mention(cleaned)
+
+
+def separate(text: str) -> list[str]:
+    """A cell's people, where a semicolon or a line parts them for certain: "Tan, Ah Kow" may be
+    one person."""
+    return re.split(r"[;；\n]", text)  # noqa: RUF001
+
+
 def read_mentions(text: str) -> list[Mention]:
     """People separated by semicolons (or commas, or lines), each maybe with a label."""
-    mentions = []
-    for part in re.split(r"[;,\n]", text):
-        cleaned = " ".join(part.split())
-        if not cleaned:
-            continue
-        match = _LABELLED.match(cleaned)
-        if match and match["who"]:
-            mentions.append(Mention(match["who"], " ".join(match["label"].split()) or None))
-        else:
-            mentions.append(Mention(cleaned))
-    return mentions
+    parts = re.split(r"[;；,，、\n]", text)  # noqa: RUF001
+    return [mention for part in parts if (mention := read_mention(part)) is not None]
+
+
+def unlisted(mention: Mention) -> Mention:
+    """Without the number or dash a list has before them."""
+    return replace(mention, who=_LISTED.sub("", mention.who))
+
+
+# A word in brackets that says something of the person, not of the link: when they were born,
+# that they've died, whether they're a man or a woman, or which of someone's wives.
+_OF_THEM = re.compile(
+    r"(?:b\.?|l\.?|lahir|born)?\s*\d{4}"
+    r"|arwah|allahyarham(?:ah)?|al?m\.?|almarhum(?:ah)?|deceased|late|meninggal"
+    r"|[lpmf]|lelaki|perempuan|male|female"
+    r"|(?:(?:first|second|third|fourth|1st|2nd|3rd|4th)\s+(?:wife|husband|spouse))"
+    r"|(?:(?:isteri|istri|suami)\s+(?:pertama|kedua|ketiga|keempat|(?:ke-?\s*)?[1-4]))",
+    re.IGNORECASE,
+)
+
+
+def of_the_link(mention: Mention) -> Mention:
+    """With the word in brackets only if it could be the link's: "Ali (1975)" is Ali."""
+    if mention.label is not None and _OF_THEM.fullmatch(mention.label):
+        return replace(mention, label=None)
+    return mention
+
+
+# Two people named together, as anyone writes a couple: "Hassan & Aminah", "Hassan dan Aminah".
+# A stroke only with spaces round it: "a/l" and "s/o" are parts of a name.
+_TOGETHER = re.compile(r"\s*&\s*|\s+(?:and|dan|/|\+)\s+", re.IGNORECASE)
+
+
+def apart(mention: Mention) -> list[Mention]:
+    """Those a mention names together, one by one; a word in brackets after the last is said of
+    all who have none of their own. One person: as they are."""
+    people = [one for part in _TOGETHER.split(mention.written) for one in read_mentions(part)]
+    if len(people) < 2:
+        return [mention]
+    return [Mention(one.who, one.label or people[-1].label) for one in people]
 
 
 def _words(kind: RelationshipKind, side: str) -> set[str]:

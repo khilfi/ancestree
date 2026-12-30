@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import json
 import mimetypes
 import os
@@ -42,14 +43,17 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from http.client import HTTPException
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 
 import truststore
 import uvicorn
 from fastapi import FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, SecretStr, StringConstraints
 
 from ancestree import __version__
@@ -59,14 +63,22 @@ from ancestree.desktop.downloads import documents_folder, downloads_folder
 from ancestree.desktop.families import Families, FamiliesError, Family
 from ancestree.desktop.guard import PageHeaders, SessionGuard
 from ancestree.desktop.removing import RemovingError
+from ancestree.domain.plain import plainly
 from ancestree.exchange.copy_app import PREBUILT
 from ancestree.exchange.locked import MAGIC, LockedError, key_for, unlock
-from ancestree.exchange.restore import ArchiveError, read_info
+from ancestree.exchange.restore import ArchiveError, read_info, safe_parts
 from ancestree.main import create_app
-from ancestree.ownneo4j.runtime import NEO4J_VERSION, FetchError, Runtime
+from ancestree.ownneo4j.runtime import (
+    NEO4J_VERSION,
+    CutOffError,
+    FetchError,
+    Runtime,
+    runtime_place,
+)
 from ancestree.ownneo4j.server import OwnNeo4j, StoppedError, send_ctrl_c
 from ancestree.seed.example import NAME as EXAMPLE_NAME
 from ancestree.services.familyfolder import FamilyFolder
+from ancestree.storage.files import moved
 from ancestree.storage.system_bin import bin_name, folder_to_bin
 
 FROZEN = getattr(sys, "frozen", False)
@@ -119,6 +131,16 @@ def helper_command() -> list[str]:
     return [sys.executable, "-m", "ancestree.ownneo4j.server"]
 
 
+def kept_by_the_keeper(app: FastAPI) -> bool:
+    """Whether nothing of the family is changed on this computer, as the pages work it out from
+    the family folder's state (`useKeptByTheKeeper`): a viewer's, one waiting, one removed or
+    one the family is still to arrive on; or the keeper's while it's offered to another."""
+    folder: FamilyFolder | None = getattr(app.state, "family_folder", None)
+    if folder is None or folder.editing:
+        return folder is not None and folder.offering
+    return not folder.proposing or folder.still_to_arrive
+
+
 def add_pages(app: FastAPI, pages: Path) -> None:
     """The app's pages at every address but /api, where the app's own router takes over. A
     file the pages fetch that isn't there is not found, never the page: the map's fonts and
@@ -141,17 +163,29 @@ def add_pages(app: FastAPI, pages: Path) -> None:
         status_code=404,
     )
 
+    def page_file(path: str) -> Path | None:
+        """The pages' file at this address, or None. Only a plain address is looked for on the
+        disk: joined to a folder, "\\\\server\\x" is that server's, and just asking whether it's
+        there has Windows sign in to it."""
+        parts = path.split("/")
+        if not safe_parts(parts):
+            return None
+        file = root.joinpath(*parts).resolve()
+        return file if file.is_file() and file.is_relative_to(root) else None
+
     @app.get("/{path:path}", include_in_schema=False, response_model=None)
-    async def page(path: str) -> FileResponse | JSONResponse:
-        if path == "api" or path.startswith(("api/", "assets/", "map/")):
-            file = (root / path).resolve()
-            if path.startswith("api") or not (file.is_file() and file.is_relative_to(root)):
-                return not_found
+    async def page(path: str) -> Response:
+        if path == "api" or path.startswith("api/"):
+            return not_found
+        if (file := page_file(path)) is not None:
             return FileResponse(file)
-        file = (root / path).resolve()
-        if path and file.is_file() and file.is_relative_to(root):
-            return FileResponse(file)
-        return FileResponse(index)
+        if path.startswith(("assets/", "map/")):
+            return not_found
+        if not kept_by_the_keeper(app):
+            return FileResponse(index)
+        # Said with the page: until it had asked, Add person and Undo showed for a moment.
+        text = await asyncio.to_thread(index.read_text, encoding="utf-8")
+        return HTMLResponse(text.replace("<html", '<html data-kept="yes"', 1))
 
 
 class Updates:
@@ -160,7 +194,8 @@ class Updates:
 
         update {"version": "0.2.0", "notes": "..."}   a new version, fetched and checked
         update-none                                   there's none
-        update-failed <why>                           the check didn't get an answer
+        update-failed <why>                           the check didn't get an answer; or, said
+                                                      after a new version, it wasn't installed
     """
 
     GIVE_UP = 15 * 60  # seconds: a check the shell never answered no longer counts
@@ -252,9 +287,6 @@ class FamilyName(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
 
 
-FAMILY_ID = r"^[0-9a-f]{16}$"
-
-
 def _refused(code: str, message: str, status: int = 409) -> JSONResponse:
     return JSONResponse({"detail": {"code": code, "message": message}}, status_code=status)
 
@@ -330,18 +362,20 @@ def add_family_routes(app: FastAPI, families: Families, family: Family, external
                     except LockedError as error:
                         return _refused("not_unlocked", str(error))
             if opened.is_file():
-                opened.replace(staging)
-            info = read_info(staging)
+                moved(opened, staging)
+            info = read_info(staging, "That file")
             added = families.add(
-                info.family_name or "A family from a backup", family_id=info.family_id
+                info.family_name or "A family from a backup",
+                family_id=info.family_id,
+                backup=(staging, f"ancestree-backup-{info.made_at:%Y-%m-%dT%H-%M-%S}.zip"),
             )
-            name = f"ancestree-backup-{info.made_at:%Y-%m-%dT%H-%M-%S}.zip"
-            staging.replace(families.places(added).backups / name)
-            families.note(added.id, restore=name)
         except ArchiveError as error:
             return _refused("bad_archive", str(error), 422)
         except FamiliesError as error:
             return _refused(error.code, error.message)
+        except OSError as error:
+            print(f"A family's backup couldn't be put in place: {error!r}", file=sys.stderr)
+            return _refused("not_added", f"That family couldn't be added: {plainly(error)}.")
         finally:
             staging.unlink(missing_ok=True)
             opened.unlink(missing_ok=True)
@@ -364,7 +398,7 @@ def add_family_routes(app: FastAPI, families: Families, family: Family, external
         except OSError as error:
             return _refused(
                 "cant_be_moved",
-                f"That family's folders couldn't be moved to the Trash ({error}).",
+                f"That family's folders couldn't be moved to the Trash: {plainly(error)}.",
             )
         return families.listed()
 
@@ -472,9 +506,7 @@ def add_removing_routes(app: FastAPI, families: Families, root: Path, *, install
         except RemovingError as error:
             return _refused(error.code, error.message)
         except OSError as error:
-            return _refused(
-                "not_saved", f"The backups couldn't be saved there ({error.strerror or error})."
-            )
+            return _refused("not_saved", f"The backups couldn't be saved there: {plainly(error)}.")
         now = datetime.now(UTC).isoformat(timespec="seconds")
         for each in await asyncio.to_thread(removing.families_here, families):
             if each.count:
@@ -533,11 +565,21 @@ def move_to_bin(root: Path, binning: Callable[[Path], str | None] = folder_to_bi
     return True
 
 
+# The shell ends the engine 45 seconds after it asks it to stop. Neo4j must have stopped by then:
+# on the Mac and Linux it would run on without the engine, and hold the family's database, so the
+# family couldn't open again until the computer restarted.
+STOPPED_WITHIN = 43.0
+REQUESTS_WITHIN = 20  # what the pages still ask is given up after this
+NEO4J_NEEDS = 12.0  # and whatever else the engine is at, to leave Neo4j this long
+
+
 class Stop:
     """A stop the shell asks for, at any time: while Neo4j starts, or once the app runs."""
 
     def __init__(self) -> None:
         self.asked = threading.Event()
+        self.at: float | None = None  # when it was asked for
+        self.leaving = threading.Event()  # the engine has done all else, and stops Neo4j
         self.server: uvicorn.Server | None = None
         self.app: FastAPI | None = None
 
@@ -556,24 +598,81 @@ class Stop:
                 continue
             if updates is not None:
                 updates.hear(text)
+        self.at = time.monotonic()
         self.asked.set()
         if self.server is not None:
             self.server.should_exit = True
 
+    def left(self) -> float:
+        """How long Neo4j may take to stop, from now."""
+        if self.at is None:
+            return 30.0
+        return min(30.0, max(5.0, self.at + STOPPED_WITHIN - time.monotonic()))
+
+    def in_time(self, own: OwnNeo4j) -> None:
+        """Neo4j stopped before the shell ends the engine, even if the engine is stuck in
+        something that never finishes: then this stops it, and the engine ends here."""
+        self.asked.wait()
+        if self.leaving.wait(STOPPED_WITHIN - NEO4J_NEEDS):
+            return
+        print("The engine was still busy: Neo4j is stopped without it", file=sys.stderr, flush=True)
+        emit(stage="stopping-database")
+        emit(stage="stopped", database=own.stop(self.left()))
+        os._exit(1)
+
+
+def not_the_internet(error: Exception) -> str | None:
+    """Why Neo4j and Java couldn't be put in place, in words, where it isn't the internet."""
+    if isinstance(error, HTTPError) and error.code in (404, 410):
+        host = urlsplit(error.url).hostname
+        return (
+            f"The database this AncesTree fetches isn't at {host} any more. Install the newest "
+            "AncesTree: it fetches its own."
+        )
+    if isinstance(error, CutOffError | URLError | HTTPException):
+        return None
+    if isinstance(error, FetchError):
+        return f"{error}."
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return "This computer's disk is full: AncesTree's database needs about 1 GB to start with."
+    if isinstance(error, OSError) and error.filename is not None:  # a file here, not the line
+        return f"AncesTree's database couldn't be put in place: {error}."
+    return None
+
 
 def install(runtime: Runtime, stop: Stop) -> bool:
-    """Fetch Neo4j and Java if need be; without the internet, say so and try again."""
+    """Fetch Neo4j and Java if need be; without the internet, or room for them, say so and try
+    again."""
+
+    def progress(what: str, done: int, total: int | None) -> None:
+        if stop.asked.is_set():
+            raise StoppedError  # what came is kept, and the next start carries on from there
+        emit(stage="download", what=what, done=done, total=total)
+
     wait = 10
     while True:
         try:
-            return runtime.install(
-                lambda what, done, total: emit(stage="download", what=what, done=done, total=total)
-            )
+            return runtime.install(progress)
         except (OSError, HTTPException, FetchError) as error:  # no internet, or cut off
-            emit(stage="waiting-for-internet", message=str(error)[:300], retry_in=wait)
+            emit(
+                stage="waiting-for-internet",
+                message=str(error)[:300],
+                why=not_the_internet(error),
+                retry_in=wait,
+            )
             if stop.asked.wait(wait):
                 raise StoppedError from error
             wait = min(wait * 2, 60)
+
+
+def part_in(folder: FamilyFolder) -> str:
+    """This computer's part in the family folder, as the list of families says it: "keeper",
+    "member" or none; or "waiting" to be let in, or "removed", whose rounds go through too, and
+    which aren't in step for it."""
+    if folder.setup is None:
+        return ""
+    role = folder.computer.role if folder.computer is not None else ""
+    return role if role in ("waiting", "removed") else folder.setup.role
 
 
 def in_step_line(folder: FamilyFolder, name: str) -> str:
@@ -582,14 +681,25 @@ def in_step_line(folder: FamilyFolder, name: str) -> str:
     head = f"AncesTree · {name[:40]}"
     if folder.setup is None:
         return head
+    if folder.computer is not None and folder.computer.role == "removed":
+        return f"{head} · removed from the family: nothing new arrives"
+    if folder.computer is not None and folder.computer.role == "waiting":
+        return f"{head} · waiting to be let in"
     when = ""
     if folder.last_sync is not None:
-        local = folder.last_sync.astimezone()
-        today = local.date() == datetime.now().astimezone().date()
-        when = local.strftime("%H:%M" if today else "%d %b, %H:%M")
+        local, now = folder.last_sync.astimezone(), datetime.now().astimezone()
+        day = "%d %b, " if local.year == now.year else "%d %b %Y, "
+        when = local.strftime("%H:%M" if local.date() == now.date() else f"{day}%H:%M")
     if folder.syncing:
         return f"{head} · keeping in step…"
     if folder.went_through:
+        # Through, and still not in step, as the top of the window says it.
+        if folder.still_to_arrive or folder.setup.recovering:
+            return f"{head} · on its way here"
+        if folder.trouble == "files":
+            return f"{head} · photos or stories missing here: see Settings"
+        if folder.trouble == "behind":
+            return f"{head} · not in step: see Settings"
         return f"{head} · in step at {when}"
     if folder.drive is None:
         return f"{head} · sign in to Google, in Settings"
@@ -608,11 +718,15 @@ def first_name(root: Path) -> str:
         return "My family"
 
 
-def _announce(server: uvicorn.Server, port: int) -> None:
+def _announce(server: uvicorn.Server, port: int, opened: Callable[[], None]) -> None:
     while not server.started:
         if server.should_exit:
             return
         time.sleep(0.05)
+    try:
+        opened()
+    except OSError as error:
+        print(f"That the family opened couldn't be noted: {error!r}", file=sys.stderr)
     emit(stage="ready", port=port)
 
 
@@ -681,6 +795,28 @@ def tidy_install(folder: Path) -> int:
     return removed
 
 
+LOG_KEPT = 1_000_000  # bytes: about four days of a round a minute with the family folder
+
+
+def trim_log(path: Path, kept: int = LOG_KEPT) -> bool:
+    """The shell's log cut to its last `kept` bytes, from a whole line on, and whether it was.
+    The shell only adds to it, a line a minute while the family keeps in step, so it grew
+    for ever. One that can't be cut now is tried again at the next start."""
+    try:
+        size = path.stat().st_size
+        if size <= kept:
+            return False
+        with path.open("rb") as log:
+            log.seek(size - kept - 1)  # the byte before too: a line may start just there
+            tail = log.read()
+        shorter = path.with_name(path.name + ".part")
+        shorter.write_bytes(tail.partition(b"\n")[2])
+        shorter.replace(path)
+    except OSError:
+        return False
+    return True
+
+
 def versions_differ(app: str, engine: str) -> bool:
     """Whether the shell and its engine are of different versions (0.8.1, D76): never meant,
     and so said wherever it shows."""
@@ -723,6 +859,7 @@ def main(argv: list[str] | None = None) -> None:
         # Windows keeps a user's own app data folder to them already.
         os.umask(0o077)
         root.chmod(0o700)
+    trim_log(root / "logs" / "shell.log")
     families = Families.load(root, first_name(root))
     families.saved = keep_note  # the uninstaller's note, in step with the families
     external = os.environ.get("ANCESTREE_NEO4J_URI")
@@ -770,20 +907,19 @@ def main(argv: list[str] | None = None) -> None:
             emit(stage="database-ready", external=True)
         else:
             fetched_before = os.environ.get("ANCESTREE_NEO4J_RUNTIME")
-            runtime = Runtime(
-                Path(fetched_before) if fetched_before else root / "neo4j" / "runtime"
-            )
+            runtime = Runtime(Path(fetched_before) if fetched_before else runtime_place(root))
             began = time.monotonic()
             fetched = install(runtime, stop)
             own = OwnNeo4j(places.neo4j, runtime, helper_command())
             browser_port = free_port() if args.browser else None
-            own.configure(free_port(), browser_port)
             emit(
                 stage="starting-database",
                 fetched=fetched,
                 install_seconds=round(time.monotonic() - began, 1),
             )
+            own.configure(free_port(), browser_port, stopping=stop.asked)
             own.start()
+            threading.Thread(target=stop.in_time, args=(own,), daemon=True).start()
             seconds = own.wait_ready(stopping=stop.asked)
             tidied = [] if fetched_before else runtime.tidy()  # a shared folder is left be
             emit(
@@ -796,6 +932,7 @@ def main(argv: list[str] | None = None) -> None:
             about.update(
                 neo4j=NEO4J_VERSION, database_start_seconds=round(seconds, 1), fetched=fetched
             )
+        restore, fill = families.first_filled(family.id)
         settings = Settings(
             _env_file=None,  # never the repository's .env
             neo4j_uri=uri,
@@ -807,17 +944,15 @@ def main(argv: list[str] | None = None) -> None:
             automatic_backups=True,
             family_id=family.id,
             family_name=family.name,
-            restore_first=places.backups / family.restore if family.restore else None,
+            restore_first=places.backups / restore if restore else None,
             # Filled only where it's the example family (0.8.0): never a family of one's own.
-            example_first=family.fill and family.example,
+            example_first=fill and family.example,
             example=family.example,
             maps_dir=root / "maps",  # every family's, beside Neo4j
             # Downloads saved by the engine, which says where; a folder of the tests' own
             # while developing.
             downloads_dir=Path(os.environ.get("ANCESTREE_DOWNLOADS") or downloads_folder()),
         )
-        # Tried once, as the family opens: one that can't be restored stays in its backups.
-        families.note(family.id, restore="", fill=False)
         if FROZEN:  # the copy's app came ready built, beside the app's pages
             os.environ.setdefault(
                 PREBUILT, str(Path(getattr(sys, "_MEIPASS", "")) / "viewer" / "viewer.html")
@@ -828,7 +963,7 @@ def main(argv: list[str] | None = None) -> None:
             setup = folder.setup
             families.note(
                 family.id,
-                role=setup.role if setup else "",
+                role=part_in(folder),
                 in_step=setup.in_step if setup else "",
             )
             emit(stage="in-step", family=family.name, text=in_step_line(folder, family.name))
@@ -845,19 +980,27 @@ def main(argv: list[str] | None = None) -> None:
         if secret := os.environ.get("ANCESTREE_SESSION"):
             app.add_middleware(SessionGuard, secret=secret, port=port)
         server = uvicorn.Server(
-            uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+            uvicorn.Config(
+                app,
+                host="127.0.0.1",
+                port=port,
+                log_level="warning",
+                timeout_graceful_shutdown=REQUESTS_WITHIN,
+            )
         )
         stop.server = server
-        threading.Thread(target=_announce, args=(server, port), daemon=True).start()
+        opened = partial(families.filled, family.id)
+        threading.Thread(target=_announce, args=(server, port, opened), daemon=True).start()
         if not stop.asked.is_set():
             server.run()
     except StoppedError:
         emit(stage="stopped-while-starting")
     finally:
+        stop.leaving.set()
         keep_note(families)  # as it stands now: the uninstaller may come next
         if own is not None:
             emit(stage="stopping-database")
-            emit(stage="stopped", database=own.stop())
+            emit(stage="stopped", database=own.stop(stop.left()))
 
 
 if __name__ == "__main__":

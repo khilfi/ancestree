@@ -106,6 +106,20 @@ def zipped(entries: dict[str, bytes]) -> io.BytesIO:
     return buffer
 
 
+def test_photos_go_into_a_backup_as_they_are(tmp_path: Path) -> None:
+    """They're packed already. Everything else is packed, and every version reads both."""
+    folder = tmp_path / "data" / "people" / HASSAN
+    (folder / "profile").mkdir(parents=True)
+    for name in ("profile/original.JPG", "profile/photo.webp", "biography.md"):
+        (folder / name).write_bytes(b"made up " * 500)
+    made = write_archive(archived(), tmp_path / "data", tmp_path / "backups")
+
+    with zipfile.ZipFile(made.path) as archive:
+        kinds = {info.filename.rpartition("/")[2]: info.compress_type for info in archive.filelist}
+    assert kinds["original.JPG"] == kinds["photo.webp"] == zipfile.ZIP_STORED
+    assert kinds["biography.md"] == kinds["graph.json"] == zipfile.ZIP_DEFLATED
+
+
 def test_a_false_or_damaged_archive_is_refused(tmp_path: Path) -> None:
     for false in (io.BytesIO(b"not a zip"), zipped({}), zipped({"graph.json": b"{}"})):
         with pytest.raises(ArchiveError, match=r"isn't an AncesTree backup|can't be read"):
@@ -121,11 +135,24 @@ def test_a_false_or_damaged_archive_is_refused(tmp_path: Path) -> None:
         read_graph(zipped(entries), made.path.name)
 
 
-def test_a_family_that_doesnt_hang_together_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "why",
+    ["points to someone who isn't there", "kind that isn't there", "link .* there twice", "twice"],
+)
+def test_a_family_that_doesnt_hang_together_is_refused(tmp_path: Path, why: str) -> None:
     family = archived()
-    family["links"][0]["target"] = "00000000-0000-4000-8000-0000000000ff"  # nobody
+    people, links = family["people"], family["links"]
+    match why:
+        case "points to someone who isn't there":
+            links[0]["target"] = "00000000-0000-4000-8000-0000000000ff"
+        case "kind that isn't there":
+            links[1]["properties"]["kind"] = "adoptive"
+        case "link .* there twice":
+            links[1]["properties"]["id"] = links[2]["properties"]["id"]
+        case _:
+            people.append(people[2] | {"full_name": "Yusof"})
     made = write_archive(family, tmp_path / "data", tmp_path / "backups")
-    with made.path.open("rb") as file, pytest.raises(ArchiveError, match="hang together"):
+    with made.path.open("rb") as file, pytest.raises(ArchiveError, match=f"hang together.*{why}"):
         read_graph(file, made.path.name)
 
 
@@ -194,3 +221,38 @@ def test_a_restore_checks_dates_places_loops_and_birth_parents(tmp_path: Path) -
     made = write_archive(fine, tmp_path / "data", tmp_path / "backups-fine")
     with made.path.open("rb") as file:
         assert len(read_graph(file, made.path.name)["people"]) == 3
+
+
+@pytest.mark.parametrize(
+    ("changed", "said"),
+    [
+        ({"id": "../../x"}, "Yusof bin Hassan"),
+        ({"gender": "robot"}, "Yusof bin Hassan's record can't be read"),
+        ({"birth_order": "first"}, "Yusof bin Hassan's record can't be read"),
+        ({"living": "maybe"}, "Yusof bin Hassan's record can't be read"),
+        ({"has_photo": True, "photo_version": "abc"}, "Yusof bin Hassan's record can't be read"),
+        ({"notes": {"a": 1}}, "Yusof bin Hassan's record can't be read"),
+        ({"full_name": ""}, "record can't be read"),
+        ({"layout_x": "left", "layout_y": 0}, "where Yusof bin Hassan was put"),
+        ({"layout_x": float("nan"), "layout_y": 0}, "where Yusof bin Hassan was put"),
+    ],
+)
+def test_someone_the_app_couldnt_show_is_refused(changed: dict[str, Any], said: str) -> None:
+    """Restored, one such person stops the whole tree from being shown."""
+    family = archived()
+    family["people"][2] |= changed
+    if "id" in changed:
+        for link in family["links"]:
+            link["target"] = changed["id"] if link["target"] == YUSOF else link["target"]
+    with pytest.raises(ArchiveError, match=said):
+        restore._check_graph(family)
+
+
+@pytest.mark.parametrize(
+    "changed", [{"id": "not-an-id"}, {"status": "zzz"}, {"order": "z"}, {"order": 2**70}]
+)
+def test_a_link_the_app_couldnt_show_is_refused(changed: dict[str, Any]) -> None:
+    family = archived()
+    family["links"][0]["properties"] |= changed
+    with pytest.raises(ArchiveError, match=r"link .* can't be read"):
+        restore._check_graph(family)

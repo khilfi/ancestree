@@ -100,6 +100,9 @@ function smallText(path: string, text: string): string[] {
   );
 }
 
+/** Text in a token's colour made fainter: how it then reads on a surface is tested nowhere. */
+const FADED_TEXT = /(?<![\w-])text-[a-z][a-z-]*\/\d+/g;
+
 /** Where a component passes `title` on to the page as it is: a hint, there too. */
 const PASSES_ON = /^(?:react-router|radix-ui|lucide-react|@xyflow\/react|@\/components\/ui\/)/;
 /** Of those, the ones whose `title` is a name: a dialog's, read out as it opens. */
@@ -166,6 +169,13 @@ describe("one look", () => {
       ...files.flatMap(([path, text]) => smallText(path, text)),
       ...smallText(CSS, css),
     ]).toEqual([]);
+  });
+
+  it("has no text fainter than a token of the theme", () => {
+    // The tabs not chosen were, at 4.45:1 on their grey, where 4.5 is asked.
+    expect(
+      files.flatMap(([path, text]) => lines(path, text, FADED_TEXT, (faded) => faded)),
+    ).toEqual([]);
   });
 
   it("gives hints as tooltips, never as a title", () => {

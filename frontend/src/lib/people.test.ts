@@ -71,4 +71,13 @@ describe("formatPlace", () => {
     expect(formatPlace(ubud, "Kabupaten Gianyar")).toBe("Ubud, Kabupaten Gianyar, Bali, Indonesia");
     expect(formatPlace(laut, null)).toBe("Kampung Laut, Kelantan");
   });
+
+  it("says a federal territory once, though its town and district are named for it", () => {
+    const territory = (name: string) => ({ town: name, state: name, country: "Malaysia" });
+    expect(formatPlace(territory("W.P. Putrajaya"), "W.P. Putrajaya")).toBe("W.P. Putrajaya");
+    const town = { town: "Putrajaya", state: "W.P. Putrajaya", country: "Malaysia" };
+    expect(formatPlace(town, "W.P. Putrajaya")).toBe("Putrajaya, W.P. Putrajaya");
+    const singapore = { town: "Singapore", state: null, country: "Singapore" };
+    expect(formatPlace(singapore)).toBe("Singapore");
+  });
 });

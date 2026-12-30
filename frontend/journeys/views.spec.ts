@@ -41,8 +41,9 @@ test("the timeline", async ({ page, picture }) => {
   await page.keyboard.down("Control");
   await page.mouse.wheel(0, -500);
   await page.keyboard.up("Control");
+  // It may leave the screen as it's looked for, and its box would be waited for in vain.
   await expect
-    .poll(async () => (await year.isVisible()) && (await year.boundingBox())?.x)
+    .poll(async () => (await year.boundingBox({ timeout: 1000 }).catch(() => null))?.x)
     .not.toBe(before?.x);
 });
 

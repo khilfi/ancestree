@@ -21,6 +21,7 @@ import os
 import shutil
 import string
 import sys
+import threading
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,11 +31,17 @@ from ancestree.domain.plain import plainly
 from ancestree.exchange.locked import SUFFIX, Key, lock
 from ancestree.familyfolder.protect import ProtectError, read_secret, write_secret
 from ancestree.services.context import Context, RuleError
+from ancestree.storage.files import as_kept, read_when_free, write_json, written_whole
 
 SETTINGS = "elsewhere.json"
+SHORTEST_PASSWORD = 10  # a copy can be tried offline, guess after guess
 KEY = "elsewhere-key.bin"
 
 log = logging.getLogger("uvicorn.error")
+
+# Copying can take minutes, and the place may be changed or stopped meanwhile.
+_choosing = threading.Lock()  # held to read or write the choice, never while copying
+_copying = threading.Lock()  # one at a time: two would write the same half-made copy
 
 
 @dataclass
@@ -50,18 +57,18 @@ def _settings(ctx: Context) -> Path:
 
 
 def chosen(ctx: Context) -> Chosen | None:
+    """The place chosen; None if there's none, or if what's kept of it can't be read."""
     try:
-        saved = json.loads(_settings(ctx).read_text(encoding="utf-8"))
-        return Chosen(**saved)
+        choice = Chosen(**as_kept(Chosen, json.loads(read_when_free(_settings(ctx)))))
+        if choice.copied:
+            datetime.fromisoformat(choice.copied)
     except OSError, ValueError, TypeError:
         return None
+    return choice
 
 
 def _save(ctx: Context, choice: Chosen) -> None:
-    path = _settings(ctx)
-    partial = path.with_name(path.name + ".part")
-    partial.write_text(json.dumps(asdict(choice), indent=1), encoding="utf-8")
-    os.replace(partial, path)
+    write_json(_settings(ctx), asdict(choice))
 
 
 def family_folder(ctx: Context, place: Path) -> Path:
@@ -82,30 +89,53 @@ def choose(ctx: Context, folder: str, password: str | None) -> Chosen:
     if place.resolve() in (ctx.backups.resolve(), ctx.data_dir.resolve()):
         raise RuleError("same_place", "That's where the backups are already: choose another place.")
     key_path = ctx.data_dir / KEY
-    if password:
-        if len(password) < 8:
-            raise RuleError(
-                "short_password", "A password for the copies needs 8 characters or more."
-            )
-        try:
-            write_secret(key_path, Key.from_password(password).saved())
-        except (ProtectError, OSError) as error:
-            log.warning("The copies' key couldn't be kept: %s", error)
-            raise RuleError(
-                "cant_be_locked",
-                f"The copies' key couldn't be kept on this computer: {plainly(error)}.",
-            ) from error
-    else:
-        key_path.unlink(missing_ok=True)
-    choice = Chosen(str(place), locked=bool(password))
-    _save(ctx, choice)
+    if password and len(password) < SHORTEST_PASSWORD:
+        raise RuleError(
+            "short_password",
+            f"A password for the copies needs {SHORTEST_PASSWORD} characters or more.",
+        )
+    key = Key.from_password(password) if password else None
+    with _choosing:
+        if key is not None:
+            try:
+                write_secret(key_path, key.saved())
+            except (ProtectError, OSError) as error:
+                log.warning("The copies' key couldn't be kept: %s", error)
+                raise RuleError(
+                    "cant_be_locked",
+                    f"The copies' key couldn't be kept on this computer: {plainly(error)}.",
+                ) from error
+        else:
+            key_path.unlink(missing_ok=True)
+        choice = Chosen(str(place), locked=bool(password))
+        _save(ctx, choice)
     return choice
 
 
 def stop(ctx: Context) -> None:
     """No more copies elsewhere; those made stay where they are."""
-    _settings(ctx).unlink(missing_ok=True)
-    (ctx.data_dir / KEY).unlink(missing_ok=True)
+    with _choosing:
+        _settings(ctx).unlink(missing_ok=True)
+        (ctx.data_dir / KEY).unlink(missing_ok=True)
+
+
+def _place(ctx: Context) -> tuple[Chosen | None, bytes]:
+    """The place chosen, and its key as it's kept: a new password makes another key."""
+    try:
+        key = (ctx.data_dir / KEY).read_bytes()
+    except OSError:
+        key = b""
+    return chosen(ctx), key
+
+
+def _still(ctx: Context, choice: Chosen, key: bytes) -> bool:
+    """Whether copies still go where they did when copying began, locked as they were."""
+    now, key_now = _place(ctx)
+    return now is not None and (now.folder, now.locked, key_now) == (
+        choice.folder,
+        choice.locked,
+        key,
+    )
 
 
 def _key(ctx: Context) -> Key:
@@ -126,8 +156,14 @@ def _is_backup_copy(name: str) -> bool:
 def catch_up(ctx: Context) -> int:
     """Copy every backup not copied yet to the place chosen; how many were copied. Those over
     3 months old go from there as from here (keeping.py). What's in the way is noted for
-    Settings to say, never raised."""
-    choice = chosen(ctx)
+    Settings to say, never raised. A place chosen, or stopped, meanwhile is left as chosen."""
+    with _copying:
+        return _catch_up(ctx)
+
+
+def _catch_up(ctx: Context) -> int:
+    with _choosing:
+        choice, kept_key = _place(ctx)
     if choice is None:
         return 0
     target = family_folder(ctx, Path(choice.folder))
@@ -146,10 +182,12 @@ def catch_up(ctx: Context) -> int:
             if key is not None:
                 lock(backup, target / name, key)
             else:
-                partial = target / (name + ".partial")
-                shutil.copyfile(backup, partial)
-                partial.replace(target / name)
+                with written_whole(target / name) as partial:
+                    shutil.copyfile(backup, partial)
             copied += 1
+            with _choosing:
+                if not _still(ctx, choice, kept_key):
+                    return copied  # the rest go to the new place, if there's one
         choice.problem = ""
         if copied or not choice.copied:
             choice.copied = datetime.now(UTC).isoformat(timespec="seconds")
@@ -161,12 +199,16 @@ def catch_up(ctx: Context) -> int:
             "the password."
         )
     except OSError as error:
-        choice.problem = (
-            f"The copies couldn't be made in {choice.folder} ({error.strerror or error})."
-        )
+        log.warning("Backups weren't copied elsewhere", exc_info=error)
+        choice.problem = f"The copies couldn't be made in {choice.folder}: {plainly(error)}."
     if choice.problem:
         log.warning("Backups weren't copied elsewhere: %s", choice.problem)
-    _save(ctx, choice)
+    with _choosing:
+        if _still(ctx, choice, kept_key):
+            try:
+                _save(ctx, choice)
+            except OSError as error:  # the copies are made, and the backup they follow
+                log.warning("How the copies elsewhere stand couldn't be noted: %s", error)
     return copied
 
 
@@ -174,7 +216,19 @@ def status(ctx: Context) -> Elsewhere | None:
     """The place chosen, and how its copies stand, for Settings."""
     choice = chosen(ctx)
     if choice is None:
-        return None
+        if not _settings(ctx).exists():
+            return None
+        return Elsewhere(
+            folder="",
+            inside="",
+            locked=False,
+            reachable=False,
+            copies=0,
+            waiting=0,
+            copied=None,
+            problem="Backups were copied to another place too, but AncesTree's note of where "
+            "can't be read: choose the place again. The copies made are still there.",
+        )
     target = family_folder(ctx, Path(choice.folder))
     try:
         copies = sorted(path.name for path in target.iterdir() if _is_backup_copy(path.name))
@@ -225,8 +279,9 @@ def places() -> list[CopyPlace]:
                 found.append(CopyPlace(path=str(volume), kind="disk", name=volume.name))
         cloud = home / "Library" / "CloudStorage"
         for folder in sorted(cloud.iterdir()) if cloud.is_dir() else []:
-            name = folder.name.split("-")[0]
-            found.append(CopyPlace(path=str(folder), kind="cloud", name=name))
+            if folder.is_dir():  # not the .DS_Store Finder leaves there
+                name = folder.name.split("-")[0]
+                found.append(CopyPlace(path=str(folder), kind="cloud", name=name))
     else:
         for media in (Path("/media") / home.name, Path("/run/media") / home.name):
             for volume in sorted(media.iterdir()) if media.is_dir() else []:

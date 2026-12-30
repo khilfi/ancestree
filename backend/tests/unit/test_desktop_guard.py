@@ -57,9 +57,10 @@ async def test_the_window_enters_with_the_secret_and_then_everything_answers() -
 
 async def test_a_wrong_secret_gets_no_cookie() -> None:
     async with client() as engine:
-        refused = await engine.get(ENTER, params={"secret": "x" * 43})
-        assert refused.status_code == 403
-        assert "set-cookie" not in refused.headers
+        for said in ({"secret": "x" * 43}, {}):
+            refused = await engine.get(ENTER, params=said)
+            assert refused.status_code == 403
+            assert "set-cookie" not in refused.headers
         assert (await engine.get("/api/health")).status_code == 403
 
 
@@ -95,8 +96,11 @@ async def test_every_answer_says_what_the_page_may_load() -> None:
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=HERE) as engine:
         answer = await engine.get("/tree")
     policy = answer.headers["content-security-policy"]
-    assert "script-src 'self'" in policy
-    assert "connect-src 'self'" in policy
+    each = policy.split("; ")
+    assert "script-src 'self'" in each  # and nothing else: no script written in the page
+    assert "connect-src 'self'" in each
+    assert "img-src 'self' data: blob:" in each
+    assert "frame-ancestors 'none'" in each
     assert "https:" not in policy
     assert answer.headers["x-content-type-options"] == "nosniff"
     assert answer.headers["referrer-policy"] == "no-referrer"

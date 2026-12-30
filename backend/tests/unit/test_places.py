@@ -8,7 +8,14 @@ import pytest
 
 from ancestree.domain.map import Located, MapPerson
 from ancestree.domain.person import Place
-from ancestree.places.gazetteer import Found, Gazetteer, Pinned, gazetteer, pin_key
+from ancestree.places.gazetteer import (
+    Found,
+    Gazetteer,
+    Pinned,
+    gazetteer,
+    km_between,
+    pin_key,
+)
 from ancestree.places.names import country_named, place_key, state_named
 from ancestree.services.places import towns_around
 
@@ -198,6 +205,19 @@ def test_no_town_is_named_around_a_rough_place_or_none() -> None:
         "Bandar Dekat",  # 24 km away
         "Kampung Seberang",  # 1 km away
     ]
+
+
+def test_how_far_the_many_small_places_further_off_are_is_never_worked_out() -> None:
+    """Most places are small, and named only within 10 km: measuring those within 30 km around
+    each of a big family's places took half the map's time."""
+    lat, lon = HOME[0] + 0.25, HOME[1]  # 28 km away
+    kampungs = [f"MY\tKelantan\t\tP\tKampung {n}\t{lat}\t{lon}\t0\t" for n in range(500)]
+    places = Gazetteer([*AROUND, *kampungs, f"MY\tKelantan\t\tP\tPekan\t{lat}\t{lon}\t2000\t"])
+    places.load(["MY"])
+    with patch("ancestree.places.gazetteer.km_between", wraps=km_between) as measured:
+        towns = towns_around(places, [lives_in("Kampung Asal", *HOME)])
+    assert [town.name for town in towns][:2] == ["Bandar Dekat", "Pekan"]
+    assert measured.call_count < 100
 
 
 def test_the_most_names_a_map_carries_are_the_biggest() -> None:

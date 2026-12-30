@@ -1,5 +1,5 @@
 # The map's packs: a tag naming one of Protomaps' builds of OpenStreetMap, such as
-# maps-20261010, cuts from it a pack for the world and one for each country, or each state of a
+# maps-20261008, cuts from it a pack for the world and one for each country, or each state of a
 # country split, as backend/src/ancestree/maps/packs.json lists them, with Protomaps' own pmtiles
 # program, a group at a time, each to its area from Natural Earth's outlines; and puts them in
 # the tag's release, with their SHA-256 sums. The app fetches them from there.
@@ -28,6 +28,7 @@ permissions:
 jobs:
   groups:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       groups: ${{ steps.groups.outputs.groups }}
     steps:
@@ -50,6 +51,7 @@ jobs:
   cut:
     needs: groups
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -110,6 +112,7 @@ jobs:
     if: startsWith(github.ref_name, 'maps-')
     needs: groups
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -147,6 +150,7 @@ jobs:
     if: startsWith(github.ref_name, 'maps-')
     needs: [cut, places]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write  # to make the release
     steps:
@@ -154,14 +158,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+          # Never the latest release: that's the app's, whose page the keeper's invitation opens.
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --latest=false \
             --title "Map packs, from OpenStreetMap (${GITHUB_REF_NAME#maps-})" --verify-tag \
-            --notes "The map's packs of OpenStreetMap's tiles, the world's and each country's, which AncesTree fetches as it needs them, each checked against its SHA-256. Map data © OpenStreetMap contributors, under the Open Database License (ODbL); cut from Protomaps' build ${GITHUB_REF_NAME#maps-}, each country to its outline from Natural Earth."
+            --notes "The map's packs of OpenStreetMap's tiles, the world's and each country's, which AncesTree fetches as it needs them, each checked against its SHA-256. Map data © OpenStreetMap contributors, under the Open Database License (ODbL); cut from Protomaps' build ${GITHUB_REF_NAME#maps-}, each country to its outline from Natural Earth. Each country's towns and postcodes © GeoNames (geonames.org), under CC BY 4.0."
 
   publish:
     if: startsWith(github.ref_name, 'maps-')
     needs: [groups, release]
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       matrix:
         group: ${{ fromJSON(needs.groups.outputs.groups) }}
@@ -198,6 +204,7 @@ jobs:
     if: startsWith(github.ref_name, 'maps-')
     needs: release
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: write  # to put the places in the release
       id-token: write  # to attest where they were made
@@ -230,6 +237,7 @@ jobs:
     if: startsWith(github.ref_name, 'maps-')
     needs: [publish, publish-places]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write  # to put the sums in the release
     steps:

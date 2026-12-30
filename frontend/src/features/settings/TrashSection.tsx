@@ -1,6 +1,8 @@
 import { useNavigate } from "react-router";
+import { useKeepersAlone } from "@/api/familyFolder";
 import { useRestore, useTrash } from "@/api/queries";
 import type { TrashEntry } from "@/api/types";
+import { CanEdit, useCanEdit } from "@/app/copy";
 import { Failed } from "@/components/Failed";
 import { LoadingRows } from "@/components/Loading";
 import { Button } from "@/components/ui/button";
@@ -47,21 +49,27 @@ export function TrashList() {
                   Deleted {formatDay(entry.deleted_at)}
                   {entry.link_count > 0 &&
                     ` · ${entry.link_count} link${entry.link_count === 1 ? "" : "s"}`}
-                  {` · ${daysLeft(entry)} days left`}
+                  {entry.damaged
+                    ? " · What the Trash kept of them is damaged, so they can't be restored from it. A backup made before then still has them."
+                    : `${entry.in_tree ? " · In the tree again" : ""} · ${daysLeft(entry)} days left`}
                 </div>
               </div>
-              <Button
-                variant="outline"
-                disabled={restore.isPending}
-                onClick={() =>
-                  restore.mutate(entry.entry, {
-                    onSuccess: (result) => showRestored(result, open),
-                    onError: showError,
-                  })
-                }
-              >
-                Restore
-              </Button>
+              {!entry.damaged && !entry.in_tree && (
+                <CanEdit>
+                  <Button
+                    variant="outline"
+                    disabled={restore.isPending}
+                    onClick={() =>
+                      restore.mutate(entry.entry, {
+                        onSuccess: (result) => showRestored(result, open),
+                        onError: showError,
+                      })
+                    }
+                  >
+                    Restore
+                  </Button>
+                </CanEdit>
+              )}
             </li>
           ))}
         </ul>
@@ -73,6 +81,8 @@ export function TrashList() {
 /** Settings → Trash: people moved to the Trash, restorable with their links and photo for
  *  30 days. */
 export function TrashSection() {
+  const canEdit = useCanEdit();
+  const offered = useKeepersAlone() === "offered"; // the keeper's own, until it's answered
   return (
     <section className="space-y-4 rounded-xl border border-border bg-card p-5">
       <div className="space-y-1">
@@ -80,6 +90,10 @@ export function TrashSection() {
         <p className="max-w-2xl text-sm text-faint">
           People you delete stay here for 30 days, with their links and files, then are removed for
           good.
+          {!canEdit &&
+            (offered
+              ? " They can't be brought back until your offer of the family is answered."
+              : " They can't be brought back on this computer: ask the family's keeper.")}
         </p>
       </div>
       <TrashList />

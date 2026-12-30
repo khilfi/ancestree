@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { useMergePeople, useMergePreview, useSearchPeople } from "@/api/queries";
@@ -115,7 +115,14 @@ export function MergeDialog({
   const results = useSearchPeople(useDebounced(text.trim(), 150));
   const preview = useMergePreview(person.id, other);
   const merge = useMergePeople();
-  const [, setParams] = useSearchParams();
+  const [params, setParams] = useSearchParams();
+  const here = useRef(false); // closed while they're made one, nothing here goes anywhere
+  useLayoutEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
   const people = (results.data ?? []).filter((p) => !p.placeholder && p.id !== person.id);
 
   function close(next: boolean) {
@@ -138,16 +145,18 @@ export function MergeDialog({
               "Undo puts them back as two, photos and stories too, and the Trash keeps the other for 30 days.",
             duration: ACTION_MS,
           });
+          if (!here.current) return;
           // The one gone was open, as after the warning on adding them: the one kept is now.
-          setParams(
-            (now) => {
-              if (now.get("person") !== other) return now;
-              const next = new URLSearchParams(now);
-              next.set("person", person.id);
-              return next;
-            },
-            { replace: true },
-          );
+          if (params.get("person") === other) {
+            setParams(
+              (now) => {
+                const next = new URLSearchParams(now);
+                next.set("person", person.id);
+                return next;
+              },
+              { replace: true },
+            );
+          }
           close(false);
         },
         onError: showError,
@@ -170,7 +179,6 @@ export function MergeDialog({
         {other === null ? (
           <>
             <Input
-              autoFocus
               aria-label="Search for the same person"
               placeholder="Who's the same person? Type their name…"
               value={text}

@@ -14,6 +14,7 @@ from ancestree.services import elsewhere, keeping
 from ancestree.services.context import Context
 
 EVERY = timedelta(days=1)
+_CLOCK_SLIPS = timedelta(hours=2)  # put back a little, or for the winter, isn't a wrong clock
 
 log = logging.getLogger("uvicorn.error")
 
@@ -32,7 +33,9 @@ async def back_up_if_due(ctx: Context, now: datetime | None = None) -> BackupRes
     """An automatic backup if the last is a day old or there's none; none of an empty tree."""
     now = now or datetime.now().astimezone()
     archives = await asyncio.to_thread(automatic_archives, ctx.backups)
-    if archives and now - archives[-1][0] < EVERY:
+    # One dated later than now was made while the computer's clock was wrong: it doesn't count,
+    # or no backup would be made until that day came.
+    if any(-_CLOCK_SLIPS < now - made < EVERY for made, _ in archives):
         return None
     graph = await export_graph(ctx.driver, ctx.database)
     if not graph["people"]:

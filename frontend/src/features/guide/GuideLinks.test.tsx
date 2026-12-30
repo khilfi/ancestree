@@ -92,6 +92,7 @@ describe("where the guide opens from", () => {
     document.body.replaceChildren();
 
     const router = settings("/settings/help");
-    await vi.waitFor(() => expect(router.state.location.pathname).toBe("/guide"));
+    // The guide's page is read in first: over a second, on a busy computer.
+    await vi.waitFor(() => expect(router.state.location.pathname).toBe("/guide"), 10_000);
   });
 });

@@ -31,9 +31,11 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { offerTryAgain } from "@/lib/notify";
 import { formatPlace } from "@/lib/people";
+import { BoxError, tiedRegister } from "./boxError";
 import { DatePicker } from "./DatePicker";
 import { type Copy, type FormPlace, PlaceBlock, type PlaceKey } from "./PlaceBlock";
 import {
+  changedOver,
   formValues,
   type PersonFormValues,
   personSchema,
@@ -52,22 +54,23 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
+/** A box and its label, and beneath it what's wrong with it; a date's box says its own. */
 function Field({
   id,
   label,
-  error,
   children,
 }: {
-  id: string;
+  id: FieldPath<PersonFormValues>;
   label: string;
-  error?: string;
   children: ReactNode;
 }) {
+  const { getFieldState, formState } = useFormContext<PersonFormValues>();
+  const dated = id === "birth_date" || id === "death_date";
   return (
     <div className="space-y-1.5">
       <Label htmlFor={id}>{label}</Label>
       {children}
-      {error && <p className="text-xs text-destructive">{error}</p>}
+      {!dated && <BoxError id={id} message={getFieldState(id, formState).error?.message} />}
     </div>
   );
 }
@@ -175,6 +178,8 @@ function parentsCopies(parents: PersonDetail[]): Copy[] {
   }));
 }
 
+const PLACES = ["residence", "birth_place", "death_place"] as const;
+
 /** Create or edit someone. Only the full name is required. */
 export function PersonForm({
   person,
@@ -185,16 +190,19 @@ export function PersonForm({
   onSaved: (saved: PersonSaved) => void;
   onCancel: () => void;
 }) {
+  const [before] = useState(() => formValues(person)); // as they were when the form opened
   const form = useForm<PersonFormValues>({
     resolver: zodResolver(personSchema),
-    defaultValues: formValues(person),
+    defaultValues: before,
   });
-  const { register, control, formState, watch, setValue } = form;
+  const { control, formState, watch, setValue } = form;
+  const register = tiedRegister(form);
   const { errors, isDirty } = formState; // read while rendering, so the form keeps them current
   const create = useCreatePerson();
   const update = useUpdatePerson(person?.id ?? "");
   const saving = create.isPending || update.isPending;
   const done = useRef(false);
+  const sending = useRef(false); // on its way: Enter again, before Save greys out, sends nothing
   // One place open at a time; each folded to a line until then.
   const [opened, setOpened] = useState<PlaceKey | null>(null);
   const toggle = (key: PlaceKey) => setOpened((now) => (now === key ? null : key));
@@ -216,22 +224,47 @@ export function PersonForm({
     living === "deceased" || (living === "auto" && (person?.is_living === false || deathDated));
   const deathGiven = deathDated || hasPlace(deathPlace) || burial.trim() !== "";
 
+  // Deceased chosen opens the death part further down, out of sight: the list, once closed,
+  // brings it into view and goes on to its date, not back to itself.
+  const died = useRef(false);
+  const toDeath = (event: Event) => {
+    const date = died.current ? document.getElementById("death_date") : null;
+    died.current = false;
+    if (!date) return;
+    event.preventDefault();
+    date.closest("section")?.scrollIntoView?.({ block: "nearest" });
+    date.focus();
+  };
+
   // Cancel, Esc and leaving a half-edited form ask first: inside the app, and when
   // closing the tab.
   const discard = useDiscardGuard(() => isDirty && !done.current, onCancel);
 
   const save = async (values: PersonFormValues) => {
+    if (sending.current || done.current) return;
+    sending.current = true;
     try {
-      const input = toInput(values);
-      const saved = person ? await update.mutateAsync(input) : await create.mutateAsync(input);
+      const saved = person
+        ? await update.mutateAsync((now) => toInput(changedOver(values, before, formValues(now))))
+        : await create.mutateAsync(toInput(values));
       done.current = true;
       onSaved(saved);
     } catch (error) {
-      const fields = error instanceof ApiError ? Object.entries(error.fieldErrors) : [];
+      // Said at its box, the first of them given the keyboard; in a note where there's none.
+      const refused = error instanceof ApiError ? Object.entries(error.fieldErrors) : [];
+      const fields = refused.filter(([field]) => (field.split(".")[0] ?? "") in values);
       if (fields.length === 0) offerTryAgain(error, () => void save(values));
-      for (const [field, message] of fields) {
-        form.setError(field as FieldPath<PersonFormValues>, { message });
+      for (const [index, [field, message]] of fields.entries()) {
+        form.setError(
+          field as FieldPath<PersonFormValues>,
+          { message },
+          { shouldFocus: index === 0 },
+        );
       }
+      const place = PLACES.find((key) => fields.some(([field]) => field.startsWith(`${key}.`)));
+      if (place) setOpened(place);
+    } finally {
+      sending.current = false;
     }
   };
   const submit = form.handleSubmit(async (values) => {
@@ -244,7 +277,7 @@ export function PersonForm({
   const moveHome = async () => {
     if (!asking) return;
     const moved = movedHome(asking.values, asking.wrong, placeValues(null));
-    for (const key of ["residence", "birth_place", "death_place"] as const) {
+    for (const key of PLACES) {
       setValue(key, moved[key], { shouldDirty: true });
     }
     setAsking(null);
@@ -265,11 +298,12 @@ export function PersonForm({
       <form
         onSubmit={submit}
         onKeyDown={saveByKey}
-        className="min-h-0 flex-1 scroll-pb-20 space-y-6 overflow-y-auto px-4 pt-2"
+        tabIndex={-1}
+        className="min-h-0 flex-1 scroll-pb-20 space-y-6 overflow-y-auto px-4 pt-2 outline-none short:overflow-visible"
         noValidate
       >
         <Section title="Name">
-          <Field id="full_name" label="Full name" error={errors.full_name?.message}>
+          <Field id="full_name" label="Full name">
             <GrowingText
               id="full_name"
               placeholder="e.g. Hassan bin Ismail"
@@ -310,12 +344,21 @@ export function PersonForm({
                 control={control}
                 name="living"
                 render={({ field }) => (
-                  <Select value={field.value} onValueChange={field.onChange}>
+                  <Select
+                    value={field.value}
+                    onOpenChange={(open) => {
+                      if (open) died.current = false; // chosen by its letter, with no list
+                    }}
+                    onValueChange={(value) => {
+                      died.current = value === "deceased";
+                      field.onChange(value);
+                    }}
+                  >
                     <SelectTrigger id="living" className="w-full">
                       <SelectValue />
                     </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="auto">Work it out from the dates</SelectItem>
+                    <SelectContent onCloseAutoFocus={toDeath}>
+                      <SelectItem value="auto">From the dates</SelectItem>
                       <SelectItem value="living">Living</SelectItem>
                       <SelectItem value="deceased">Deceased</SelectItem>
                     </SelectContent>
@@ -406,7 +449,7 @@ export function PersonForm({
         )}
 
         <Section title="Notes">
-          <Field id="notes" label="Short notes" error={errors.notes?.message}>
+          <Field id="notes" label="Short notes">
             <Textarea id="notes" rows={3} {...register("notes")} />
           </Field>
         </Section>

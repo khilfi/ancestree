@@ -10,6 +10,7 @@ tries again a few times, as Google asks, before the round gives up until the nex
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import random
 import secrets
@@ -21,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from ancestree.familyfolder.google import unreachable
+from ancestree.familyfolder.google import NOT_GOOGLE, NotGoogleError, answer_read, unreachable
 
 API = "https://www.googleapis.com/drive/v3"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3"
@@ -78,6 +79,7 @@ class DriveLike(Protocol):
     def shared_with(self, file_id: str) -> list[str]: ...
     def shared_folders(self, name: str = "") -> list[RemoteFile]: ...
     def own_folders(self, name: str, *, starting: bool = False) -> list[RemoteFile]: ...
+    def own_holding(self, name: str) -> list[str]: ...
 
 
 def _remote(item: dict[str, Any]) -> RemoteFile:
@@ -109,13 +111,16 @@ def md5(data: bytes) -> str:
 
 
 def _refused(error: urllib.error.HTTPError) -> DriveError:
-    """Drive's refusal, in its own words: its message, and its reason's code."""
+    """Drive's refusal, in its own words: its message, and its reason's code. A page isn't
+    Drive's, unless it's busy: its own refusals are JSON."""
     raw = error.read()
     try:
         said = json.loads(raw)["error"]
         reason = str(said["message"])
         why = str((said.get("errors") or [{}])[0].get("reason", ""))
     except ValueError, KeyError, TypeError, IndexError, AttributeError:
+        if raw.lstrip().startswith(b"<") and error.code not in BUSY:
+            raise NotGoogleError(NOT_GOOGLE) from error
         reason, why = raw[:200].decode(errors="replace"), ""
     return DriveError(error.code, reason, why)
 
@@ -133,13 +138,18 @@ def _wait_before(error: DriveError, headers: Any, attempt: int) -> float:
 
 
 class Drive:
-    """One account's Google Drive, through `token()`: a fresh access token each time."""
+    """One account's Google Drive, through `token()`: a fresh access token each time; `spent`
+    hears of one Drive takes no more, so the next is a new one."""
 
     def __init__(
-        self, token: Callable[[], str], pause: Callable[[float], None] = time.sleep
+        self,
+        token: Callable[[], str],
+        pause: Callable[[float], None] = time.sleep,
+        spent: Callable[[str], None] | None = None,
     ) -> None:
         self.token = token
         self.pause = pause  # how a call waits before trying again: tests don't wait
+        self.spent = spent
 
     def _call(
         self,
@@ -149,10 +159,13 @@ class Drive:
         kind: str | None = None,
         headers: dict[str, str] | None = None,
     ) -> tuple[bytes, dict[str, str]]:
-        """One call to Drive, tried again while Drive says it's busy, a few times at most."""
+        """One call to Drive, tried again while Drive says it's busy, a few times at most; and
+        once more, with a new token, when it takes this one no more."""
         attempt = 0
+        renewed = False
         while True:
-            sent = {"Authorization": f"Bearer {self.token()}", **(headers or {})}
+            token = self.token()
+            sent = {"Authorization": f"Bearer {token}", **(headers or {})}
             if kind:
                 sent["Content-Type"] = kind
             request = urllib.request.Request(  # noqa: S310 - Drive's own addresses, https
@@ -163,18 +176,22 @@ class Drive:
                     return response.read(), dict(response.headers)
             except urllib.error.HTTPError as error:
                 refused = _refused(error)
+                if refused.status == 401 and self.spent is not None and not renewed:
+                    self.spent(token)
+                    renewed = True
+                    continue
                 if not refused.busy or attempt >= len(WAITS):
                     raise refused from error
                 self.pause(_wait_before(refused, error.headers, attempt))
                 attempt += 1
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            except (OSError, http.client.HTTPException) as error:  # or cut short on the way
                 raise unreachable(error, "Google Drive can't be reached just now") from error
 
     def _json(self, method: str, path: str, payload: object = None, **query: str) -> Any:
         url = f"{API}/{path}" + ("?" + urllib.parse.urlencode(query) if query else "")
         body = None if payload is None else json.dumps(payload).encode()
         raw, _ = self._call(method, url, body, "application/json" if body else None)
-        return json.loads(raw) if raw else {}
+        return answer_read(raw) if raw else {}
 
     def account(self) -> str:
         """The signed-in account's address."""
@@ -189,15 +206,19 @@ class Drive:
         return _remote(item)
 
     def _search(self, search: str) -> list[RemoteFile]:
-        """Every file a Drive search finds, page by page."""
-        found: list[RemoteFile] = []
+        """Every file a Drive search finds."""
+        return [_remote(item) for item in self._found(search, FIELDS)]
+
+    def _found(self, search: str, fields: str) -> list[dict[str, Any]]:
+        """What Drive says of every file a search finds, page by page."""
+        found: list[dict[str, Any]] = []
         page = ""
         while True:
-            query = {"q": search, "fields": f"nextPageToken,files({FIELDS})", "pageSize": "1000"}
+            query = {"q": search, "fields": f"nextPageToken,files({fields})", "pageSize": "1000"}
             if page:
                 query["pageToken"] = page
             answer = self._json("GET", "files", **query)
-            found.extend(_remote(item) for item in answer.get("files", []))
+            found.extend(answer.get("files", []))
             page = answer.get("nextPageToken", "")
             if not page:
                 return found
@@ -231,7 +252,7 @@ class Drive:
             )
             url = f"{UPLOAD}/files?uploadType=multipart&fields={FIELDS}"
             raw, _ = self._call("POST", url, body, f"multipart/related; boundary={boundary}")
-            return _remote(json.loads(raw))
+            return _remote(answer_read(raw))
         return self._resumable("POST", f"{UPLOAD}/files?uploadType=resumable", meta, data)
 
     def replace(self, file_id: str, data: bytes) -> RemoteFile:
@@ -239,7 +260,7 @@ class Drive:
         if len(data) <= ONE_REQUEST:
             url = f"{UPLOAD}/files/{_id(file_id)}?uploadType=media&fields={FIELDS}"
             raw, _ = self._call("PATCH", url, data, "application/octet-stream")
-            return _remote(json.loads(raw))
+            return _remote(answer_read(raw))
         url = f"{UPLOAD}/files/{_id(file_id)}?uploadType=resumable"
         return self._resumable("PATCH", url, {}, data)
 
@@ -253,7 +274,7 @@ class Drive:
         )
         session = next(value for key, value in headers.items() if key.lower() == "location")
         raw, _ = self._call("PUT", session, data, "application/octet-stream")
-        return _remote(json.loads(raw))
+        return _remote(answer_read(raw))
 
     def trash(self, file_id: str) -> None:
         """To the account's trash, where Drive keeps it 30 days: never deleted outright."""
@@ -304,6 +325,14 @@ class Drive:
             "and 'me' in owners and trashed = false"
         )
         return [folder for folder in self._search(search) if folder.name.startswith(name)]
+
+    def own_holding(self, name: str) -> list[str]:
+        """The ids of the folders holding a file of this name that belongs to this account."""
+        search = (
+            f"name = '{_quoted(name)}' and mimeType != '{FOLDER}' and 'me' in owners "
+            "and trashed = false"
+        )
+        return [parent for item in self._found(search, "parents") for parent in item["parents"]]
 
     def shared_folders(self, name: str = "") -> list[RemoteFile]:
         """Folders others have shared with this account; those whose names start with `name`."""

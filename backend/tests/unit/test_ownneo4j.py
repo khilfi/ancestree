@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import platform
 import re
 import subprocess
 import sys
 import tarfile
 import threading
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -22,6 +24,7 @@ from typing import Any, ClassVar
 import pytest
 
 from ancestree.ownneo4j import runtime as runtime_module
+from ancestree.ownneo4j import server
 from ancestree.ownneo4j.runtime import (
     JAVA,
     NEO4J,
@@ -29,10 +32,19 @@ from ancestree.ownneo4j.runtime import (
     FetchError,
     Runtime,
     fetch,
+    java_reads,
+    runtime_place,
     this_system,
     unpack,
 )
-from ancestree.ownneo4j.server import FAMILY_SIZED, AdminError, OwnNeo4j, StoppedError
+from ancestree.ownneo4j.server import (
+    FAMILY_SIZED,
+    AdminError,
+    OwnNeo4j,
+    StoppedError,
+    for_java,
+    short_name,
+)
 
 SHIPPED = """# Neo4j's own settings, as shipped (a few of them)
 server.default_listen_address=0.0.0.0
@@ -109,9 +121,135 @@ def test_its_settings_take_the_place_of_neo4js_own_and_keep_the_rest(
     assert admin_calls == [("dbms", "set-initial-password", f"@{password.resolve()}")]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows has short names")
+def test_a_family_opens_for_a_user_whose_name_has_other_letters(tmp_path: Path) -> None:
+    """This Neo4j reads such a letter in its settings as "\\u00E9": the family's store was to be
+    made in C:/Users/Jos/u00E9, where nothing may be, and AncesTree never opened for that user."""
+    home = tmp_path / "José" / "neo4j"
+    own = OwnNeo4j(home, made_up_runtime(home), ["helper"])
+    (own.store / "data").mkdir(parents=True)
+    if short_name(own.store) == own.store:
+        pytest.skip("this disk keeps no short names")
+
+    def folders() -> dict[str, str]:
+        settings = own.settings(7690, None, FAMILY_SIZED)
+        return {
+            name.rsplit(".", 1)[1]: value
+            for name, value in settings.items()
+            if name.startswith("server.directories.")
+        }
+
+    assert set(folders()) == {"data", "logs", "run", "import"}
+    assert "".join(folders().values()).isascii()
+    assert Path(folders()["data"]).samefile(own.store / "data")
+
+    # Where such a folder could be made, the family is in it, and it's still found there.
+    coded = Path(str(own.store).replace("é", "\\u00E9"))
+    (coded / "data" / "databases").mkdir(parents=True)
+    assert folders()["data"] == (own.store / "data").as_posix()
+
+
+def test_java_is_unpacked_in_ancestrees_own_folder(tmp_path: Path) -> None:
+    assert runtime_place(tmp_path) == tmp_path / "neo4j" / "runtime"
+    assert not (tmp_path / "neo4j").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Java reads other systems' names whole")
+def test_java_is_unpacked_elsewhere_if_it_couldnt_run_from_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, programs = tmp_path / "\u0627\u062d\u0645\u062f" / "AncesTree", tmp_path / "programs"
+    if java_reads(root):
+        pytest.skip("Windows reads these letters")
+    programs.mkdir()
+    monkeypatch.setenv("PROGRAMDATA", str(programs))
+    place = runtime_place(root)
+    assert place.parent == programs
+    assert place.is_dir()
+    assert java_reads(place)
+    assert runtime_place(root) == place  # the same one from then on
+    place.rmdir()
+    again = runtime_place(root)  # taken away since: another
+    assert again != place
+    assert again.is_dir()
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "nowhere"))
+    again.rmdir()
+    assert runtime_place(root) == root / "neo4j" / "runtime"  # as before, and logged
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Java reads other systems' names whole")
+@pytest.mark.parametrize("who", ["\u0627\u062d\u0645\u062f", "\u9648\u7f8e\u73b2"])
+def test_java_is_given_a_folder_named_in_letters_it_would_misread(
+    tmp_path: Path, own: OwnNeo4j, admin_calls: list[tuple[str, ...]], who: str
+) -> None:
+    """A Windows user named in Jawi or Chinese, where Windows is in English or Malay: Java read
+    the name as "????", and AncesTree never started."""
+    root = tmp_path / who / "AncesTree"
+    root.mkdir(parents=True)
+    named = for_java(root)
+    if named == str(root):
+        pytest.skip("this disk keeps no short names, or Windows reads these letters")
+    named.encode("mbcs")  # in the letters Java reads
+    assert os.path.samefile(named, root)
+    assert for_java(tmp_path) == str(tmp_path)  # as it is, where Java reads it
+
+    own.root, own.conf_dir, own.store = root, root / "conf", root / "store"
+    own.configure(7690)
+    for given in (*admin_calls[0], *own.server_command(), *own._environment().values()):
+        if "AncesTree" in given or "ANCEST" in given:
+            given.encode("mbcs")
+    assert own.server_command()[-2].startswith("--config-dir=")
+    assert os.path.samefile(own.server_command()[-2].partition("=")[2], own.conf_dir)
+
+
+@pytest.mark.parametrize("damage", [None, b"", bytes(48), b"\xff\xfe5", b"cut sho"])
+def test_a_lost_password_is_set_again_with_the_door_shut_before_and_after(
+    own: OwnNeo4j, monkeypatch: pytest.MonkeyPatch, damage: bytes | None
+) -> None:
+    """The one start that asks for no password has no web page of Neo4j's either, and however
+    it ends, the settings ask for one again."""
+    (own.store / "data" / "databases" / "system").mkdir(parents=True)
+    kept = own.root / "password"
+    if damage is not None:
+        kept.write_bytes(damage)
+    seen: list[list[str]] = []
+
+    def start() -> None:
+        seen.append(conf_lines(own))
+        raise OSError("no room")
+
+    monkeypatch.setattr(own, "start", start)
+    with pytest.raises(OSError, match="no room"):
+        own.configure(7690, browser_port=7474)
+    [unlocked] = seen
+    assert "dbms.security.auth_enabled=false" in unlocked
+    assert "server.http.enabled=false" in unlocked
+    assert "dbms.security.auth_enabled=false" not in conf_lines(own)
+    assert "server.http.enabled=true" in conf_lines(own)
+    assert (kept.read_bytes() if kept.exists() else None) == damage  # still to be done
+
+
+def test_a_password_that_cant_be_read_just_now_isnt_a_lost_one(
+    own: OwnNeo4j, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (own.store / "data" / "databases" / "system").mkdir(parents=True)
+    first = own.password()
+
+    def in_use(path: Path) -> str:
+        raise PermissionError(13, "The process cannot access the file", str(path))
+
+    with monkeypatch.context() as held:
+        held.setattr(server, "read_when_free", in_use)
+        held.setattr(own, "start", lambda: pytest.fail("Neo4j was started without a password"))
+        with pytest.raises(PermissionError):
+            own.configure(7690)
+    assert own.password() == first
+
+
 def test_the_password_is_set_in_neo4j_only_before_its_first_start(
     own: OwnNeo4j, admin_calls: list[tuple[str, ...]]
 ) -> None:
+    own.password()
     (own.store / "data" / "databases" / "system").mkdir(parents=True)
     own.configure(7690)
     assert admin_calls == []
@@ -161,6 +299,24 @@ def test_the_password_is_made_once(own: OwnNeo4j) -> None:
     assert len(first) >= 32
     if sys.platform != "win32":
         assert (own.root / "password").stat().st_mode & 0o777 == 0o600
+
+
+def test_the_password_is_on_the_disk_before_its_file_has_its_name(
+    own: OwnNeo4j, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a power cut the file could be there and empty, and the family never opened again."""
+    done: list[str] = []
+    monkeypatch.setattr(os, "fsync", lambda _: done.append("on the disk"))
+
+    def named(source: Path, target: Path) -> None:
+        done.append("named")
+        source.replace(target)
+
+    monkeypatch.setattr("ancestree.ownneo4j.server.moved", named)
+
+    own.password()
+
+    assert done == ["on the disk", "named"]
 
 
 def test_a_password_never_reads_as_an_option(tmp_path: Path) -> None:
@@ -259,6 +415,7 @@ def test_only_what_comes_over_https_is_fetched(tmp_path: Path) -> None:
 
 class FakeResponse(io.BytesIO):
     headers: ClassVar[dict[str, str]] = {}
+    status = 200
 
     def __enter__(self) -> FakeResponse:
         return self
@@ -301,6 +458,51 @@ def test_a_download_that_matches_is_kept_and_not_fetched_again(
     assert first == again == tmp_path / "neo4j.zip"
     assert first.read_bytes() == b"pinned"
     assert asked == ["https://example.org/neo4j.zip"]
+
+
+@pytest.mark.parametrize("ranges", [True, False], ids=["carries-on", "whole-again"])
+def test_a_download_cut_off_carries_on_where_it_stopped(
+    ranges: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neo4j and Java are 330 MB: from the first byte each time, a connection that breaks every
+    few minutes never brought them, and AncesTree never opened. A server that can't carry on
+    sends it whole."""
+    whole = b"neo4j" * 1_000
+    asked: list[str | None] = []
+
+    def urlopen(request: Any, timeout: float) -> FakeResponse:
+        wanted = request.get_header("Range")
+        asked.append(wanted)
+        start = int(wanted.removeprefix("bytes=").removesuffix("-")) if wanted and ranges else 0
+        if start == len(whole):
+            raise urllib.error.HTTPError(request.full_url, 416, "", {}, None)  # type: ignore[arg-type]
+        most = 2_000 if len(asked) < 3 else len(whole)  # cut off twice
+        response = FakeResponse(whole[start : start + most])
+        response.headers = {"Content-Length": str(len(whole) - start)}  # type: ignore[misc]
+        response.status = 206 if start else 200
+        return response
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    download = Download("https://example.org/neo4j.zip", hashlib.sha256(whole).hexdigest())
+    told: list[tuple[str, int, int | None]] = []
+    for _ in range(2):
+        with pytest.raises(FetchError, match="carries on"):
+            fetch(download, tmp_path, lambda *a: told.append(a))
+    assert not (tmp_path / "neo4j.zip").exists()  # never under its name until it's checked
+    assert fetch(download, tmp_path, lambda *a: told.append(a)).read_bytes() == whole
+    assert asked == [None, "bytes=2000-", "bytes=4000-" if ranges else "bytes=2000-"]
+    assert told[-1] == ("neo4j.zip", 5_000, 5_000)
+
+    # All of it came, and AncesTree was closed before it was checked.
+    (tmp_path / "neo4j.zip").rename(tmp_path / "neo4j.zip.part")
+    assert fetch(download, tmp_path, lambda *a: None).read_bytes() == whole
+    # What came is some other file's: gone, so the next try starts again.
+    (tmp_path / "neo4j.zip").unlink()
+    (tmp_path / "neo4j.zip.part").write_bytes(b"other" * 1_000)
+    if ranges:
+        with pytest.raises(FetchError, match="fingerprint"):
+            fetch(download, tmp_path, lambda *a: None)
+        assert list(tmp_path.iterdir()) == []
 
 
 def zipped(tmp_path: Path, members: dict[str, bytes]) -> Path:

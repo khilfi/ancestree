@@ -9,9 +9,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { createMemoryRouter, RouterProvider } from "react-router";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Backup, BackupList, BackupsBinned } from "@/api/types";
-import { until } from "@/viewer/looking";
+import type { Backup, BackupList, BackupsBinned, Elsewhere } from "@/api/types";
+import { named, until } from "@/viewer/looking";
 import { BackupsSection, binnedWords } from "./BackupsSection";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -50,7 +51,11 @@ const BACKUPS = [
 
 let root: Root | undefined;
 
-async function show(daily: boolean, binned: BackupsBinned | null = null) {
+async function show(
+  daily: boolean,
+  binned: BackupsBinned | null = null,
+  elsewhere: Elsewhere | null = null,
+) {
   const list: BackupList = {
     folder: FOLDER,
     reachable: true,
@@ -59,10 +64,13 @@ async function show(daily: boolean, binned: BackupsBinned | null = null) {
     family_id: "aaaaaaaaaaaaaaaa",
     family_name: "Keluarga Contoh",
     binned,
+    elsewhere,
     bin: "Recycle Bin",
   };
-  vi.stubGlobal("fetch", async () =>
-    Response.json(list, { headers: { "content-type": "application/json" } }),
+  vi.stubGlobal("fetch", async (request: Request) =>
+    Response.json(request.url.endsWith("/places") ? [] : list, {
+      headers: { "content-type": "application/json" },
+    }),
   );
   const router = createMemoryRouter([{ path: "/", element: <BackupsSection /> }]);
   const host = document.createElement("div");
@@ -83,6 +91,16 @@ function badges(): string[] {
   return [...document.querySelectorAll('[data-slot="badge"]')].map(
     (badge) => badge.textContent ?? "",
   );
+}
+
+function type(box: string, text: string) {
+  const input = document.querySelector<HTMLInputElement>(box);
+  if (!input) throw new Error(`No ${box}`);
+  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+  act(() => {
+    set?.call(input, text);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
 }
 
 describe("the daily backups", () => {
@@ -119,12 +137,89 @@ describe("the daily backups", () => {
     expect(document.querySelector('[role="alert"]')).toBeNull();
   });
 
+  it("say how long the password for copies elsewhere must be, before the button waits for it", async () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    ); // jsdom has none
+    await show(true);
+    act(() => named("Choose a place…").click());
+    await until("Lock the copies with a password");
+    type('[aria-label="The folder, as its path"]', "E:\\Salinan");
+    const button = named("Copy them there") as HTMLButtonElement;
+    type('[aria-label="The password"]', "9 letters");
+    type('[aria-label="The password again"]', "9 letters");
+    expect(document.body.textContent).toContain("At least 10 characters.");
+    expect(button.disabled).toBe(true);
+    type('[aria-label="The password"]', "10 letters");
+    expect(document.body.textContent).toContain("The two aren't the same.");
+    type('[aria-label="The password again"]', "10 letters");
+    expect(document.body.textContent).not.toContain("At least 10");
+    expect(button.disabled).toBe(false);
+  });
+
+  it("say when where they're copied to can't be read, and offer to choose again", async () => {
+    await show(true, null, {
+      folder: "",
+      inside: "",
+      locked: false,
+      reachable: false,
+      copies: 0,
+      waiting: 0,
+      copied: null,
+      problem: "AncesTree's note of where can't be read: choose the place again.",
+    });
+    await until("choose the place again");
+    const buttons = [...document.querySelectorAll("button")].map((each) => each.textContent);
+    expect(buttons).toContain("Choose a place…");
+    expect(document.body.textContent).not.toContain("Each backup is copied to");
+  });
+
   it("aren't mentioned where there are none", async () => {
     await show(false);
     const text = document.body.textContent ?? "";
     expect(text).toContain("Make one whenever you like; AncesTree never deletes one.");
     expect(text).not.toContain("each day");
     expect(badges()).toEqual([]);
+  });
+});
+
+describe("a backup being made", () => {
+  afterEach(() => {
+    document.body.replaceChildren();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("says it couldn't be, though Settings has been left meanwhile", async () => {
+    await show(true);
+    const said = vi.spyOn(toast, "error");
+    let answer: (response: Response) => void = () => {};
+    const sent = new Promise<void>((asked) => {
+      vi.stubGlobal("fetch", () => {
+        asked();
+        return new Promise<Response>((resolve) => {
+          answer = resolve;
+        });
+      });
+    });
+    const now = [...document.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("Back up now"),
+    );
+    act(() => now?.click());
+    await sent;
+    act(() => root?.unmount());
+    answer(
+      Response.json(
+        { detail: { code: "not_backed_up", message: "The disk is full." } },
+        { status: 409 },
+      ),
+    );
+    await vi.waitFor(() => expect(said).toHaveBeenCalledWith("The disk is full."));
   });
 });
 

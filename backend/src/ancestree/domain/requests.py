@@ -1,6 +1,7 @@
 """What the API accepts."""
 
 from typing import Annotated, Literal, Self
+from unicodedata import category
 from uuid import UUID
 
 from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
@@ -24,7 +25,8 @@ def _read_typed_date(value: object) -> object:
         try:
             return parse_partial_date(value)
         except DateParseError as error:
-            raise ValueError(str(error)) from error
+            # It repeats what was typed: half of an emoji couldn't be written back.
+            raise ValueError(str(error).encode(errors="replace").decode()) from error
     return value
 
 
@@ -34,6 +36,13 @@ TypedDate = Annotated[
 ]
 
 Relation = Literal["parent", "child", "spouse", "sibling"]
+
+
+def tidy_name(text: str) -> str:
+    """A name as it's kept, its spaces single. Marks nobody can see are no name by themselves;
+    within one they stay, as Jawi needs them."""
+    seen = any(category(char) not in ("Cc", "Cf", "Zs") for char in text)
+    return " ".join(text.split()) if seen else ""
 
 
 class PersonInput(BaseModel):
@@ -58,7 +67,7 @@ class PersonInput(BaseModel):
     @field_validator("full_name", mode="before")
     @classmethod
     def strip_name(cls, value: object) -> object:
-        return " ".join(value.split()) if isinstance(value, str) else value
+        return tidy_name(value) if isinstance(value, str) else value
 
     @field_validator("birth_place", "death_place", "residence")
     @classmethod

@@ -58,19 +58,6 @@ export function describeDate(date: DateLike): string {
   return prefix[qualifier] + core;
 }
 
-/** "12/3/1950", "c. 1950", "1910-1915": the editable form, as the server writes it
- *  (format_partial_date), and as it reads it back. */
-export function formatDate(date: DateLike): string {
-  const qualifier = date.qualifier ?? "exact";
-  if (qualifier === "between") return `${date.year}-${date.year_to}`;
-  if (date.year == null) return date.original_text ?? "";
-  let core = String(date.year);
-  if (date.day != null) core = `${date.day}/${date.month}/${date.year}`;
-  else if (date.month != null) core = `${date.month}/${date.year}`;
-  const prefix = { exact: "", about: "c. ", before: "before ", after: "after ", between: "" };
-  return prefix[qualifier] + core;
-}
-
 /** A date as it's typed: "12/3/1950", day first as in Malaysia, "March
  *  1950", "about 1950", "before 1960", "1950–1955". `readDate` reads each back as the same
  *  date. Nothing for no date, or one the parts can't say yet. */
@@ -114,7 +101,7 @@ const MONTHS: Record<string, number> = Object.fromEntries(
 const QUALIFIERS: [Qualifier, RegExp][] = [
   [
     "about",
-    /^(?:circa|ca\.?|c\.?|about|abt\.?|approx\.?|around|~|sekitar|lebih kurang|kira-kira)\s*(?<rest>.+)$/,
+    /^(?:circa|ca\.?|c\.?|about|abt\.?|approx\.?|around|~|sekitar|lebih kurang|l\.?k\.?|kira-kira|anggaran)\s*(?<rest>.+)$/,
   ],
   ["before", /^(?:before|bef\.?|<|sebelum)\s*(?<rest>.+)$/],
   ["after", /^(?:after|aft\.?|>|selepas)\s*(?<rest>.+)$/],
@@ -126,14 +113,16 @@ const RANGES = [
 ];
 const DECADE = /^(?:the\s+|tahun\s+)?(?<decade>\d{3}0)(?:'?s|\s*-?\s*an)$/;
 const DATES = [
-  /^(?<year>\d{4})$/,
+  /^(?:(?:tahun|thn\.?)\s+)?(?<year>\d{4})$/,
   /^(?<month>\d{1,2})\s*[/.-]\s*(?<year>\d{4})$/,
   /^(?<day>\d{1,2})\s*[/.-]\s*(?<month>\d{1,2})\s*[/.-]\s*(?<year>\d{4})$/,
   /^(?<year>\d{4})-(?<month>\d{1,2})-(?<day>\d{1,2})$/,
-  /^(?<name>[a-z]+)\.?\s+(?<year>\d{4})$/,
-  /^(?<day>\d{1,2})\s+(?<name>[a-z]+)\.?,?\s+(?<year>\d{4})$/,
-  /^(?<name>[a-z]+)\.?\s+(?<day>\d{1,2}),?\s+(?<year>\d{4})$/,
+  /^(?<name>[a-z]+)\.?\s?[ /-]\s?(?<year>\d{4})$/,
+  /^(?<day>\d{1,2})(?:st|nd|rd|th|\s?hb\.?)?\s?[ /-]\s?(?<name>[a-z]+)\.?,?\s?[ /-]\s?(?<year>\d{4})$/,
+  /^(?<name>[a-z]+)\.?\s+(?<day>\d{1,2})(?:st|nd|rd|th|\s?hb\.?)?,?\s+(?<year>\d{4})$/,
 ];
+// "12/3/1950 00:00:00", as spreadsheet programs may write a day.
+const MIDNIGHT = /(?<=\d)(?:[t ]0{1,2}:00(?::00(?:\.0+)?)?|\s12:00(?::00)?\s?am)$/;
 const TWO_DIGIT_YEAR = /(?:^|[/.\s-])\d{2}$/;
 
 /** A digit of any script as 0–9, as the server's `\d` and `int()` take it ("١٩٥٠" is 1950):
@@ -177,6 +166,7 @@ function monthOf(groups: Record<string, string | undefined>): number | null {
 function read(text: string): DateLike | null {
   let cleaned = asciiDigits(text.trim().toLowerCase().split(/\s+/).filter(Boolean).join(" "));
   if (!cleaned) return null;
+  cleaned = cleaned.replace(MIDNIGHT, "");
 
   for (const pattern of RANGES) {
     const groups = pattern.exec(cleaned)?.groups;

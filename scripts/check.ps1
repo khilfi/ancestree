@@ -30,7 +30,10 @@ try {
     if ($Quick) {
         Invoke-Step 'backend: unit tests' { uv run pytest -m 'not integration' -q }
     } else {
-        Invoke-Step 'backend: all tests (starts a throwaway Neo4j)' { uv run pytest -q }
+        # With no Neo4j to test on, 1 test in 6 is skipped and the rest pass: it stops instead.
+        $env:ANCESTREE_TEST_NEO4J_NEEDED = '1'
+        try { Invoke-Step 'backend: all tests (starts a throwaway Neo4j)' { uv run pytest -q } }
+        finally { Remove-Item Env:ANCESTREE_TEST_NEO4J_NEEDED }
     }
     Invoke-Step 'desktop: lint and formatting (ruff)' { uv run ruff check ../desktop ../scripts; if ($LASTEXITCODE -eq 0) { uv run ruff format --check ../desktop ../scripts } }
     $desktop = @('../desktop/engine', '../desktop/maps', '../desktop/tools' | Where-Object { Test-Path $_ })  # the tools aren't published

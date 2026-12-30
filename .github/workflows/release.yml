@@ -22,6 +22,7 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write  # to make the release
     steps:
@@ -36,7 +37,15 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           notes="release-notes/$version.md"
           [ -f "$notes" ] || { echo "::error::$notes is missing: write what's new first"; exit 1; }
-          gh release create "$GITHUB_REF_NAME" --title "AncesTree $version" --notes-file "$notes" --verify-tag
+          # The engine's version is the code's own, whatever the tag says.
+          engine=$(python3 -c "import tomllib; print(tomllib.load(open('backend/pyproject.toml', 'rb'))['project']['version'])")
+          shell=$(jq -r .version desktop/src-tauri/tauri.conf.json)
+          if [ "$engine" != "$version" ] || [ "$shell" != "$version" ]; then
+            echo "::error::the tag is $version, but the code's engine is $engine and its shell $shell"; exit 1
+          fi
+          # Not the latest release yet: that's the page the keeper's invitation opens, and this one
+          # has no installer until the last job.
+          gh release create "$GITHUB_REF_NAME" --title "AncesTree $version" --notes-file "$notes" --verify-tag --latest=false
 
   build:
     needs: release
@@ -72,12 +81,13 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 24
-          cache: pnpm
-          cache-dependency-path: |
-            frontend/pnpm-lock.yaml
-            desktop/pnpm-lock.yaml
+          # No cache, here or of uv's: other runs fill them, and a release holds only what its
+          # lock files name, fetched for it.
+          package-manager-cache: false
 
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          enable-cache: false
 
       - name: Linux packages for Tauri
         if: runner.os == 'Linux'
@@ -140,6 +150,7 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: write  # to put the files in the release
       id-token: write  # to attest where they were built
@@ -159,7 +170,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Signed and offered already, its files never change: built again, they'd no longer match
+          # their signatures, and every install would refuse the update.
+          signed="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/updates/${GITHUB_REF_NAME#v}/SHA256SUMS.txt"
+          if curl -sfL -o /dev/null "$signed"; then
+            echo "::error::$GITHUB_REF_NAME is signed and on offer: its files stay as they are"; exit 1
+          fi
           cd files
           sha256sum * > ../SHA256SUMS.txt
           cat ../SHA256SUMS.txt
           gh release upload "$GITHUB_REF_NAME" ./* ../SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --latest

@@ -132,9 +132,11 @@ def test_the_editable_form_is_short() -> None:
     assert format_partial_date(PartialDate(year=1920, qualifier=DateQualifier.ABOUT)) == "c. 1920"
     between = PartialDate(year=1910, year_to=1915, qualifier=DateQualifier.BETWEEN)
     assert format_partial_date(between) == "1910-1915"
+    # Before the year 1000 too, in the 4 digits a date is read with.
+    assert format_partial_date(PartialDate(year=950, month=1, day=1)) == "1/1/0950"
 
 
-_years = st.integers(min_value=1000, max_value=2100)
+_years = st.integers(min_value=1, max_value=2100)
 _qualifiers = st.sampled_from(
     [DateQualifier.EXACT, DateQualifier.ABOUT, DateQualifier.BEFORE, DateQualifier.AFTER]
 )

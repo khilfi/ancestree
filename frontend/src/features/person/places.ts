@@ -66,7 +66,8 @@ export function placeLine(place: PlaceLike | null | undefined): string {
 }
 
 /** The same household: the same address line, town, state and country, capitals and
- *  spaces aside, as the engine has it (services/placing.py). */
+ *  spaces aside. The engine's own (services/placing.py) also knows a state or country by its
+ *  other names, and "Kg." for Kampung: here those are two addresses. */
 function sameAddress(a: PlaceLike | null | undefined, b: PlaceLike | null | undefined): boolean {
   const key = (place: PlaceLike | null | undefined) =>
     [place?.address, place?.town, place?.state, place?.country]

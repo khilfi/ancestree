@@ -5,11 +5,15 @@ import io
 import json
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import httpx
 import pytest
 
 from ancestree.config import Settings
+from ancestree.domain.views import TrashEntry
+from ancestree.services import people as people_service
+from ancestree.services.context import Context
 from tests.integration.conftest import create_person, get_person, link
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -165,6 +169,7 @@ async def test_a_link_the_rules_refuse_is_left_out_and_only_that_link(
     )
     assert "already has two biological parents" in left_out["why"]
     assert shown["links"] == 0
+    assert ids_of(shown, "add_link") == []  # nothing to tick that wouldn't be done
 
 
 async def test_answers_decide_who_is_who(client: httpx.AsyncClient) -> None:
@@ -214,6 +219,43 @@ async def test_take_back_moves_everyone_it_added_to_the_trash(
     assert summary["taken_back_at"] is not None
     again = await client.post(f"/api/imports/{done['id']}/take-back")
     assert again.status_code == 409
+
+
+async def test_a_take_back_stopped_on_its_way_says_so_and_goes_on(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A story of the second person's open elsewhere: it said nothing was changed, the first in
+    the Trash already."""
+    await create_person(client, "Hassan bin Ismail", gender="male")
+    done = await run(client, sheet(",Adam bin Hassan,Male,,,,", ",Nadia binti Omar,Female,,,,"))
+    path = f"/api/imports/{done['id']}/take-back"
+    moves: list[str] = []
+    delete = people_service.delete_person
+
+    async def second_open(ctx: Context, person_id: UUID) -> TrashEntry:
+        moves.append(str(person_id))
+        if len(moves) in (1, 3):
+            raise people_service.in_use("Nadia binti Omar")
+        return await delete(ctx, person_id)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(people_service, "delete_person", second_open)
+        nothing = await client.post(path)
+        assert (nothing.status_code, len(await names(client))) == (409, 3)
+        assert "nothing was changed" in nothing.json()["detail"]["message"]
+        assert (await client.get("/api/history")).json()["undo"]  # and it can be undone still
+
+        partly = await client.post(path)
+    assert partly.status_code == 409
+    assert partly.json()["detail"]["code"] == "partly_taken_back"
+    assert "nothing was changed" not in partly.json()["detail"]["message"]
+    assert len(await names(client)) == 2
+    assert not (await client.get("/api/history")).json()["undo"]
+
+    assert (await client.post(path)).json()["moved"] == 1  # the rest
+    assert await names(client) == ["Hassan bin Ismail"]
+    [summary] = (await client.get("/api/imports")).json()
+    assert summary["taken_back_at"] is not None
 
 
 async def test_an_import_is_kept_with_its_report(
@@ -365,6 +407,21 @@ async def test_undo_puts_back_the_details_and_brings_back_those_removed(
     assert (await get_person(client, ids["hassan"]))["occupation"] == "Retired"
 
 
+async def test_take_back_after_undo_says_nothing_was_changed_again(
+    client: httpx.AsyncClient,
+) -> None:
+    """Undo has put the details back already: none was "changed again since, so kept"."""
+    _, data = await edited_family(client)
+    shown = await preview(client, data)
+    done = await run(client, data, chosen=[c["id"] for c in shown["changes"]])
+    step = (await client.get("/api/history")).json()["undo"]
+    await client.post("/api/history/undo", params={"step": step["id"]})
+
+    taken = (await client.post(f"/api/imports/{done['id']}/take-back")).json()
+
+    assert (taken["reverted"], taken["kept"]) == (0, 0)
+
+
 async def test_take_back_puts_back_what_the_import_changed(client: httpx.AsyncClient) -> None:
     ids, data = await edited_family(client)
     shown = await preview(client, data)
@@ -396,3 +453,137 @@ async def test_take_back_puts_back_what_the_import_changed(client: httpx.AsyncCl
     assert (await get_person(client, ids["mariam"]))["occupation"] == "Teacher"
     trash = (await client.get("/api/trash")).json()
     assert [entry["full_name"] for entry in trash] == ["Adam bin Hassan"]
+
+
+async def test_someone_marked_remove_stays_unless_ticked(client: httpx.AsyncClient) -> None:
+    """As it's ticked to begin with, an import takes no one out."""
+    _, data = await edited_family(client)
+
+    done = await run(client, data)
+
+    assert done["removed"] == 0
+    assert await names(client) == [
+        "Adam bin Hassan",
+        "Hassan bin Ismail",
+        "Latif bin Omar",
+        "Mariam binti Salleh",
+    ]
+    assert (await client.get("/api/trash")).json() == []
+
+
+async def test_undo_takes_out_everyone_an_import_added_linked_or_not(
+    client: httpx.AsyncClient,
+) -> None:
+    await create_person(client, "Hassan bin Ismail", gender="male")
+    await run(client, sheet(",Nadia binti Omar,Female,1970,,,", ",Zul,Male,,,,"))
+
+    undone = await client.post("/api/history/undo")
+
+    assert undone.status_code == 200, undone.text
+    assert await names(client) == ["Hassan bin Ismail"]
+
+
+async def test_an_import_stopped_at_a_removal_can_be_undone_and_taken_back(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Latif's story is open in another program: the rest of the import is done by then. It's
+    an Undo step without him, and on record, for Take back."""
+    _, data = await edited_family(client)
+    shown = await preview(client, data)
+
+    async def open_elsewhere(ctx: Context, person_id: UUID) -> TrashEntry:
+        raise people_service.in_use("Latif bin Omar")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(people_service, "delete_person", open_elsewhere)
+        stopped = await send(
+            client, "/api/imports", data, chosen=[c["id"] for c in shown["changes"]]
+        )
+    assert (stopped.status_code, stopped.json()["detail"]["code"]) == (409, "folder_in_use")
+    everyone = ["Hassan bin Ismail", "Latif bin Omar", "Mariam binti Salleh"]
+    assert await names(client) == ["Adam bin Hassan", *everyone]
+    [summary] = (await client.get("/api/imports")).json()
+    assert (summary["people"], summary["people_present"]) == (1, 1)
+
+    undone = await client.post("/api/history/undo")
+
+    assert undone.status_code == 200, undone.text
+    assert await names(client) == everyone
+
+
+async def test_take_back_empties_what_was_empty_and_says_so_in_each_folder(
+    client: httpx.AsyncClient, settings: Settings
+) -> None:
+    def kept(person: dict[str, Any]) -> dict[str, Any]:
+        folder = settings.data_dir / "people" / person["id"]
+        found: dict[str, Any] = json.loads((folder / "person.json").read_text("utf-8"))
+        return found
+
+    zul = await create_person(client, "Zul bin Omar", gender="male")
+    aina = await create_person(client, "Aina binti Omar", gender="female")
+    rows = await exported(client)
+    row_of(rows, "Zul bin Omar").update({"Occupation": "Teacher", "Spouses": "Aina binti Omar"})
+    done = await run(client, written(rows))
+    assert (done["changed"], done["links"]) == (1, 1)
+    assert kept(zul)["occupation"] == "Teacher"
+    for one, other in ((zul, aina), (aina, zul)):
+        assert other["full_name"] in json.dumps(kept(one))
+
+    taken = await client.post(f"/api/imports/{done['id']}/take-back")
+
+    assert taken.status_code == 200, taken.text
+    assert (taken.json()["reverted"], taken.json()["kept"]) == (1, 0)
+    assert (await get_person(client, zul["id"]))["occupation"] is None
+    assert kept(zul)["occupation"] is None
+    for one, other in ((zul, aina), (aina, zul)):
+        assert other["full_name"] not in json.dumps(kept(one))
+    # Nothing before it can be undone: what the import did is in none of those steps.
+    assert (await client.get("/api/history")).json() == {"undo": None, "redo": None}
+
+
+@pytest.mark.parametrize("undone_first", [False, True])
+async def test_take_back_puts_back_an_address_and_where_it_is_on_the_map(
+    client: httpx.AsyncClient, undone_first: bool
+) -> None:
+    """An address changed is looked for on the map again by the import: Take back left the new
+    address there, and said it had been changed again since. A new postcode beside it moves the
+    same pin; and with Undo first, there's nothing left to put back, and nothing kept."""
+    at_town = {"address": "No. 5, Jalan Sultan", "town": "Kota Bharu", "state": "Kelantan"}
+    people = [
+        await create_person(client, "Aina binti Omar", residence={"town": "Kota Bharu"}),
+        await create_person(client, "Zul bin Omar", residence=at_town),
+    ]
+    before = [(await get_person(client, person["id"]))["residence"] for person in people]
+    assert [home["exact"] for home in before] == [None, "town"]
+    rows = await exported(client)
+    for row in rows:
+        row |= {"Address": "No. 3, Jalan Mahmood", "Postcode": "15200"}
+    data = written(rows)
+    shown = await preview(client, data)
+    done = await run(client, data, chosen=[c["id"] for c in shown["changes"]])
+    for person in people:
+        home = (await get_person(client, person["id"]))["residence"]
+        assert (home["address"], home["postcode"], home["exact"]) == (
+            "No. 3, Jalan Mahmood",
+            "15200",
+            "town",
+        )
+    if undone_first:
+        assert (await client.post("/api/history/undo")).status_code == 200
+
+    taken = (await client.post(f"/api/imports/{done['id']}/take-back")).json()
+
+    assert (taken["reverted"], taken["kept"]) == ((0, 0) if undone_first else (4, 0))
+    after = [(await get_person(client, person["id"]))["residence"] for person in people]
+    assert after == before
+
+
+async def test_a_location_in_the_file_is_where_they_are(client: httpx.AsyncClient) -> None:
+    """Someone new with an address and a location: a pin, not the middle of the town."""
+    header = "Full name,Lives in,Address,Location"
+    row = 'Aina binti Omar,"Kota Bharu, Kelantan","No. 3, Jalan Sultan","6.1301, 102.2402"'
+    await run(client, f"{header}\r\n{row}\r\n".encode())
+
+    [aina] = (await client.get("/api/graph")).json()["people"]
+    home = (await get_person(client, aina["id"]))["residence"]
+    assert (home["lat"], home["lon"], home["exact"]) == (6.1301, 102.2402, "hand")

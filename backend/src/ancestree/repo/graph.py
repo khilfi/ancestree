@@ -42,7 +42,7 @@ _LINK_FIELDS = ("id", "type", "source", "target", "kind", "status", "order")
 
 _PEOPLE = """
     MATCH (p:Person)
-    WITH p ORDER BY p.birth_year, p.full_name
+    WITH p ORDER BY p.birth_year, p.full_name, p.id
     RETURN collect([p.id, p.full_name, p.nickname, coalesce(p.gender, 'unknown'),
                     p.birth_year, p.birth_month, p.birth_day, p.birth_qualifier,
                     p.birth_year_to, p.death_year, p.death_month, p.death_day,

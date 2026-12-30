@@ -12,6 +12,7 @@ from neo4j import AsyncDriver
 
 from ancestree.config import Settings
 from ancestree.main import create_app
+from ancestree.seed import example
 from ancestree.seed.example import ExampleRefusedError, load_example_family, write_example
 from ancestree.services.context import Context
 from tests.integration.conftest import create_person
@@ -86,6 +87,35 @@ async def test_the_example_family_fills_a_family_of_its_own_as_it_first_opens(
     # Opened again, it isn't filled twice: it refuses, as anyone's there.
     ctx = Context(driver, settings.neo4j_database, settings.data_dir)
     with pytest.raises(ExampleRefusedError):
+        await write_example(ctx)
+
+
+async def test_the_example_family_closed_as_it_was_filled_is_filled_the_next_time(
+    client: httpx.AsyncClient,
+    driver: AsyncDriver,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its people were there without their stories, and with someone here it refused to go on."""
+    ctx = Context(driver, settings.neo4j_database, settings.data_dir)
+
+    def closed(*_: object) -> int:
+        raise RuntimeError("AncesTree was closed")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(example, "_stories", closed)
+        with pytest.raises(RuntimeError):
+            await write_example(ctx)
+    hassan = settings.data_dir / "people" / pid("hassan")
+    assert (hassan / "profile" / "display.webp").exists()
+
+    filled = await write_example(ctx)
+    assert (filled.people, filled.photos, filled.stories) == (65, 64, 11)
+    assert len((await client.get("/api/graph")).json()["people"]) == 65
+    assert (await client.get("/api/family/me")).json()["person"] == pid("danial")
+    assert not (hassan / "profile" / "previous").exists()  # no earlier photo of his
+
+    with pytest.raises(ExampleRefusedError):  # whole now, and perhaps changed since
         await write_example(ctx)
 
 

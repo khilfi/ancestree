@@ -246,6 +246,11 @@ def _header(out: Lines, made_at: datetime, file_name: str) -> None:
     out.add(1, "NAME", "AncesTree")
 
 
+def _degrees(value: float) -> str:
+    """To the sixth decimal, a hand's width: fewer, and a house is off by a few doors."""
+    return f"{abs(value):.6f}".rstrip("0").rstrip(".")
+
+
 def _event(
     out: Lines, tag: str, date: PartialDate | None, place: Place | None, addresses: bool
 ) -> bool:
@@ -264,8 +269,8 @@ def _event(
         out.add(2, "PLAC", named)
         if home is not None and home.lat is not None and home.lon is not None:
             out.add(3, "MAP")
-            out.add(4, "LATI", f"{'N' if home.lat >= 0 else 'S'}{abs(home.lat):.6g}")
-            out.add(4, "LONG", f"{'E' if home.lon >= 0 else 'W'}{abs(home.lon):.6g}")
+            out.add(4, "LATI", f"{'N' if home.lat >= 0 else 'S'}{_degrees(home.lat)}")
+            out.add(4, "LONG", f"{'E' if home.lon >= 0 else 'W'}{_degrees(home.lon)}")
     if home is not None and house:
         out.add(2, "ADDR", home.address or "")
         if home.postcode:

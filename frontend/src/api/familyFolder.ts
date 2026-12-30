@@ -2,6 +2,8 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { useEffect, useRef } from "react";
 import { api } from "./client";
 import { unwrap } from "./errors";
+import { changedSince, LookAgainError } from "./lookAgain";
+import { useTold } from "./told";
 import type {
   Admit,
   BringIn,
@@ -9,6 +11,7 @@ import type {
   FamilyFolderStatus,
   FolderChanges,
   Helper,
+  ImportChange,
   JoinFamily,
   OfferFamily,
   Recover,
@@ -40,19 +43,71 @@ export function waitingIn(status: FamilyFolderStatus | undefined) {
   const changes = status?.changes?.length ?? 0;
   const notes = [status?.role_changed, status?.offer_here, status?.handed].filter(Boolean).length;
   const answered = (status?.answers?.length ?? 0) + notes;
-  return { asking, changes, answered, all: asking + changes + answered };
+  return { asking, changes, all: asking + changes + answered };
+}
+
+/** The same in words, for the hint on Settings' own list: each as itself, not all of them as the
+ *  keeper's answer. */
+export function waitingInWords(status: FamilyFolderStatus | undefined): string {
+  const { asking, changes } = waitingIn(status);
+  return [
+    asking > 0 && `${asking} asking to join`,
+    changes > 0 && `${changes} with changes waiting`,
+    (status?.answers ?? []).length > 0 && "the keeper has answered",
+    status?.role_changed && "your keeper changed what this computer may do",
+    status?.offer_here && "you're asked to keep the family",
+    status?.handed && "you handed the family over",
+  ]
+    .filter(Boolean)
+    .join(", ");
 }
 
 // A relative's computer with one of these roles sends its changes to the keeper.
 const SENDS = new Set(["contributor", "trusted"]);
 
 /** Whether the family here is kept by its keeper and nothing in it changes: on a relative's
- *  computer that doesn't send changes (a viewer's, one not let in yet, or one removed); and on
- *  the keeper's while it offers the family to another computer. */
+ *  computer that doesn't send changes (a viewer's, one not let in yet, or one removed), or
+ *  where the family is still to arrive; and on the keeper's while it offers the family to
+ *  another computer. */
 export function useKeptByTheKeeper(enabled = true): boolean {
   const status = useFamilyFolder(enabled).data;
+  // Until it's answered: as the desktop app's engine said with the page (`data-kept`), so
+  // nothing shows for a moment that isn't offered here.
+  if (enabled && !status) return document.documentElement.dataset.kept === "yes";
   if (status?.setup === "keeper") return Boolean(status.offer_made);
-  return status?.setup === "member" && !SENDS.has(status.role ?? "");
+  return status?.setup === "member" && (!SENDS.has(status.role ?? "") || stillToArrive(status));
+}
+
+/** Whether a relative's computer let in has yet to receive the family. Its first arrival takes
+ *  the place of what's here, which goes to a backup: anyone added meanwhile would go from the
+ *  tree, and never reach the keeper. */
+export function stillToArrive(status: FamilyFolderStatus | undefined): boolean {
+  return (sendsToTheKeeper(status) || sendsWords(status)) && status?.received === null;
+}
+
+/** Whether a relative's computer has the family, but gets nothing new of it until its owner does
+ *  something: its family folder is gone, or the family's record went on without it. */
+export function nothingNewReaches(status: FamilyFolderStatus): boolean {
+  return status.setup === "member" && (status.lost || status.trouble === "behind");
+}
+
+/** Whether this computer holds the family, so a round gone through means it's in step: not one
+ *  waiting to be let in, nor one removed, nor where the family is still to arrive, or to come
+ *  back to its keeper. */
+export function holdsTheFamily(status: FamilyFolderStatus): boolean {
+  if (status.role === "waiting" || status.role === "removed") return false;
+  return !stillToArrive(status) && !status.coming_back;
+}
+
+/** Whether what only the family's keeper sets is another computer's to set: the relationship
+ *  kinds, the places put on the map by hand, a spreadsheet brought in and a backup restored. So
+ *  on every relative's computer, even one that sends its changes: "keeper"; and on the
+ *  keeper's while it offers the family to another, as the bar at the top says: "offered".
+ *  The engine refuses them there. Null where they can be changed. */
+export function useKeepersAlone(enabled = true): "keeper" | "offered" | null {
+  const status = useFamilyFolder(enabled).data;
+  if (status?.setup === "member") return "keeper";
+  return status?.offer_made ? "offered" : null;
 }
 
 /** Whether this is a relative's computer that sends its changes to the keeper: people,
@@ -69,10 +124,12 @@ export function sendsWords(status: FamilyFolderStatus | undefined): boolean {
 
 function useFolderAction<T>(send: (input: T) => Promise<FamilyFolderStatus>) {
   const client = useQueryClient();
-  return useMutation({
-    mutationFn: send,
-    onSuccess: (status) => client.setQueryData(FAMILY_FOLDER, status),
-  });
+  return useTold(
+    useMutation({
+      mutationFn: send,
+      onSuccess: (status) => client.setQueryData(FAMILY_FOLDER, status),
+    }),
+  );
 }
 
 /** Start signing in: Google's page opens in the browser (the desktop app sends it there). */
@@ -193,24 +250,22 @@ export const useNewRecoveryCode = () =>
 export const useLeaveFamilyFolder = () =>
   useFolderAction(() => unwrap(api.POST("/api/family-folder/leave")));
 
+function compared({ device, proposal }: FolderChanges, answers: Record<string, string>) {
+  return unwrap(
+    api.POST("/api/family-folder/changes/{device}/{proposal}/review", {
+      params: { path: { device, proposal } },
+      body: { answers },
+    }),
+  );
+}
+
 /** What a relative's computer sent, compared with the family it was made on and with the tree
  *  now, for the keeper to tick, as changes from a copy to edit were. Nothing is
  *  written. */
 export function useFolderReview(changes: FolderChanges | null, answers: Record<string, string>) {
   return useQuery({
     queryKey: ["family-folder", "review", changes?.device, changes?.proposal, answers],
-    queryFn: () =>
-      unwrap(
-        api.POST("/api/family-folder/changes/{device}/{proposal}/review", {
-          params: {
-            path: {
-              device: (changes as FolderChanges).device,
-              proposal: (changes as FolderChanges).proposal,
-            },
-          },
-          body: { answers },
-        }),
-      ),
+    queryFn: () => compared(changes as FolderChanges, answers),
     enabled: changes !== null,
     placeholderData: keepPreviousData, // answering a question keeps the review on screen
     staleTime: Number.POSITIVE_INFINITY,
@@ -220,19 +275,35 @@ export function useFolderReview(changes: FolderChanges | null, answers: Record<s
 }
 
 /** Bring in what's ticked of a relative's computer's changes: a backup first, one Undo
- *  step, and Take back later. Everything shown is asked for again. */
+ *  step, and Take back later. Everything shown is asked for again. They're compared with the tree
+ *  once more first, as it may have changed since they were `shown`: by a trusted computer's
+ *  changes, or in another window. */
 export function useBringIn() {
   const client = useQueryClient();
-  return useMutation({
-    mutationFn: ({ device, body }: { device: string; body: BringIn }) =>
-      unwrap(
-        api.POST("/api/family-folder/changes/{device}/bring-in", {
-          params: { path: { device } },
-          body,
-        }),
-      ),
-    onSettled: () => client.invalidateQueries(),
-  });
+  return useTold(
+    useMutation({
+      mutationFn: async ({
+        changes,
+        shown,
+        body,
+      }: {
+        changes: FolderChanges;
+        shown: ImportChange[];
+        body: BringIn & { chosen: string[] };
+      }) => {
+        const now = await compared(changes, body.answers ?? {});
+        const since = changedSince(shown, now.changes, body.chosen);
+        if (since.length > 0) throw new LookAgainError(since);
+        return unwrap(
+          api.POST("/api/family-folder/changes/{device}/bring-in", {
+            params: { path: { device: changes.device } },
+            body,
+          }),
+        );
+      },
+      onSettled: () => client.invalidateQueries(),
+    }),
+  );
 }
 
 /** Take none of a relative's computer's changes; it hears so, with the keeper's note. */
@@ -257,12 +328,13 @@ export function useSharedFolders(enabled: boolean) {
   });
 }
 
-/** When a family from the family folder has just replaced this one, everything shown is out
- *  of date: ask for all of it again. */
+/** When a family from the family folder has just replaced this one, or on the keeper's computer a
+ *  trusted relative's changes have come in by themselves, everything shown is out of date: ask
+ *  for all of it again. */
 export function useFreshWhenReceived(status: FamilyFolderStatus | undefined) {
   const client = useQueryClient();
-  const last = useRef<string | null | undefined>(undefined);
-  const received = status?.received;
+  const last = useRef<string | undefined>(undefined);
+  const received = status && `${status.received ?? ""} ${status.came_in ?? ""}`;
   useEffect(() => {
     if (received === undefined) return;
     if (last.current !== undefined && received !== last.current) {

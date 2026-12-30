@@ -1,6 +1,7 @@
 """The FastAPI application."""
 
 import asyncio
+import errno
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -8,6 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
 from ancestree import __version__
@@ -32,7 +34,8 @@ from ancestree.api import (
 from ancestree.api import samples as sample_pages
 from ancestree.config import Settings, get_settings
 from ancestree.db import connect
-from ancestree.exchange.restore import ArchiveError, restore_archive
+from ancestree.domain.plain import plainly
+from ancestree.exchange.restore import ArchiveError, anyone, restore_archive, settle_restore
 from ancestree.familyfolder.drive import DriveError
 from ancestree.familyfolder.google import CERTIFICATE, CertificateError, GoogleError, OfflineError
 from ancestree.familyfolder.protect import ProtectError
@@ -45,18 +48,30 @@ from ancestree.places import gazetteer as gazetteer_module
 from ancestree.seed.example import ExampleRefusedError, write_example
 from ancestree.services import journal, placing
 from ancestree.services.automatic import keep_backing_up
-from ancestree.services.context import Context, NotFoundError, RuleError
+from ancestree.services.context import Context, NotFoundError, RuleError, read
 from ancestree.services.familyfolder import FamilyFolder, keep_in_step
 from ancestree.services.history import History, Step
+from ancestree.services.people import settle_trash
+from ancestree.services.photos import settle_photos
 from ancestree.storage.data_dir import ensure_data_dir
-from ancestree.storage.files import TRASH_DAYS, clean_photos, photos_cleaned, purge_trash
+from ancestree.storage.files import (
+    TRASH_DAYS,
+    clean_photos,
+    clear_half_written,
+    photos_cleaned,
+    purge_trash,
+)
 
 # uvicorn's logger, so startup messages appear in the server console.
 log = logging.getLogger("uvicorn.error")
 
 
 async def _clean_photos(data_dir: Path) -> None:
-    changed = await asyncio.to_thread(clean_photos, data_dir)
+    try:
+        changed = await asyncio.to_thread(clean_photos, data_dir)
+    except OSError as error:  # a folder in use, say: the next start looks again
+        log.warning("The photos kept from before couldn't be looked at yet: %s", error)
+        return
     if changed:
         log.info("Took what cameras wrote out of %d photos kept from before", changed)
 
@@ -80,7 +95,22 @@ def create_app(
         try:
             for migration in await apply_migrations(driver, active.neo4j_database):
                 log.info("Applied migration %04d_%s", migration.version, migration.name)
+            context = Context(
+                driver,
+                active.neo4j_database,
+                active.data_dir,
+                active.backup_dir,
+                active.automatic_backups,
+                active.family,
+            )
+            if await settle_restore(context):  # before a folder it had moved is made again
+                log.warning("Settled a restore that was stopped half way")
             ensure_data_dir(active.data_dir)
+            if settled := await settle_photos(context):
+                log.info("Finished changing %d photos, stopped half way", settled)
+            await asyncio.to_thread(clear_half_written, active.data_dir)
+            if settled := await settle_trash(context):
+                log.info("Finished %d moves to or from the Trash, stopped half way", settled)
             if purged := await asyncio.to_thread(purge_trash, active.data_dir):
                 log.info("Emptied %d Trash entries older than %d days", purged, TRASH_DAYS)
             app.state.settings = active
@@ -94,20 +124,16 @@ def create_app(
                 gazetteer_module.gazetteer.cache_clear()
             )
             gazetteer_module.gazetteer.cache_clear()
-            context = Context(
-                driver,
-                active.neo4j_database,
-                active.data_dir,
-                active.backup_dir,
-                active.automatic_backups,
-                active.family,
-            )
             if active.restore_first is not None and active.restore_first.is_file():
                 # A family added from a backup, opening for the first time (0.4.0). One that
-                # can't be restored leaves the family empty, with the backup in its list.
+                # can't be restored leaves the family empty, with the backup in its list. Tried
+                # again after it was stopped, it never replaces anyone who's here by then.
                 try:
-                    await restore_archive(context, active.restore_first, backup_first=False)
-                    log.info("Restored %s, as the family opened", active.restore_first.name)
+                    if await read(context, anyone):
+                        log.warning("%s isn't restored: people are here", active.restore_first)
+                    else:
+                        await restore_archive(context, active.restore_first, backup_first=False)
+                        log.info("Restored %s, as the family opened", active.restore_first.name)
                 except ArchiveError as error:
                     log.warning("The family's backup couldn't be restored: %s", error)
             if active.example_first:
@@ -128,10 +154,14 @@ def create_app(
                 cleaning = asyncio.create_task(_clean_photos(active.data_dir))
             history_now: History = app.state.history
 
-            async def take_in(archive: Path, backup_first: bool) -> object:
+            async def take_in(
+                archive: Path, backup_first: bool, still: Callable[[], Awaitable[bool]] | None
+            ) -> object:
                 # As a restore by hand: no change slips in, and nothing before can be undone.
                 async with history_now.lock:
-                    restored = await restore_archive(context, archive, backup_first=backup_first)
+                    restored = await restore_archive(
+                        context, archive, backup_first=backup_first, still=still
+                    )
                     history_now.clear()
                     return restored
 
@@ -266,11 +296,46 @@ def create_app(
             message = f"This computer's keys couldn't be locked or opened here ({error})."
         return _error(status.HTTP_409_CONFLICT, code, message)
 
+    # The computer's own trouble: a file open in another program, or a full disk. The engine's side
+    # by its number, so the page offers Try again, which works once that's put right.
+    async def computer_said_no(request: Request, error: Exception) -> JSONResponse:
+        if not isinstance(error, PermissionError) and (
+            not isinstance(error, OSError) or error.errno not in (errno.ENOSPC, errno.EROFS)
+        ):
+            raise error
+        log.warning("%s %s failed", request.method, request.url.path, exc_info=error)
+        return _error(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "computer_said_no",
+            f"That couldn't be done: {plainly(error)}.",
+        )
+
+    async def not_understood(request: Request, error: Exception) -> JSONResponse:
+        """As FastAPI answers, without what was sent: a number that isn't one, or half a
+        character, can't be written back, and the answer was then a failure with no words."""
+        if not isinstance(error, RequestValidationError):  # registered for it only
+            raise error
+
+        def sayable(text: str) -> str:
+            return text.encode(errors="replace").decode()
+
+        told = [
+            {
+                "type": each["type"],
+                "loc": [part if isinstance(part, int) else sayable(part) for part in each["loc"]],
+                "msg": sayable(each["msg"]),
+            }
+            for each in error.errors()
+        ]
+        return JSONResponse({"detail": told}, status.HTTP_422_UNPROCESSABLE_CONTENT)
+
+    app.add_exception_handler(RequestValidationError, not_understood)
     app.add_exception_handler(NotFoundError, not_found)
     app.add_exception_handler(RuleError, rule_broken)
     app.add_exception_handler(PhotoError, bad_photo)
     app.add_exception_handler(ArchiveError, bad_archive)
     app.add_exception_handler(SheetError, bad_spreadsheet)
+    app.add_exception_handler(OSError, computer_said_no)
     for trouble in (OfflineError, DriveError, GoogleError, RefusedError, ProtectError):
         app.add_exception_handler(trouble, family_folder_trouble)
 
@@ -292,11 +357,19 @@ def create_app(
             return _error(status.HTTP_409_CONFLICT, "offered", folder.offered_words())
         if folder is None or folder.editing:
             return _nudged(folder, request, await call_next(request))
+        if folder.still_to_arrive and _changes_family(request):
+            return _error(
+                status.HTTP_409_CONFLICT,
+                "still_arriving",
+                "The family is still on its way to this computer: it can be changed here once "
+                "it has arrived. Nothing changed.",
+            )
         if folder.proposing and _keepers_own(request):
             return _error(
                 status.HTTP_409_CONFLICT,
                 "kept_by_the_keeper",
-                "That's for the family's keeper to change: it arrives here from the family folder.",
+                "Only the family's keeper can do that: what they change arrives here from the "
+                "family folder.",
             )
         if (
             not folder.proposing

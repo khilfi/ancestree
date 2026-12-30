@@ -11,6 +11,7 @@ const change = (id: string, more: Partial<ImportChange> = {}): ImportChange => (
   unsure: false,
   removes: more.kind === "remove_person",
   by: "",
+  whole: "",
   ticked: true,
   ...more,
 });

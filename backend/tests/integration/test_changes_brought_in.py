@@ -27,11 +27,13 @@ from ancestree.importing.returned import Base
 from ancestree.repo.graph import read_family
 from ancestree.repo.imports import read_tree
 from ancestree.seed.loader import load_seed
-from ancestree.services import returns
+from ancestree.services import context, returns
 from ancestree.services.biography import biography_from
 from ancestree.services.context import Context, RuleError, read
 from ancestree.services.history import History
+from ancestree.services.snapshots import refresh_snapshots
 from ancestree.storage import biography as stories
+from ancestree.storage import files
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
 
@@ -391,6 +393,69 @@ async def test_a_marriage_brought_in_keeps_its_order(
     assert [record["order"] for record in records] == [3]
 
 
+async def test_everyones_person_json_follows_the_links_brought_in_and_taken_back(
+    client: httpx.AsyncClient, driver: AsyncDriver, settings: Settings
+) -> None:
+    """Each person's folder says who their family are without the app: those at both ends of a
+    link that came in, too, or went, and again once it's taken back."""
+    them = await relative(driver, settings)
+    ali, nadia, karim = (
+        them.id(n) for n in ("Ali bin Rosli", "Nadia binti Hashim", "Karim bin Hassan")
+    )
+    await refresh_snapshots(them.ctx, [ali, nadia, karim])
+    aina = them.add("Aina binti Ali", gender="female", birth_year=2016)
+    them.link_up("parent", ali, aina)
+    them.unlink(them.link("spouse", "Ali bin Rosli", "Nadia binti Hashim"))
+    ros = them.add("Ros binti Kassim", gender="female", birth_year=1975)
+    them.link_up("spouse", karim, ros, order=3)
+    them.photo("Karim bin Hassan", webp((10, 200, 10)))
+
+    def on_disk(pid: str) -> dict[str, Any]:
+        file = settings.data_dir / "people" / pid / "person.json"
+        kept = json.loads(file.read_text("utf-8"))
+        return {
+            "spouses": [spouse["id"] for spouse in kept["spouses"]],
+            "children": [c["id"] for group in kept["child_groups"] for c in group["children"]],
+            "photo": kept["photo_version"] is not None,
+        }
+
+    before = {pid: on_disk(pid) for pid in (ali, nadia, karim)}
+    assert before[ali]["spouses"] == [nadia]
+
+    await bring_in(them, [c["id"] for c in (await preview(them))["changes"]])
+    assert on_disk(ali)["spouses"] == []
+    assert on_disk(ali)["children"] == [*before[ali]["children"], aina]
+    assert on_disk(nadia)["spouses"] == []
+    assert ros in on_disk(karim)["spouses"]
+    assert (before[karim]["photo"], on_disk(karim)["photo"]) == (False, True)
+
+    [listed] = (await client.get("/api/imports")).json()
+    taken = await client.post(f"/api/imports/{listed['id']}/take-back")
+    assert taken.status_code == 200, taken.text
+    assert {pid: on_disk(pid) for pid in (ali, nadia, karim)} == before
+
+
+async def test_take_back_puts_a_marriage_back_in_its_place(
+    client: httpx.AsyncClient, driver: AsyncDriver, settings: Settings
+) -> None:
+    them = await relative(driver, settings)
+    marriage = next(k for k in them.links if k["type"] == "spouse" and k.get("order") == 2)
+    them.unlink(marriage)
+    await bring_in(them, [c["id"] for c in (await preview(them))["changes"]])
+    [listed] = (await client.get("/api/imports")).json()
+
+    await client.post(f"/api/imports/{listed['id']}/take-back")
+
+    records, _, _ = await driver.execute_query(
+        "MATCH (:Person {id: $source})-[link:SPOUSE_OF]-(:Person {id: $target}) "
+        "RETURN link.order AS order",
+        source=marriage["source"],
+        target=marriage["target"],
+        database_=settings.neo4j_database,
+    )
+    assert [record["order"] for record in records] == [2]
+
+
 async def test_take_back_undoes_it_all_and_the_changes_show_again(
     client: httpx.AsyncClient, driver: AsyncDriver, settings: Settings
 ) -> None:
@@ -431,3 +496,83 @@ async def test_take_back_undoes_it_all_and_the_changes_show_again(
     # The tree as it was: what they sent shows its changes again.
     again = await preview(them)
     assert {c["id"] for c in again["changes"]} == set(everything)
+
+
+async def test_take_back_after_undo_puts_back_the_rest_and_says_so(
+    client: httpx.AsyncClient, driver: AsyncDriver, settings: Settings
+) -> None:
+    """Undo has put the details and links back, but never stories: Take back does those, and
+    says nothing was changed again since, as nothing was."""
+    them = await relative(driver, settings)
+    them.change("Ali bin Rosli", occupation="Jurutera")
+    them.link("spouse", "Ali bin Rosli", "Nadia binti Hashim")["status"] = "widowed"
+    them.tell("Ali bin Rosli", "Jurutera di Klang.", [], {})
+    review = await preview(them)
+    history = History()
+    await returns.run_sent(them.ctx, history, them.sent(), {}, [c["id"] for c in review["changes"]])
+    await history.undo(them.ctx)
+    [listed] = (await client.get("/api/imports")).json()
+
+    taken = (await client.post(f"/api/imports/{listed['id']}/take-back")).json()
+
+    assert (taken["reverted"], taken["kept"], taken["stories"]) == (0, 0, 1)
+
+
+async def test_a_photo_or_story_in_use_costs_only_itself(
+    client: httpx.AsyncClient,
+    driver: AsyncDriver,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Her photo open in another program as the changes came in: the tree was changed, it was
+    said to have failed, and nothing was kept of it, so it couldn't be taken back."""
+    them = await relative(driver, settings)
+    them.change("Ali bin Rosli", occupation="Jurutera")
+    them.tell("Ali bin Rosli", "Jurutera di Klang.", [], {})
+    them.photo("Ali bin Rosli", webp((10, 200, 10)))
+    everything = {c["id"] for c in (await preview(them))["changes"]}
+
+    def in_use(*args: Any) -> None:
+        raise PermissionError(13, "The process cannot access the file", "C:/family")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(files, "store_photo", in_use)
+        patched.setattr(stories, "write_story", in_use)
+        done = await returns.run_sent(them.ctx, History(), them.sent(), {})
+    assert (done.done.changed, done.done.stories, done.done.photos) == (1, 0, 0)
+    assert done.done.left_out == 2
+    assert all("a file it needs" in why and "C:" not in why for why in done.left_out)
+
+    [listed] = (await client.get("/api/imports")).json()
+    taken = await client.post(f"/api/imports/{listed['id']}/take-back")
+    assert taken.status_code == 200, taken.text
+    assert {c["id"] for c in (await preview(them))["changes"]} == everything
+
+
+async def test_a_photo_that_comes_in_waits_for_the_one_being_changed(
+    client: httpx.AsyncClient,
+    driver: AsyncDriver,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One change at a time to a person's folder, a relative's too: two photos for one person at
+    once are written in one place, each over the other's."""
+    them = await relative(driver, settings)
+    ali = them.id("Ali bin Rosli")
+    them.photo("Ali bin Rosli", webp((10, 200, 10)))
+    alone: list[bool] = []
+    for name in ("store_photo", "remove_photo"):
+        really = getattr(files, name)
+
+        def watched(*args: Any, really: Any = really) -> Any:
+            alone.append(context._folders[ali].locked())
+            return really(*args)
+
+        monkeypatch.setattr(files, name, watched)
+
+    await bring_in(them)
+    [listed] = (await client.get("/api/imports")).json()
+    taken = await client.post(f"/api/imports/{listed['id']}/take-back")
+
+    assert taken.json()["photos"] == 1
+    assert alone == [True, True]

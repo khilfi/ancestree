@@ -4,6 +4,7 @@ backup, an import's report and the tree's picture saved there, a taken name numb
 in folder for those alone. Without one, as in a browser, nothing is saved. A made-up folder,
 and a stand-in for the file manager: nothing here opens a window."""
 
+import errno
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -71,6 +72,21 @@ async def test_the_template_and_example_are_saved_and_say_where(
         done = await client.post("/api/downloads/show", json={"name": again.json()["name"]})
         assert done.status_code == 204
         assert shown == [folder / "ancestree-import-template (2).csv"]
+
+
+async def test_a_full_disk_is_said_in_plain_words(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(*_: object) -> Path:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    async with desktop(settings, tmp_path / "Downloads") as client:
+        monkeypatch.setattr(downloads, "save", full)
+        refused = await client.post("/api/downloads", json={"what": "template"})
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["message"] == (
+        "ancestree-import-template.csv couldn't be saved in Downloads: the disk is full."
+    )
 
 
 async def test_the_keepers_client_file_is_saved_again_and_never_a_relatives(

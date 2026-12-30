@@ -22,6 +22,7 @@ import { ago } from "@/lib/ago";
 import { showError } from "@/lib/notify";
 
 const OTHER = "";
+const SHORTEST_PASSWORD = 10; // a copy can be tried offline, guess after guess
 
 /** Choosing the second place (0.4.0): a place found on this computer, or a folder typed; and
  *  a password to lock the copies with, suggested. */
@@ -35,7 +36,9 @@ function ChoosePlace({ open, onClose }: { open: boolean; onClose: () => void }) 
   const [again, setAgain] = useState("");
   const folder = picked === OTHER ? typed.trim() : picked;
   const mismatch = lock && again !== "" && password !== again;
-  const ready = folder !== "" && (!lock || (password.length >= 8 && password === again));
+  const short = lock && password !== "" && password.length < SHORTEST_PASSWORD;
+  const locked = password.length >= SHORTEST_PASSWORD && password === again;
+  const ready = folder !== "" && (!lock || locked);
   return (
     <AlertDialog open={open} onOpenChange={(open) => !open && onClose()}>
       <AlertDialogContent className="data-[size=default]:sm:max-w-lg">
@@ -107,7 +110,7 @@ function ChoosePlace({ open, onClose }: { open: boolean; onClose: () => void }) 
                 <Input
                   type="password"
                   aria-label="The password"
-                  placeholder="A password, 8 characters or more"
+                  placeholder={`A password, ${SHORTEST_PASSWORD} characters or more`}
                   value={password}
                   onChange={(event) => setPassword(event.target.value)}
                   autoComplete="new-password"
@@ -121,9 +124,11 @@ function ChoosePlace({ open, onClose }: { open: boolean; onClose: () => void }) 
                   autoComplete="new-password"
                 />
                 <p className="text-xs text-faint sm:col-span-2">
-                  {mismatch
-                    ? "The two aren't the same."
-                    : "AncesTree doesn't keep it: keep it with your recovery code. Opening a copy on another computer asks for it."}
+                  {short
+                    ? `At least ${SHORTEST_PASSWORD} characters.`
+                    : mismatch
+                      ? "The two aren't the same."
+                      : "AncesTree doesn't keep it: keep it with your recovery code. Opening a copy on another computer asks for it."}
                 </p>
               </div>
             )}
@@ -153,8 +158,13 @@ export function ElsewherePanel({ elsewhere }: { elsewhere: Elsewhere | null | un
         <h3 className="font-semibold">Copies in another place</h3>
         <HowDoesThisWork at="elsewhere" />
       </div>
-      {!elsewhere ? (
+      {!elsewhere?.folder ? (
         <>
+          {elsewhere?.problem && (
+            <p role="alert" className="font-medium text-warning">
+              {elsewhere.problem}
+            </p>
+          )}
           <p className="max-w-2xl text-muted-foreground">
             The backups are on this computer's own disk. Keep copies somewhere else too, such as a
             USB stick, or a folder OneDrive or Dropbox keeps, so that losing this computer doesn't

@@ -105,8 +105,9 @@ function Row({ family, single }: { family: DesktopFamily; single: boolean }) {
                 {family.role === "keeper" && (
                   <p className="font-medium text-warning">
                     This computer keeps {family.name}'s family folder: while it's removed, nothing
-                    you change reaches relatives, and their changes wait. With your recovery code,
-                    you can be its keeper again on another computer.
+                    you change reaches relatives, and their changes wait. To be its keeper again on
+                    another computer, you need your recovery code, the client's file of its Google
+                    project, and the Google account that holds its family folder.
                   </p>
                 )}
               </div>

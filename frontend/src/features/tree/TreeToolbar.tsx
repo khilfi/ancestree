@@ -137,9 +137,7 @@ export function TreeToolbar({
           }
           married={current.married_in}
           onMarried={
-            readOnly
-              ? undefined
-              : (way) => save.mutate({ ...current, married_in: way }, { onError: showError })
+            readOnly ? undefined : (way) => save.mutate({ married_in: way }, { onError: showError })
           }
         />
       ),
@@ -197,10 +195,7 @@ export function TreeToolbar({
         <Select
           value={current.colours}
           onValueChange={(colours) =>
-            save.mutate(
-              { ...current, colours: colours as TreeSettings["colours"] },
-              { onError: showError },
-            )
+            save.mutate({ colours: colours as TreeSettings["colours"] }, { onError: showError })
           }
         >
           <SelectTrigger size="sm" className={TOOL_SELECT} aria-label="Colour the people by">

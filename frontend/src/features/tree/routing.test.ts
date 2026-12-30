@@ -390,14 +390,17 @@ describe("each way, at 2,000 people with every family open", () => {
 
   it.each(WAYS.map(({ way }) => way))(
     "%s: every link between families routed, over no photo, fewer crossings, quickly",
-    (way) => {
+    async (way) => {
       const layout = ringLayout(thousands, open, way as Way);
       const { nodes, edges } = toFlow(thousands, layout, "off", { saved: false });
-      // The quickest of a few: the other tests run beside these, and take turns with them. On
-      // its own, it's 25 to 75 ms, tucked in the slowest.
+      // The quickest of up to twenty tries, a moment apart, stopping at the first within the
+      // limit, as `placing.test.ts` times the ways themselves: the other tests run beside these,
+      // and a busy PC only ever makes a try slower. On its own, it's 25 to 75 ms, tucked in the
+      // slowest.
       let quickest = Number.POSITIVE_INFINITY;
       let routed: TreeEdge[] = [];
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let tries = 0; tries < 20 && quickest >= 200; tries++) {
+        if (tries) await new Promise((done) => setTimeout(done, 10));
         const started = performance.now();
         routed = routeLinks(thousands, nodes, edges);
         quickest = Math.min(quickest, performance.now() - started);

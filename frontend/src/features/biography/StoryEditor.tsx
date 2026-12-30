@@ -3,10 +3,13 @@ import {
   BlockTypeSelect,
   BoldItalicUnderlineToggles,
   CreateLink,
+  cancelLinkEdit$,
   closeImageDialog$,
+  editorRootElementRef$,
   InsertImage,
   imageDialogState$,
   ListsToggle,
+  linkDialogState$,
   MDXEditor,
   Separator,
   saveImage$,
@@ -30,7 +33,13 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { showError } from "@/lib/notify";
-import { needsPlainText, pictureUrl, STORY_MARKDOWN, storyPlugins } from "./story";
+import {
+  needsPlainText,
+  pictureUrl,
+  STORY_MARKDOWN,
+  storyPlugins,
+  withoutSpaceCodes,
+} from "./story";
 
 const MAX_BYTES = 20 * 1024 * 1024; // the server's limit too
 
@@ -61,9 +70,44 @@ const translate: Translation = (key, fallback, values = {}) => {
   return text;
 };
 
+/**
+ * The keyboard in the editor's own box for a link. The life story's window keeps the focus in
+ * itself as the box opens, so what was typed next went into the story, and the box went; and the
+ * box takes Esc, but closes on it only from its own fields. Draws nothing.
+ */
+function LinkBoxKeys() {
+  const { type } = useCellValue(linkDialogState$);
+  const boxes = useCellValue(editorRootElementRef$);
+  const cancel = usePublisher(cancelLinkEdit$);
+  const setState = usePublisher(linkDialogState$);
+  useEffect(() => {
+    if (type === "inactive") return;
+    const box = () => boxes?.current?.querySelector("form") ?? null;
+    // Once the box is there, and the window lets the focus go to it.
+    const opened = setTimeout(() => {
+      const address = box()?.querySelector("input");
+      if (!address) return;
+      address.id ||= "link-url"; // the one its label names, "Web address"
+      address.focus();
+    });
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || box()?.contains(event.target as Node)) return;
+      if (type === "edit") cancel();
+      else setState({ type: "inactive" });
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      clearTimeout(opened);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [type, boxes, cancel, setState]);
+  return null;
+}
+
 function Toolbar() {
   return (
     <>
+      <LinkBoxKeys />
       <UndoRedo />
       <Separator />
       <BlockTypeSelect />
@@ -280,7 +324,7 @@ export const StoryEditor = memo(function StoryEditor({
         readOnly={readOnly}
         // The first call only tidies the story as read: that isn't an edit.
         onChange={(text, tidying) => {
-          if (!tidying) onChange(text);
+          if (!tidying) onChange(withoutSpaceCodes(text));
         }}
         onError={onUnreadable}
         suppressHtmlProcessing

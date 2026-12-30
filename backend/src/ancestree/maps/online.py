@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from collections.abc import Callable
 from http.client import HTTPException
 
@@ -69,7 +70,15 @@ class OpenFreeMap:
                 try:
                     index = json.loads(gzip.decompress(body) if packed == "gzip" else body)
                     tiles = index["tiles"][0]
-                except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+                except (
+                    OSError,
+                    EOFError,
+                    zlib.error,
+                    ValueError,
+                    KeyError,
+                    IndexError,
+                    TypeError,
+                ) as error:
                     why = "OpenFreeMap's index didn't say where its tiles are"
                     raise OnlineError(why) from error
                 if not (

@@ -1,3 +1,9 @@
+from itertools import combinations, permutations
+from random import Random
+
+from hypothesis import given
+from hypothesis import strategies as st
+
 from ancestree.domain.person import DateQualifier, Gender, PartialDate
 from ancestree.lineage.birth_order import (
     Sibling,
@@ -140,6 +146,68 @@ def test_a_child_added_among_a_hand_set_order_takes_its_place_by_its_date() -> N
     ordered, _ = order_siblings(against)
     assert ids(ordered) == ["x", "y", "early"]
     assert compare_siblings(early, against[0], against) is None
+
+
+def test_a_year_alone_never_puts_the_younger_of_two_first() -> None:
+    # The year alone comes after June and before January by the tiebreak, whatever's known.
+    june, alone = sib("a", born=year(1950, 6)), sib("b", born=year(1950))
+    january = sib("c", born=year(1950, 1))
+
+    for given_in in permutations([june, alone, january]):
+        ordered, decided = order_siblings(given_in)
+        assert ids(ordered) == ["b", "c", "a"]
+        assert not decided
+
+
+DATES = st.one_of(
+    st.none(),
+    st.builds(year, st.integers(1950, 1953), st.sampled_from([None, 1, 6])),
+    st.builds(year, st.integers(1950, 1953), st.just(6), st.integers(1, 3)),
+    st.builds(rough, st.sampled_from([ABOUT, BEFORE, AFTER]), st.integers(1945, 1960)),
+    st.builds(lambda y, n: rough(BETWEEN, y, y + n), st.integers(1948, 1953), st.integers(0, 4)),
+)
+
+
+@st.composite
+def families(draw: st.DrawFn, places: st.SearchStrategy[int | None]) -> list[Sibling]:
+    """Brothers and sisters, some of them added at the same moment, as an import adds them."""
+    return [
+        Sibling(str(n), M, draw(DATES), draw(places), tiebreak=draw(st.sampled_from("abc")))
+        for n in range(draw(st.integers(1, 7)))
+    ]
+
+
+BY_DATES = families(st.none())
+SOME_BY_HAND = families(st.one_of(st.none(), st.integers(1, 4)))
+
+
+@given(st.one_of(BY_DATES, SOME_BY_HAND), st.randoms(use_true_random=False))
+def test_one_order_whatever_order_they_come_in(family: list[Sibling], rng: Random) -> None:
+    """A database hands them back in any order, and a restore changes it."""
+    shuffled = rng.sample(family, len(family))
+
+    assert order_siblings(shuffled) == order_siblings(family)
+
+
+@given(BY_DATES)
+def test_everyone_known_to_be_older_comes_first(family: list[Sibling]) -> None:
+    ordered, decided = order_siblings(family)
+
+    known = [compare_births(a.birth_date, b.birth_date) for a, b in combinations(ordered, 2)]
+    assert all(order is None or order < 0 for order in known)
+    assert decided == (None not in known)
+    undated = [s.birth_date is None for s in ordered]
+    assert undated == sorted(undated)  # those with no date last
+
+
+@given(SOME_BY_HAND)
+def test_who_is_older_agrees_with_the_order_shown(family: list[Sibling]) -> None:
+    ordered, _ = order_siblings(family)
+
+    by_hand = [s.birth_order for s in ordered if s.birth_order is not None]
+    assert by_hand == sorted(by_hand)
+    for a, b in combinations(ordered, 2):
+        assert (compare_siblings(a, b, family) or -1) < 0
 
 
 def test_positions_count_sons_among_sons_and_daughters_among_daughters() -> None:

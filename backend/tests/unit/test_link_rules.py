@@ -31,6 +31,10 @@ def test_each_link_is_taken_in_through_the_rules() -> None:
         "Choose another kind, such as adoptive."
     )
     assert rules.add(parent("8", "yusof", "ali", blood=False)) is None  # a guardian, say
+    assert rules.add(Link("10", "SPOUSE_OF", "hassan", "siti")) is None
+    assert rules.add(parent("11", "siti", "hassan", blood=False)) == (
+        "Siti and Hassan are married, so one can't be the other's parent."
+    )
     assert (
         rules.add(Link("9", "SPOUSE_OF", "ali", "ali")) == "Someone can't be linked to themselves."
     )
@@ -80,6 +84,8 @@ def test_a_whole_family_says_the_first_rule_it_breaks() -> None:
     assert family_refusal(twice, names) == "Ali and Hassan are linked as parent and child twice"
     both = [parent("1", "hassan", "ali"), Link("2", "SPOUSE_OF", "ali", "hassan")]
     assert family_refusal(both, names) == "Ali and Hassan are parent and child, and married too"
+    wed = [Link("1", "SPOUSE_OF", "hassan", "siti"), Link("2", "SPOUSE_OF", "siti", "hassan")]
+    assert family_refusal(wed, names) == "Hassan and Siti are married twice"
     three = [parent(str(n), p, "ali") for n, p in enumerate(("hassan", "siti", "yusof"))]
     assert family_refusal(three, names) == "Ali has three birth parents: Hassan, Siti and Yusof"
     three[2] = parent("2", "yusof", "ali", blood=False)

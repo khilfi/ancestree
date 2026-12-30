@@ -19,10 +19,12 @@ who changed whom, kept beside each person.
 """
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -45,11 +47,15 @@ from ancestree.services.context import (
 from ancestree.services.snapshots import refresh_snapshots
 from ancestree.storage.files import (
     TrashItem,
+    all_free,
     atomic_write,
+    bare,
+    bytes_when_free,
+    files_under,
+    not_the_familys,
     person_dir,
     read_trash_item,
     remove_bare_folders,
-    take_out_of_trash,
 )
 from ancestree.storage.settings import (
     read_pins,
@@ -64,6 +70,8 @@ _BOOKKEEPING = {"updated_at"}  # stamped afresh by every change; never undone
 _ENDS = ("type", "source", "target")
 # A person's own files that aren't theirs to undo: who they are, and who changed them.
 _NOT_OWN = {"person.json", "journal.json"}
+# What stops an undo for now, and not for good: a file open in another program, say.
+_LATER = {"folder_in_use", "folder_there"}
 
 
 @dataclass
@@ -152,6 +160,7 @@ class Step:
     # People's own files it wrote, by their place under the data folder, such as the photo
     # and story a merge copies: taken back by Undo, written again by Redo.
     files: dict[str, FileImage] = field(default_factory=dict)
+    unknown: set[str] = field(default_factory=set)  # the unknown parents among those around it
 
     def whom(self) -> set[str]:
         """Everyone the step changed: people, both ends of each link, and who went to the
@@ -167,7 +176,7 @@ class Step:
                     people |= {str(end["source"]), str(end["target"])}
         if self.trash is not None:
             people.add(self.trash[1])
-        return people | set(self.removed)
+        return (people | set(self.removed)) - self.unknown
 
     def changes_anything(self) -> bool:
         return bool(
@@ -243,7 +252,8 @@ class History:
         self._redo: list[Step] = []
         self._limit = limit
         self.lock = asyncio.Lock()  # one change at a time, so steps never mix
-        # Told of each step done ("done"), undone ("undone") or redone ("redone").
+        # Told of each step done ("done"), undone ("undone") or redone ("redone"), on a
+        # thread of its own.
         self.journal: Callable[[Step, str], None] | None = None
 
     def view(self) -> HistoryView:
@@ -256,16 +266,16 @@ class History:
         self._undo.clear()
         self._redo.clear()
 
-    def _push(self, step: Step) -> None:
+    async def _push(self, step: Step) -> None:
         if step.changes_anything():
             self._undo.append(step)
             del self._undo[: -self._limit]
             self._redo.clear()
-            self._tell(step, "done")
+            await self._tell(step, "done")
 
-    def _tell(self, step: Step, how: str) -> None:
+    async def _tell(self, step: Step, how: str) -> None:
         if self.journal is not None and not step.arranging:
-            self.journal(step, how)
+            await asyncio.to_thread(self.journal, step, how)  # it waits for a file in use
 
     def change(
         self,
@@ -307,16 +317,29 @@ class History:
                 for lid, link in links_before.items()
                 if lid in recorder.links
             }
-            yield recorder
-            step = await read(
-                ctx, lambda tx: _compare(tx, recorder, started, people_before, links_before)
-            )
-            files_after = await asyncio.to_thread(_own_files, ctx, recorder.files_of)
-            step.files = {
-                path: FileImage(files_before.get(path), files_after.get(path))
-                for path in files_before.keys() | files_after.keys()
-                if files_before.get(path) != files_after.get(path)
-            }
+
+            async def changed() -> Step:
+                step = await read(
+                    ctx, lambda tx: _compare(tx, recorder, started, people_before, links_before)
+                )
+                files_after = await asyncio.to_thread(_own_files, ctx, recorder.files_of)
+                step.files = {
+                    path: FileImage(files_before.get(path), files_after.get(path))
+                    for path in files_before.keys() | files_after.keys()
+                    if files_before.get(path) != files_after.get(path)
+                }
+                return step
+
+            try:
+                yield recorder
+            except Exception:
+                # Stopped half way, as by a full disk: what was done by then can be undone.
+                with contextlib.suppress(Exception):  # why it stopped is what's said
+                    step = await changed()
+                    step.label = recorder.label
+                    await self._push(step)
+                raise
+            step = await changed()
             try:
                 # Through the Trash, with their photos and stories: undone by bringing them back.
                 for pid in recorder.removing:
@@ -326,31 +349,31 @@ class History:
                 step.label = recorder.label
                 step.arranging = recorder.only is not None
                 step.sent_by = recorder.sent_by
-                self._push(step)  # all that was done, even if a removal failed
+                await self._push(step)  # all that was done, even if a removal failed
 
     @asynccontextmanager
     async def settings_change(self, ctx: Context) -> AsyncIterator[Step]:
         """Record a change to the tree's settings; the body sets the step's label."""
         async with self.lock:
-            before = await asyncio.to_thread(read_tree_settings, ctx.data_dir)
+            before = await asyncio.to_thread(read_tree_settings, ctx.data_dir, surely=True)
             step = Step()
             yield step
-            after = await asyncio.to_thread(read_tree_settings, ctx.data_dir)
+            after = await asyncio.to_thread(read_tree_settings, ctx.data_dir, surely=True)
             if after != before:
                 step.settings = (before, after)
-                self._push(step)
+                await self._push(step)
 
     @asynccontextmanager
     async def pins_change(self, ctx: Context) -> AsyncIterator[Step]:
         """Record a place put on the map by hand, or taken off; the body sets the label."""
         async with self.lock:
-            before = await asyncio.to_thread(read_pins, ctx.data_dir)
+            before = await asyncio.to_thread(read_pins, ctx.data_dir, surely=True)
             step = Step()
             yield step
-            after = await asyncio.to_thread(read_pins, ctx.data_dir)
+            after = await asyncio.to_thread(read_pins, ctx.data_dir, surely=True)
             if after != before:
                 step.pins = (before, after)
-                self._push(step)
+                await self._push(step)
 
     @asynccontextmanager
     async def background(
@@ -397,7 +420,7 @@ class History:
         (its result, the step's label)."""
         async with self.lock:
             result, label = await run()
-            self._push(Step(label=label, trash=(direction, str(person_id))))
+            await self._push(Step(label=label, trash=(direction, str(person_id))))
             return result
 
     async def undo(self, ctx: Context, expect: str | None = None) -> Step:
@@ -421,7 +444,7 @@ class History:
                 raise
             source.pop()
             target.append(step)
-            self._tell(step, "redone" if forward else "undone")
+            await self._tell(step, "redone" if forward else "undone")
             return step
 
 
@@ -440,6 +463,12 @@ async def _compare(
         links_after |= await repo.links_by_id(tx, set(links_before) - set(links_after))
 
     step = Step()
+    step.unknown = {
+        pid
+        for people in (people_before, people_after)
+        for pid, props in people.items()
+        if props.get("placeholder")
+    }
     for pid in people_before.keys() | people_after.keys():
         before, after = people_before.get(pid), people_after.get(pid)
         if before is None and after is not None and not _stamped_since(after, started):
@@ -492,7 +521,7 @@ async def _in_trash(ctx: Context, people: Iterable[str]) -> dict[str, TrashItem]
     wanted = list(people)
     if not wanted:
         return {}
-    entries = await people_service.trash(ctx)
+    entries = [entry for entry in await people_service.trash(ctx) if not entry.damaged]
     found: dict[str, TrashItem] = {}
     for pid in wanted:
         entry = next((e.entry for e in entries if str(e.person_id) == pid), None)
@@ -507,12 +536,9 @@ def _own_files(ctx: Context, people: Iterable[str]) -> dict[str, bytes]:
     folder; not who they are or who changed them, and nothing half-written."""
     found: dict[str, bytes] = {}
     for pid in people:
-        folder = person_dir(ctx.data_dir, pid)
-        if not folder.is_dir():
-            continue
-        for path in folder.rglob("*"):
-            if path.is_file() and path.name not in _NOT_OWN and not path.name.endswith(".tmp"):
-                found[path.relative_to(ctx.data_dir).as_posix()] = path.read_bytes()
+        for path in [Path(file.path) for file in files_under(person_dir(ctx.data_dir, pid))]:
+            if path.name not in _NOT_OWN and not not_the_familys(path):
+                found[path.relative_to(ctx.data_dir).as_posix()] = bytes_when_free(path)
     return found
 
 
@@ -520,7 +546,7 @@ def _files_now(ctx: Context, paths: Iterable[str]) -> dict[str, bytes | None]:
     files: dict[str, bytes | None] = {}
     for path in paths:
         target = ctx.data_dir / path
-        files[path] = target.read_bytes() if target.is_file() else None
+        files[path] = bytes_when_free(target) if target.is_file() else None
     return files
 
 
@@ -529,9 +555,16 @@ def _owner(path: str) -> str:
     return path.split("/")[1]
 
 
+def _by_owner(step: Step) -> list[tuple[str, list[str]]]:
+    """The files the step wrote, person by person."""
+    owners = sorted({_owner(path) for path in step.files})
+    return [(owner, [path for path in step.files if _owner(path) == owner]) for owner in owners]
+
+
 async def _check_files(ctx: Context, step: Step, *, forward: bool) -> None:
     """Every file the step wrote is still as it left it: a photo or story changed since is
-    never overwritten."""
+    never overwritten. And none is open in another program, before the tree changes: it would
+    go back without them."""
     now = await asyncio.to_thread(_files_now, ctx, step.files)
     for path, image in step.files.items():
         expected, _ = image.get(forward)
@@ -539,6 +572,12 @@ async def _check_files(ctx: Context, step: Step, *, forward: bool) -> None:
             whose = step.people.get(_owner(path))
             name = whose.name if whose else "someone"
             raise CantUndoError(f"{name}'s photo or story has changed since")
+    for owner, paths in _by_owner(step):
+        try:
+            await asyncio.to_thread(all_free, [ctx.data_dir / path for path in paths])
+        except PermissionError as error:
+            whose = step.people.get(owner)
+            raise people_service.in_use(whose.name if whose else "someone") from error
 
 
 async def _apply_files(ctx: Context, step: Step, *, forward: bool) -> None:
@@ -551,9 +590,9 @@ async def _apply_files(ctx: Context, step: Step, *, forward: bool) -> None:
             else:
                 atomic_write(target, wanted)
 
-    for owner in sorted({_owner(path) for path in step.files}):
+    for owner, paths in _by_owner(step):
         async with folder_lock(owner):
-            await asyncio.to_thread(put, [path for path in step.files if _owner(path) == owner])
+            await asyncio.to_thread(put, paths)
 
 
 async def _apply_trash(ctx: Context, direction: str, person_id: str, *, forward: bool) -> None:
@@ -571,6 +610,8 @@ async def _apply_trash(ctx: Context, direction: str, person_id: str, *, forward:
         except RuleError as error:
             if error.code == "not_whole":
                 raise CantUndoError(error.message.rstrip(".")) from error
+            if error.code in _LATER:
+                raise
             raise CantUndoError("the Trash has changed since") from error
         except NotFoundError as error:
             raise CantUndoError("the Trash has changed since") from error
@@ -578,6 +619,8 @@ async def _apply_trash(ctx: Context, direction: str, person_id: str, *, forward:
         try:
             await people_service.delete_person(ctx, UUID(person_id))
         except (RuleError, NotFoundError) as error:
+            if isinstance(error, RuleError) and error.code in _LATER:
+                raise
             raise CantUndoError("they have changed since") from error
 
 
@@ -585,14 +628,14 @@ async def _apply_settings(
     ctx: Context, before: TreeSettings, after: TreeSettings, *, forward: bool
 ) -> None:
     now, wanted = (before, after) if forward else (after, before)
-    if await asyncio.to_thread(read_tree_settings, ctx.data_dir) != now:
+    if await asyncio.to_thread(read_tree_settings, ctx.data_dir, surely=True) != now:
         raise CantUndoError("the tree's settings have changed since")
     await asyncio.to_thread(write_tree_settings, ctx.data_dir, wanted)
 
 
 async def _apply_pins(ctx: Context, before: MapPins, after: MapPins, *, forward: bool) -> None:
     now, wanted = (before, after) if forward else (after, before)
-    if await asyncio.to_thread(read_pins, ctx.data_dir) != now:
+    if await asyncio.to_thread(read_pins, ctx.data_dir, surely=True) != now:
         raise CantUndoError("the places on the map have changed since")
     await asyncio.to_thread(write_pins, ctx.data_dir, wanted)
 
@@ -650,13 +693,7 @@ async def _apply_graph(
     # and the journal only say who they are and who changed them.
     going = [pid for pid, image in step.people.items() if image.get(forward)[1] is None]
     for pid in going:
-        folder = ctx.data_dir / "people" / pid
-        own = [
-            p
-            for p in folder.rglob("*")
-            if p.is_file() and p.name not in ("person.json", "journal.json")
-        ]
-        if folder.is_dir() and own:
+        if not await asyncio.to_thread(bare, person_dir(ctx.data_dir, pid)):
             raise CantUndoError(f"{step.people[pid].name} has a photo or a story now")
 
     new_people: list[Props] = []
@@ -707,9 +744,8 @@ async def _apply_graph(
         if broken is not None:
             raise CantUndoError(f"a link it would put back breaks a rule. {broken.rstrip('.')}")
 
-    await write(ctx, work)
-    for pid, item in trash.items():  # their photos and stories, back with them
-        await asyncio.to_thread(take_out_of_trash, ctx.data_dir, item.entry, pid)
+    async with people_service.files_back(ctx, list(trash.values())):  # their photos and stories
+        await write(ctx, work)
     links_back = [link for item in trash.values() for link in item.tombstone["links"]]
     ends = {link[end] for link in links_back for end in ("source", "target")}
     await refresh_snapshots(ctx, (_snapshots_changed(step) | ends | set(trash)) - set(going))

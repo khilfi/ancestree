@@ -1,19 +1,26 @@
 """The family folder over HTTP: its status, and a relative's computer keeping the family
 as the keeper sends it, with only its own choices open to change."""
 
+import asyncio
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
+from starlette.requests import Request
 
 from ancestree.config import Settings
+from ancestree.exchange.backup import create_backup
+from ancestree.exchange.restore import ChangedMeanwhileError
 from ancestree.familyfolder.computers import Member
 from ancestree.familyfolder.google import CERTIFICATE, CertificateError, Client, OfflineError
 from ancestree.familyfolder.invitations import Invitation
+from ancestree.main import _changes_family, _keepers_own, create_app
 from ancestree.services.familyfolder import Setup
 from tests.integration.conftest import create_person
+
+ARRIVED = "2026-12-29T20:00:00+00:00"  # when a relative's computer first received the family
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
 
@@ -168,6 +175,7 @@ async def test_a_keepers_computer_changes_nothing_while_its_offer_stands(
         await client.put("/api/places/pins", json={"pins": []}),
         await client.post("/api/relationship-kinds", json={"label": "Guardian"}),
         await client.post("/api/backups/ancestree-backup-x.zip/restore"),
+        await client.put("/api/kinship/settings", json={"titles": ["long", "ngah"]}),
     ]
     assert [r.status_code for r in refused] == [409] * len(refused)
     assert {r.json()["detail"]["code"] for r in refused} == {"offered"}
@@ -178,8 +186,9 @@ async def test_a_keepers_computer_changes_nothing_while_its_offer_stands(
     allowed = [
         await client.get("/api/persons"),
         await client.put("/api/family/me", json={"person": ali["id"]}),
+        await client.put("/api/kinship/settings", json={"language": "ms"}),
     ]
-    assert [r.status_code for r in allowed] == [200, 200]
+    assert [r.status_code for r in allowed] == [200, 200, 200]
 
 
 async def test_a_relatives_computer_that_sends_changes_makes_them_here(
@@ -189,7 +198,9 @@ async def test_a_relatives_computer_that_sends_changes_makes_them_here(
     family's own settings, imports and restoring a backup stay the keeper's."""
     ali = await create_person(client, "Ali bin Hassan")
     folder = app_folder(client)
-    folder.setup = Setup("member", "folder-id", "Keluarga Contoh", "PC", "x@example.com")
+    folder.setup = Setup(
+        "member", "folder-id", "Keluarga Contoh", "PC", "x@example.com", received=ARRIVED
+    )
     member = Member(tmp_path / "folder", tmp_path / "computer")
     member.role = "contributor"
     folder.computer = member
@@ -208,6 +219,10 @@ async def test_a_relatives_computer_that_sends_changes_makes_them_here(
     ]
     assert [r.status_code for r in refused] == [409] * len(refused)
     assert {r.json()["detail"]["code"] for r in refused} == {"kept_by_the_keeper"}
+    assert {r.json()["detail"]["message"] for r in refused} == {
+        "Only the family's keeper can do that: what they change arrives here from the "
+        "family folder."
+    }
 
     member.role = "viewer"  # a viewer's computer changes nothing
     viewer = await client.post("/api/persons", json={"full_name": "Someone new"})
@@ -223,7 +238,9 @@ async def test_a_viewers_computer_writes_its_own_words_and_nothing_else(
     writes nothing."""
     hassan = await create_person(client, "Hassan bin Ismail")
     folder = app_folder(client)
-    folder.setup = Setup("member", "folder-id", "Keluarga Contoh", "Mak Long's laptop", "x@x.com")
+    folder.setup = Setup(
+        "member", "folder-id", "Keluarga Contoh", "Mak Long's laptop", "x@x.com", received=ARRIVED
+    )
     member = Member(tmp_path / "folder", tmp_path / "computer")
     member.role = "viewer"
     folder.computer = member
@@ -269,6 +286,31 @@ async def test_a_viewers_computer_writes_its_own_words_and_nothing_else(
     assert gone.json()["detail"]["code"] == "kept_by_the_keeper"
 
 
+@pytest.mark.parametrize("role", ["trusted", "contributor", "viewer"])
+async def test_nothing_changes_before_the_family_first_arrives(
+    client: httpx.AsyncClient, tmp_path: Path, role: Literal["trusted", "contributor", "viewer"]
+) -> None:
+    """Its first arrival takes the place of what's here: someone added in those minutes went
+    from the tree, into a backup, and never reached the keeper."""
+    hassan = await create_person(client, "Hassan bin Ismail")
+    folder = app_folder(client)
+    folder.setup = Setup("member", "folder-id", "Keluarga Contoh", "PC", "x@example.com")
+    member = Member(tmp_path / "folder", tmp_path / "computer")
+    member.role = role
+    folder.computer = member
+    refused = [
+        await client.post("/api/persons", json={"full_name": "Someone new"}),
+        await client.post(f"/api/persons/{hassan['id']}/said", json={"text": "A kind man."}),
+        await client.post("/api/imports/not-one/take-back"),
+    ]
+    assert [r.status_code for r in refused] == [409, 409, 409]
+    assert {r.json()["detail"]["code"] for r in refused} == {"still_arriving"}
+
+    folder.setup.received = ARRIVED
+    said = await client.post(f"/api/persons/{hassan['id']}/said", json={"text": "A kind man."})
+    assert said.status_code == 201, said.text
+
+
 async def test_who_changed_someone_is_in_their_journal(client: httpx.AsyncClient) -> None:
     """With no family folder, this computer's changes are its own."""
     ali = await create_person(client, "Ali bin Hassan")
@@ -304,3 +346,91 @@ async def test_the_familys_titles_are_the_keepers_and_the_language_each_computer
         "/api/kinship/settings", json={**now, "titles": ["long", "ngah", "andak"]}
     )
     assert titles.status_code == 200
+
+
+# What each computer has of its own, whoever keeps the family: everything else that can be
+# written to is the family's.
+THIS_COMPUTERS = (
+    "/api/layout/",
+    "/api/settings",
+    "/api/kinship/settings",  # the titles in it are the keeper's: the service sees to that
+    "/api/family/me",
+    "/api/exports",
+    "/api/downloads",
+    "/api/backups",
+    "/api/imports/preview",
+    "/api/family-folder/",
+    "/api/places/lookup",
+    "/api/map/",
+    "/api/sample/",
+)
+
+
+def test_every_address_that_writes_is_the_familys_or_this_computers_own() -> None:
+    """One the app doesn't know as the family's could be changed on a computer that may only
+    look, or while the family is offered to another."""
+    familys: set[str] = set()
+    keepers: set[str] = set()
+    own: set[str] = set()
+    for path, methods in create_app().openapi()["paths"].items():
+        for method in methods.keys() - {"get"}:
+            request = Request(
+                {"type": "http", "method": method.upper(), "path": path, "headers": []}
+            )
+            (familys if _changes_family(request) else own).add(path)
+            if _keepers_own(request):
+                keepers.add(path)
+    restores = {"/api/backups/{name}/restore"}
+    assert own == {path for path in familys | own if path.startswith(THIS_COMPUTERS)} - restores
+    assert keepers == restores | {
+        "/api/imports",
+        "/api/imports/{import_id}/take-back",
+        "/api/places/pins",
+        "/api/relationship-kinds",
+        "/api/relationship-kinds/{key}",
+    }
+
+
+async def test_the_folder_hears_of_a_change_to_the_family_at_once(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    told: list[str] = []
+    monkeypatch.setattr(app_folder(client), "nudge", lambda: told.append("nudged"))
+    ali = await create_person(client, "Ali bin Hassan")
+    assert told == ["nudged"]
+    await client.post("/api/persons", json={"full_name": ""})  # refused
+    await client.put("/api/family/me", json={"person": ali["id"]})
+    await client.get("/api/persons")
+    assert told == ["nudged"]
+
+
+async def test_the_family_arriving_is_taken_in_as_a_restore_is(
+    client: httpx.AsyncClient,
+) -> None:
+    """What's here is backed up first when it's asked for, nothing before can be undone, no
+    change is under way, and nothing is taken in once something here has changed."""
+    await create_person(client, "Hassan bin Ismail")
+    ctx, take_in = app_folder(client).ctx, app_folder(client)._restore
+    kept = (await create_backup(ctx.driver, ctx.database, ctx.data_dir, ctx.backups)).path
+    await create_person(client, "Ali bin Hassan")
+
+    async def names() -> set[str]:
+        return {person["full_name"] for person in (await client.get("/api/graph")).json()["people"]}
+
+    async def changed() -> bool:
+        return False
+
+    with pytest.raises(ChangedMeanwhileError):
+        await take_in(kept, False, changed)
+    assert await names() == {"Hassan bin Ismail", "Ali bin Hassan"}
+
+    transport: Any = client._transport
+    async with transport.app.state.history.lock:  # a change is being made
+        arriving = asyncio.create_task(take_in(kept, True, None))
+        await asyncio.wait([arriving], timeout=0.5)
+        assert await names() == {"Hassan bin Ismail", "Ali bin Hassan"}
+    restored = await arriving
+    assert await names() == {"Hassan bin Ismail"}
+    assert restored.backup
+    assert (ctx.backups / restored.backup).is_file()
+    assert (await client.get("/api/history")).json() == {"undo": None, "redo": None}

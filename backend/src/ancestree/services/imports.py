@@ -10,6 +10,7 @@ the Trash, and what it changed or removed is put back.
 import asyncio
 import csv
 import io
+import logging
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -49,6 +50,8 @@ from ancestree.services.relationships import add_parent, add_spouse
 from ancestree.services.rules import Facts, life_notices
 from ancestree.services.snapshots import refresh_snapshots
 from ancestree.storage import imports as storage
+
+log = logging.getLogger("uvicorn.error")
 
 TAG = "import:"  # people an import adds carry "import:<its id>" as their source, as in M2
 
@@ -407,29 +410,56 @@ async def run_import(
     await asyncio.to_thread(_read_places, sheet)
     now = datetime.now().astimezone()
     import_id, folder = await asyncio.to_thread(storage.new_import_folder, ctx.data_dir, now)
-    tag = f"{TAG}{import_id}"
+    tag, settled = f"{TAG}{import_id}", False
     try:
         async with history.change(ctx, plan.reached(carried)) as change:
 
             def pick(plan: SheetPlan) -> set[str]:
                 return plan.carried_out(chosen)
 
-            done = await write(ctx, lambda tx: _carry_out(tx, sheet, answers, tag, pick))
+            async def carry_out(tx: Tx) -> _Done:
+                """The import, with its record kept before the tree settles it: one that can't be
+                kept, on a full disk, leaves nobody added who couldn't be taken back."""
+                done = await _carry_out(tx, sheet, answers, tag, pick)
+                record = _on_record(done, import_id, file_name, now, backup.name)
+                await asyncio.to_thread(storage.save_import, folder, record, data, _report(done))
+                return done
+
+            done = await write(ctx, carry_out)
+            settled = True
             change.people.update(done.created.values())
             change.removing = done.removing
             change.label = done.label(file_name)
     except BaseException:
-        await asyncio.to_thread(storage.remove_folder, folder)
+        if not settled:
+            await asyncio.to_thread(storage.remove_folder, folder)
         raise
     await refresh_snapshots(ctx, {*done.created.values(), *done.plan.reached(done.carried)})
+    return ImportDone(
+        id=import_id,
+        label=done.label(file_name),
+        people=len(done.created),
+        links=done.links,
+        changed=len(done.changed),
+        removed=len(done.removing),
+        left_out=len(done.left_out) + len(done.plan.chosen_out),
+        backup=backup.name,
+        placed=done.placed_any,
+    )
+
+
+def _on_record(
+    done: _Done, import_id: str, file_name: str, now: datetime, backup: str
+) -> dict[str, Any]:
+    """What an import did, as it's kept: enough to list it, and to take it back."""
     left_out = [*done.left_out, *done.plan.chosen_out]
-    record = {
+    return {
         "format": 2,
         "id": import_id,
-        "tag": tag,
+        "tag": f"{TAG}{import_id}",
         "file_name": file_name,
         "imported_at": now.isoformat(timespec="seconds"),
-        "backup": backup.name,
+        "backup": backup,
         "people": list(done.created.values()),
         "links": done.links,
         "link_ids": done.link_ids,
@@ -440,18 +470,6 @@ async def run_import(
         "differences": [item.model_dump(mode="json") for item in done.plan.differences],
         "taken_back_at": None,
     }
-    await asyncio.to_thread(storage.save_import, folder, record, data, _report(done))
-    return ImportDone(
-        id=import_id,
-        label=done.label(file_name),
-        people=len(done.created),
-        links=done.links,
-        changed=len(done.changed),
-        removed=len(done.removing),
-        left_out=len(left_out),
-        backup=backup.name,
-        placed=done.placed_any,
-    )
 
 
 def _summary(record: Mapping[str, Any], present: set[str]) -> ImportSummary:
@@ -482,7 +500,14 @@ def _summary(record: Mapping[str, Any], present: set[str]) -> ImportSummary:
 
 async def list_imports(ctx: Context) -> list[ImportSummary]:
     """Every spreadsheet import, newest first, with how many of its people are still here."""
-    records = await asyncio.to_thread(storage.read_imports, ctx.data_dir)
+    records = []
+    for record in await asyncio.to_thread(storage.read_imports, ctx.data_dir):
+        try:
+            _summary(record, set())
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            log.warning("An import's record is out of shape, so it isn't listed: %r", error)
+        else:
+            records.append(record)
     everyone = {str(pid) for record in records for pid in record["people"]}
     present = await read(ctx, lambda tx: imports_repo.people_present(tx, everyone))
     return [_summary(record, present) for record in records]
@@ -493,11 +518,16 @@ def _record(ctx: Context, import_id: str) -> dict[str, Any]:
         return storage.read_import(ctx.data_dir, import_id)
     except KeyError as error:
         raise NotFoundError("There's no such import.") from error
+    except ValueError as error:
+        raise RuleError("import_damaged", "This import's own record is damaged.") from error
 
 
 def report_path(ctx: Context, import_id: str) -> Path:
     _record(ctx, import_id)
-    return storage.report_file(ctx.data_dir, import_id)
+    report = storage.report_file(ctx.data_dir, import_id)
+    if not report.is_file():
+        raise NotFoundError("This import's report isn't on this computer any more.")
+    return report
 
 
 async def _unlink(ctx: Context, link_ids: list[str]) -> int:
@@ -520,25 +550,38 @@ async def _unlink(ctx: Context, link_ids: list[str]) -> int:
 
 async def _put_back(ctx: Context, changed: list[Mapping[str, Any]]) -> tuple[int, int]:
     """Details an import changed, as they were: (put back, kept). One changed again since is
-    kept as it is now, as is anyone deleted since."""
+    kept as it is now, as is anyone deleted since; one put back already, by Undo, is neither."""
     if not changed:
         return 0, 0
+    # An address changed is put on the map again in the same import, after it, and a new
+    # postcode beside it moves the same pin: each goes from what the import left at its end to
+    # what it found, not to what was there half-way through it.
+    found: dict[tuple[str, str], Any] = {}
+    left: dict[tuple[str, str], Any] = {}
+    details: list[tuple[str, list[str]]] = []
+    for item in changed:
+        pid, new = str(item["person"]), False
+        for key, value in item["after"].items():
+            new = new or (pid, key) not in found
+            found.setdefault((pid, key), item["before"].get(key))
+            left[pid, key] = value
+        if new:  # else it only moved what a detail before it says
+            details.append((pid, list(item["after"])))
 
     async def work(tx: Tx) -> tuple[int, int, set[str]]:
-        keys = {key for item in changed for key in item["after"]}
-        now = await history_repo.properties(tx, {str(item["person"]) for item in changed}, keys)
+        keys = {key for _, key in left}
+        now = await history_repo.properties(tx, {pid for pid, _ in left}, keys)
         put_back = kept = 0
         people: set[str] = set()
-        for item in changed:
-            pid = str(item["person"])
+        for pid, of in details:
             current = now.get(pid)
             if current is None:
                 continue
-            if all(current.get(key) == value for key, value in item["after"].items()):
-                await people_repo.update_person(tx, pid, dict(item["before"]))
+            if all(current.get(key) == left[pid, key] for key in of):
+                await people_repo.update_person(tx, pid, {key: found[pid, key] for key in of})
                 put_back += 1
                 people.add(pid)
-            else:
+            elif any(current.get(key) != found[pid, key] for key in of):
                 kept += 1
         return put_back, kept, people
 
@@ -563,11 +606,13 @@ async def take_back(ctx: Context, history: History, import_id: str) -> ImportTak
         )
         return taken
     people = [str(pid) for pid in record["people"]]
-    async with history.lock:
+    async with returns.taking_back(history) as going:
         present = await read(ctx, lambda tx: imports_repo.people_present(tx, people))
         for pid in people:
             if pid in present:
                 await people_service.delete_person(ctx, UUID(pid))
+                going.begun = True
+        going.begun = True
         unlinked = await _unlink(ctx, [str(lid) for lid in record.get("link_ids", [])])
         put_back, kept = await _put_back(ctx, record.get("changed", []))
         brought = await people_service.bring_back(

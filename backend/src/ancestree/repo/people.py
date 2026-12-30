@@ -4,6 +4,7 @@ Per-request functions take a transaction (`tx`), so a service can check its rule
 write in one consistent transaction.
 """
 
+import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -128,6 +129,28 @@ async def fetch_people(tx: Tx, person_ids: Sequence[str]) -> dict[str, dict[str,
     return {row["person"]["id"]: dict(row["person"]) for row in await result.data()}
 
 
+type Linked = tuple[str, dict[str, Any]]  # whom a link leads to, and the link's properties
+type LinkedPerson = tuple[dict[str, Any], list[Linked], list[Linked], list[Linked]]
+
+
+async def fetch_everyone(tx: Tx) -> list[LinkedPerson]:
+    """Everyone, unknown parents too, each with the links to their parents, children and
+    spouses: what many people's details are made from at once."""
+    result = await tx.run(
+        """
+        MATCH (p:Person)
+        RETURN collect([properties(p),
+                        [(p)<-[r:PARENT_OF]-(parent:Person) | [parent.id, properties(r)]],
+                        [(p)-[r:PARENT_OF]->(child:Person) | [child.id, properties(r)]],
+                        [(p)-[r:SPOUSE_OF]-(spouse:Person) | [spouse.id, properties(r)]]]) AS rows
+        """
+    )
+    return [
+        (person, [(i, r) for i, r in up], [(i, r) for i, r in down], [(i, r) for i, r in married])
+        for person, up, down, married in (await result.single(strict=True))["rows"]
+    ]
+
+
 async def create_person(tx: Tx, props: dict[str, Any]) -> None:
     await tx.run(
         "CREATE (p:Person) SET p = $props, p.created_at = datetime(), p.updated_at = datetime()",
@@ -148,17 +171,31 @@ async def delete_person(tx: Tx, person_id: str) -> None:
     await tx.run("MATCH (p:Person {id: $id}) DETACH DELETE p", id=person_id)
 
 
+def _photo_moment() -> int:
+    """Now, in steps of two seconds since 2020: sooner than another photo can be chosen, and no
+    more than a relative's copy may say a version is (`exchange/returned.py`) until 2083."""
+    return int(time.time() - 1_577_836_800) // 2
+
+
 async def set_photo(tx: Tx, person_id: str, *, has_photo: bool) -> int:
-    """Record whether there's a photo and bump the version that busts browser caches."""
+    """Record whether there's a photo and bump the version that busts browser caches.
+
+    Never a version they had before: an Undo or a restored backup takes it back to an earlier
+    one, and the next photo, given the same as one since, was shown as that one by a browser
+    that had kept it.
+    """
     result = await tx.run(
         """
         MATCH (p:Person {id: $id})
-        SET p.has_photo = $has_photo, p.photo_version = coalesce(p.photo_version, 0) + 1,
+        WITH p, coalesce(p.photo_version, 0) + 1 AS next
+        SET p.has_photo = $has_photo,
+            p.photo_version = CASE WHEN next > $moment THEN next ELSE $moment END,
             p.updated_at = datetime()
         RETURN p.photo_version AS version
         """,
         id=person_id,
         has_photo=has_photo,
+        moment=_photo_moment(),
     )
     record = await result.single()
     return int(record["version"]) if record else 0
@@ -258,10 +295,11 @@ async def searchable(tx: Tx) -> list[dict[str, Any]]:
     result = await tx.run(
         """
         MATCH (p:Person) WHERE NOT coalesce(p.placeholder, false)
-        RETURN p {.id, .full_name, .nickname, .gender, .photo_version, .has_photo, .placeholder,
-                  .birth_year, .birth_month, .birth_day, .birth_qualifier, .birth_year_to,
-                  .death_year, .death_month, .death_day, .death_qualifier, .death_year_to}
-               AS person
+        RETURN collect(p {.id, .full_name, .nickname, .gender, .photo_version, .has_photo,
+                          .placeholder, .birth_year, .birth_month, .birth_day,
+                          .birth_qualifier, .birth_year_to, .death_year, .death_month,
+                          .death_day, .death_qualifier, .death_year_to}) AS people
         """
     )
-    return [dict(row["person"]) for row in await result.data()]
+    # All in one record: this runs at each letter typed, and a record each took the longest.
+    return [dict(person) for person in (await result.single(strict=True))["people"]]

@@ -3,6 +3,7 @@ from typing import Any
 import httpx
 import pytest
 
+from ancestree.config import Settings
 from tests.integration.conftest import create_person, get_person, link
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -48,6 +49,9 @@ async def test_impossible_links_are_refused_with_a_reason(client: httpx.AsyncCli
     assert error_code(await link(client, other["id"], son["id"], "parent")) == "third_parent"
     adoptive = await link(client, other["id"], son["id"], "parent", kind="adoptive")
     assert adoptive.status_code == 201
+    assert (await link(client, other["id"], grandfather["id"], "spouse")).status_code == 201
+    wed = await link(client, other["id"], grandfather["id"], "parent", kind="adoptive")
+    assert error_code(wed) == "parent_and_spouse"
 
 
 async def test_unlikely_links_are_kept_with_notices(client: httpx.AsyncClient) -> None:
@@ -86,6 +90,53 @@ async def test_siblings_share_parents_or_an_unknown_parent(client: httpx.AsyncCl
     assert chosen.status_code == 201
     siblings = (await get_person(client, mariam["id"]))["siblings"]
     assert sorted(s["full_name"] for s in siblings) == ["Kassim", "Salmah"]
+
+
+async def test_an_unknown_parent_has_no_folder(
+    client: httpx.AsyncClient, settings: Settings
+) -> None:
+    """They're nobody yet. The change that made them wrote its line in a journal of their own, in
+    a folder that stayed for good."""
+    mariam = await create_person(client, "Mariam", gender="female")
+    salmah = await create_person(client, "Salmah", gender="female")
+    assert (await link(client, mariam["id"], salmah["id"], "sibling")).status_code == 201
+
+    folders = {folder.name for folder in (settings.data_dir / "people").iterdir()}
+    assert folders == {mariam["id"], salmah["id"]}
+
+
+async def test_an_unknown_parent_has_no_parents(client: httpx.AsyncClient) -> None:
+    """Their link to a child, swapped, made the child theirs."""
+    mariam = await create_person(client, "Mariam", gender="female")
+    salmah = await create_person(client, "Salmah", gender="female")
+    joined = (await link(client, mariam["id"], salmah["id"], "sibling")).json()["links"]
+
+    swapped = await client.patch(f"/api/relationships/{joined[0]['id']}", json={"swap": True})
+    assert error_code(swapped) == "placeholder"
+
+
+async def test_families_stay_in_their_order_when_no_birth_is_known(
+    client: httpx.AsyncClient,
+) -> None:
+    """His children by each wife, with no years to go by: the first family added comes first,
+    whatever has been taken out and put back since."""
+    hassan = await create_person(client, "Hassan", gender="male")
+    for wife, child in (("Mariam", "Ali"), ("Suraya", "Karim")):
+        mother = await create_person(client, wife, gender="female")
+        theirs = await create_person(client, child, gender="male")
+        await link(client, mother["id"], theirs["id"], "parent")
+        await link(client, hassan["id"], theirs["id"], "parent")
+
+    async def families() -> list[str]:
+        groups = (await get_person(client, hassan["id"]))["child_groups"]
+        return [group["children"][0]["full_name"] for group in groups]
+
+    assert await families() == ["Ali", "Karim"]
+    for group in (await get_person(client, hassan["id"]))["child_groups"]:
+        removed = await client.delete(f"/api/relationships/{group['children'][0]['link_id']}")
+        assert removed.status_code == 204
+        assert (await client.post("/api/history/undo")).status_code == 200
+        assert await families() == ["Ali", "Karim"]
 
 
 async def test_an_unknown_parent_can_be_filled_in(client: httpx.AsyncClient) -> None:

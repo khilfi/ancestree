@@ -6,6 +6,7 @@ import { useWordsHere } from "@/app/copy";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { showError } from "@/lib/notify";
+import { useLeaving, useUnsaved } from "./leaving";
 
 /** "14 October 2026", from the date the engine keeps. */
 export function saidOn(day: string): string {
@@ -173,7 +174,8 @@ function SaidWords({
   );
 }
 
-/** Writing or changing your words: a line or more, Enter for the next line. */
+/** Writing or changing your words: a line or more, Enter for the next line. They're saved only by
+ *  Save, so leaving them once they're changed asks first. */
 function WordsForm({
   label,
   initial = "",
@@ -188,6 +190,9 @@ function WordsForm({
   onCancel: () => void;
 }) {
   const [text, setText] = useState(initial);
+  const changed = text.trim() !== initial.trim();
+  const { leave } = useLeaving();
+  useUnsaved(changed);
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (text.trim()) onSave(text);
@@ -211,7 +216,12 @@ function WordsForm({
         <Button type="submit" size="sm" disabled={saving || !text.trim()}>
           {saving ? "Saving…" : "Save"}
         </Button>
-        <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => (changed ? leave(onCancel) : onCancel())}
+        >
           Cancel
         </Button>
       </div>

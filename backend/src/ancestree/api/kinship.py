@@ -3,7 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 
-from ancestree.api.deps import Ctx
+from ancestree.api.deps import Ctx, Hist
 from ancestree.domain.kinship import KinshipAnswer, KinshipDictionary, KinshipSettings
 from ancestree.services import kinship
 from ancestree.services.context import RuleError
@@ -34,18 +34,21 @@ async def kinship_settings(ctx: Ctx) -> KinshipSettings:
 
 @router.put("/kinship/settings")
 async def save_kinship_settings(
-    ctx: Ctx, body: KinshipSettings, request: Request
+    ctx: Ctx, history: Hist, body: KinshipSettings, request: Request
 ) -> KinshipSettings:
     """Choose the kinship language; set the family's Malay birth-order titles. Not
     a change to the tree, so there's no Undo step for it. On a relative's computer, the
     language is its own, but the titles are the family's: they arrive from the keeper."""
     folder = getattr(request.app.state, "family_folder", None)
-    if folder is not None and not folder.editing:
-        now = await kinship.kinship_settings(ctx)
-        if (body.titles, body.youngest) != (now.titles, now.youngest):
-            raise RuleError(
-                "kept_by_the_keeper",
-                "The family's Malay titles are the keeper's to set: they arrive here from the "
-                "family folder.",
-            )
-    return await kinship.save_kinship_settings(ctx, body)
+    async with history.lock:  # never while a restore, or the family arriving, puts settings back
+        if folder is not None and (folder.offering or not folder.editing):
+            now = await kinship.kinship_settings(ctx)
+            if (body.titles, body.youngest) != (now.titles, now.youngest):
+                if folder.offering:  # to another computer: they'd never reach anyone
+                    raise RuleError("offered", folder.offered_words())
+                raise RuleError(
+                    "kept_by_the_keeper",
+                    "The family's Malay titles are the keeper's to set: they arrive here from the "
+                    "family folder.",
+                )
+        return await kinship.save_kinship_settings(ctx, body)

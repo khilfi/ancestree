@@ -2,7 +2,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { ApiError, inWords } from "@/api/errors";
-import { useAddRelative, useLink, useSearchPeople } from "@/api/queries";
+import { useAddRelative, useLink } from "@/api/queries";
 import type { PersonDetail, PersonSummary, Relation, SpouseStatus } from "@/api/types";
 import { PersonAvatar } from "@/components/PersonAvatar";
 import { Button } from "@/components/ui/button";
@@ -34,9 +34,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { showError } from "@/lib/notify";
 import { lifeYears } from "@/lib/people";
 import { z } from "@/lib/schema";
-import { useDebounced } from "@/lib/useDebounced";
+import { useFindPeople } from "@/lib/useFindPeople";
+import { BoxError, tied } from "./boxError";
 import { DatePicker, dateInput, datePartsSchema, NO_DATE } from "./DatePicker";
 import { KindSelect } from "./KindSelect";
+import { nameField } from "./personSchema";
 import { useDialogDiscard } from "./useDiscardGuard";
 import { useFeedback } from "./useFeedback";
 
@@ -176,7 +178,7 @@ function useTyped(typed: boolean, onTyped: (typed: boolean) => void): void {
 }
 
 const newSchema = z.object({
-  full_name: z.string().trim().min(1, "A name is needed."),
+  full_name: nameField,
   gender: z.enum(["male", "female", "unknown"]),
   birth_date: datePartsSchema,
   kind: z.string(),
@@ -212,6 +214,7 @@ function NewRelative({
   useTyped(isDirty, onTyped);
   // Add and add another: the form empties for the next, and stays open, the name ready.
   const another = useRef(false);
+  const sending = useRef(false); // on its way: Enter again, before Add greys out, adds no one
   const { ref: nameRef, ...nameField } = register("full_name");
   const nameBox = useRef<HTMLTextAreaElement | null>(null);
   const [next, setNext] = useState(0); // how many added so far, one after another
@@ -220,6 +223,8 @@ function NewRelative({
   }, [next]);
 
   const submit = form.handleSubmit(async (values) => {
+    if (sending.current) return;
+    sending.current = true;
     try {
       const added = await add.mutateAsync({
         relation,
@@ -263,6 +268,8 @@ function NewRelative({
       for (const [path, message] of own) {
         form.setError(path === "person.full_name" ? "full_name" : "birth_date", { message });
       }
+    } finally {
+      sending.current = false;
     }
   });
 
@@ -284,8 +291,9 @@ function NewRelative({
             nameBox.current = element;
           }}
           {...nameField}
+          {...tied("relative_name", errors.full_name?.message)}
         />
-        {errors.full_name && <p className="text-xs text-destructive">{errors.full_name.message}</p>}
+        <BoxError id="relative_name" message={errors.full_name?.message} />
       </Field>
       <div className="grid grid-cols-2 gap-3">
         <Field id="relative_gender" label="Gender">
@@ -373,7 +381,7 @@ type Candidate = { id: string; full_name: string; parent_of: string };
 
 function ExistingRelative({ person, relation, onClose, onCancel, onTyped }: Props & Asking) {
   const [text, setText] = useState("");
-  const results = useSearchPeople(useDebounced(text.trim(), 200));
+  const { people, results, list } = useFindPeople(text, (found) => found.id === person.id);
   const [chosen, setChosen] = useState<PersonSummary | null>(null);
   const [kind, setKind] = useState("biological");
   const [status, setStatus] = useState<SpouseStatus>("married");
@@ -382,7 +390,6 @@ function ExistingRelative({ person, relation, onClose, onCancel, onTyped }: Prop
   const [shared, setShared] = useState<string[]>([]);
   const link = useLink();
   const feedback = useFeedback();
-  const people = (results.data ?? []).filter((found) => found.id !== person.id);
   // Someone chosen is a link begun; words in the search alone are a search.
   useTyped(chosen !== null, onTyped);
 
@@ -440,7 +447,7 @@ function ExistingRelative({ person, relation, onClose, onCancel, onTyped }: Prop
 
   if (!chosen) {
     return (
-      <Command shouldFilter={false} className="rounded-lg border">
+      <Command shouldFilter={false} className="rounded-lg border" {...list}>
         <CommandInput
           placeholder="Search by name or nickname…"
           value={text}

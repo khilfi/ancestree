@@ -248,9 +248,10 @@ class Gazetteer:
         }
         return sorted(found, key=lambda entry: (-entry.population, entry.name))
 
-    def near(self, lat: float, lon: float, km: float) -> list[tuple[float, Entry]]:
+    def near(self, lat: float, lon: float, km: float, people: int = 0) -> list[tuple[float, Entry]]:
         """The places within `km` of a point, nearest first, each with how far it is: in the
-        countries read so far, which are the family's."""
+        countries read so far, which are the family's. `people`: those of so many or more
+        alone, most places being small, and how far each is taking the time."""
         rows = math.ceil(km / KM_PER_DEGREE / CELL)
         width = KM_PER_DEGREE * max(math.cos(math.radians(lat)), 0.01)
         columns = math.ceil(km / width / CELL)
@@ -260,7 +261,8 @@ class Gazetteer:
             for r in range(row - rows, row + rows + 1)
             for c in range(column - columns, column + columns + 1)
             for entry in self._grid.get((r, c), ())
-            if (distance := km_between(lat, lon, entry.lat, entry.lon)) <= km
+            if entry.population >= people
+            and (distance := km_between(lat, lon, entry.lat, entry.lon)) <= km
         ]
         return sorted(found, key=lambda pair: (pair[0], pair[1].name))
 

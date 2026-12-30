@@ -3,8 +3,9 @@
  * as the indicator says it, from the status the app gives.
  */
 import { describe, expect, it } from "vitest";
-import { waitingIn } from "@/api/familyFolder";
+import { waitingIn, waitingInWords } from "@/api/familyFolder";
 import type { FamilyFolderStatus } from "@/api/types";
+import { ago } from "@/lib/ago";
 import { at, inStep, waits } from "./SyncIndicator";
 
 const NOW = new Date("2026-10-03T14:10:00+08:00").getTime();
@@ -42,6 +43,7 @@ const KEEPING: FamilyFolderStatus = {
   moving: false,
   old_folder_left: false,
   published: null,
+  coming_back: false,
 };
 
 describe("the family folder's state at the top", () => {
@@ -67,12 +69,46 @@ describe("the family folder's state at the top", () => {
     });
   });
 
+  it("is never in step while some of the family is missing on this computer", () => {
+    const why = "Some photos or stories are gone from this computer.";
+    const missing = inStep({ ...KEEPING, trouble: "files", problem: why }, NOW);
+    expect(missing).toEqual({ tone: "warn", text: "Photos or stories missing here", why });
+  });
+
+  // Its rounds go through, so it read "In step", with a tick, over "nothing new reaches this one".
+  it("is never in step where the family's record went on without this computer", () => {
+    const why = "The family's record carries on from an earlier point: nothing new reaches it.";
+    const behind = inStep({ ...KEEPING, trouble: "behind", problem: why }, NOW);
+    expect(behind).toEqual({ tone: "warn", text: "Not in step", why });
+  });
+
+  // Signed in to the account it moves to, where the old folder isn't: it read "Family folder gone".
+  it("says the family folder is moving, not that it's gone", () => {
+    const moving: FamilyFolderStatus = {
+      ...KEEPING,
+      setup: "keeper",
+      moving: true,
+      through: false,
+      lost: true,
+      trouble: "lost",
+      problem: "It can't be found.",
+    };
+    const state = inStep(moving, NOW);
+    expect(state).toMatchObject({ tone: "wait", text: "Moving the family folder" });
+    expect(state?.why).toContain("Rebuild the family folder in its new place");
+  });
+
   it("says it's keeping in step while a round is under way", () => {
     expect(inStep({ ...KEEPING, syncing: true }, NOW)?.text).toBe("Keeping in step…");
   });
 
   it("says it's offline, and since when it was in step", () => {
-    const offline = { ...KEEPING, through: false, trouble: "offline", last_sync: minutesAgo(180) };
+    const offline: FamilyFolderStatus = {
+      ...KEEPING,
+      through: false,
+      trouble: "offline",
+      last_sync: minutesAgo(180),
+    };
     const state = inStep({ ...offline, problem: "No internet just now." }, NOW);
     expect(state).toEqual({
       tone: "warn",
@@ -82,7 +118,7 @@ describe("the family folder's state at the top", () => {
   });
 
   it("warns after a day without a round going through", () => {
-    const stale = {
+    const stale: FamilyFolderStatus = {
       ...KEEPING,
       through: false,
       trouble: "offline",
@@ -100,9 +136,20 @@ describe("the family folder's state at the top", () => {
   });
 
   it("says the family folder is gone, and anything else in the way", () => {
-    const lost = { ...KEEPING, through: false, trouble: "lost", lost: true, problem: "Gone." };
+    const lost: FamilyFolderStatus = {
+      ...KEEPING,
+      through: false,
+      trouble: "lost",
+      lost: true,
+      problem: "Gone.",
+    };
     expect(inStep(lost, NOW)).toEqual({ tone: "warn", text: "Family folder gone", why: "Gone." });
-    const other = { ...KEEPING, through: false, trouble: "problem", problem: "Drive said no." };
+    const other: FamilyFolderStatus = {
+      ...KEEPING,
+      through: false,
+      trouble: "problem",
+      problem: "Drive said no.",
+    };
     expect(inStep(other, NOW)?.text).toBe("Not in step");
   });
 
@@ -116,6 +163,15 @@ describe("the family folder's state at the top", () => {
     expect(at(minutesAgo(3 * 24 * 60), NOW)).toMatch(/^[A-Z][a-z]{2} \d+ [A-Z][a-z]{2,3} at /);
   });
 
+  // A computer not opened for over a year read "Not in step since Sun 28 Sept", as if a week ago.
+  it("says the year of a day in another year", () => {
+    const year = { ...KEEPING, through: false, last_sync: minutesAgo(370 * 24 * 60) };
+    expect(inStep(year, NOW)?.text).toMatch(/^Not in step since 28 Sept? 2025$/);
+    expect(at(minutesAgo(370 * 24 * 60), NOW)).toMatch(/^28 Sept? 2025 at /);
+    expect(ago(minutesAgo(370 * 24 * 60), NOW)).toMatch(/^28 Sept? 2025$/);
+    expect(ago(minutesAgo(3 * 24 * 60), NOW)).toMatch(/^30 Sept?$/); // this year's says none
+  });
+
   it("says first that the keeper changed this computer's role, until it's seen", () => {
     const relative: FamilyFolderStatus = {
       ...KEEPING,
@@ -125,7 +181,45 @@ describe("the family folder's state at the top", () => {
     };
     expect(waits(relative)).toEqual(["Your keeper changed what this computer may do: now Viewer"]);
     expect(waitingIn(relative).all).toBe(1); // Settings shows a number
+    // And says which, where it said "the keeper has answered" to whatever waited.
+    expect(waitingInWords(relative)).toBe("your keeper changed what this computer may do");
     expect(waits({ ...relative, role_changed: null })).toEqual([]);
+  });
+
+  // Its rounds go through, so it read "In step · 2 minutes ago", with a green tick, for ever.
+  it("says a computer was removed from the family, never that it's in step", () => {
+    const removed: FamilyFolderStatus = { ...KEEPING, setup: "member", role: "removed" };
+    expect(inStep(removed, NOW)).toEqual({
+      tone: "warn",
+      text: "Removed from the family",
+      why: "This computer was removed from the family: nothing new reaches it.",
+    });
+  });
+
+  it("says a computer waits to be let in, while its rounds go through", () => {
+    const waiting: FamilyFolderStatus = { ...KEEPING, setup: "member", role: "waiting" };
+    expect(inStep(waiting, NOW)).toMatchObject({ tone: "wait", text: "Waiting to be let in" });
+    const offline: FamilyFolderStatus = { ...waiting, through: false, trouble: "offline" };
+    expect(inStep(offline, NOW)?.text).toBe("Offline"); // it was never in step
+  });
+
+  it("says a family still to arrive is on its way, not in step", () => {
+    const let_in: FamilyFolderStatus = { ...KEEPING, setup: "member", role: "contributor" };
+    expect(inStep(let_in, NOW)).toMatchObject({ tone: "wait", text: "On its way here" });
+    const photos = "Photos and stories are still arriving: the family comes when they have.";
+    expect(inStep({ ...let_in, problem: photos }, NOW)?.why).toBe(photos);
+    expect(inStep({ ...let_in, received: minutesAgo(5) }, NOW)?.tone).toBe("good");
+    // And on a new computer of the keeper's, back with the recovery code.
+    const back: FamilyFolderStatus = { ...KEEPING, coming_back: true, problem: photos };
+    expect(inStep(back, NOW)).toEqual({ tone: "wait", text: "On its way here", why: photos });
+  });
+
+  it("says a viewer's words wait, the only thing it can send", () => {
+    const viewer: FamilyFolderStatus = { ...KEEPING, setup: "member", role: "viewer", pending: 1 };
+    expect(waits(viewer)).toEqual(["Your words about 1 person wait for the keeper"]);
+    expect(waits({ ...viewer, role: "contributor", pending: 2 })).toEqual([
+      "Your changes to 2 people and links wait for the keeper",
+    ]);
   });
 
   it("says the family's offered to this computer, or was handed over by it", () => {
@@ -136,5 +230,6 @@ describe("the family folder's state at the top", () => {
     const handed = { ...relative, handed: { to: "Mak Long's laptop", role: "trusted" as const } };
     expect(waits(handed)).toEqual(["You handed the family to Mak Long's laptop"]);
     expect(waitingIn(offered).all).toBe(1);
+    expect(waitingInWords(offered)).toBe("you're asked to keep the family");
   });
 });

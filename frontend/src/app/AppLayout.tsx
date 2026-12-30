@@ -6,7 +6,7 @@ import {
   PlusIcon,
   SettingsIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router";
 import { useFamilyFolder, waitingIn } from "@/api/familyFolder";
 import { Hint } from "@/components/Hint";
@@ -31,6 +31,7 @@ import { SamePersonHost } from "@/features/person/SamePerson";
 import { PeopleSearch } from "@/features/search/PeopleSearch";
 import { viewSearch, withView } from "@/features/tree/filters";
 import { closeFamilyFacts, openFamilyFacts, useFamilyFactsOpen } from "@/lib/familyFacts";
+import { useNarrow } from "@/lib/media";
 import { cn } from "@/lib/utils";
 import { CopyBadge } from "./CopyBadge";
 import { CanEdit, InAppOnly, useCopy } from "./copy";
@@ -165,9 +166,24 @@ function More({ onCopy }: { onCopy: () => void }) {
   );
 }
 
+/** On a phone, Family facts takes the whole screen: it closes once somewhere is opened, a name or
+ *  a path of its own, someone found by Search, or another view, as what was opened is under it. */
+function useFactsGiveWay(facts: ReturnType<typeof useFamilyFactsOpen>): void {
+  const narrow = useNarrow();
+  const { pathname, search } = useLocation();
+  const address = `${pathname}${search}`;
+  const before = useRef(address);
+  useLayoutEffect(() => {
+    if (before.current === address) return;
+    before.current = address;
+    if (narrow && facts === "facts") closeFamilyFacts();
+  }, [address, narrow, facts]);
+}
+
 export function AppLayout() {
   // Family facts, opened from its ⓘ, or at What's missing from anywhere.
   const facts = useFamilyFactsOpen();
+  useFactsGiveWay(facts);
   const [copying, setCopying] = useState(false); // Export → View-only copy…
   const [head, setHead] = useState<HTMLElement | null>(null); // the open view's toolbar and bars
   // The tree and the timeline share their filters: moving between them keeps them.
@@ -183,7 +199,14 @@ export function AppLayout() {
         <header className="flex flex-wrap items-center gap-x-2 gap-y-2 border-b border-border bg-card px-3 py-2 md:flex-nowrap md:px-4 lg:gap-x-3">
           {/* Where the bar is short, the family's name leads in the desktop app, and the
               words beside the icons go first (0.4.0); the leaf says AncesTree there. */}
-          <div className="group/brand flex min-w-0 items-center gap-1 max-md:flex-1">
+          <div
+            className={cn(
+              "group/brand flex min-w-0 items-center gap-1 max-md:flex-1",
+              // Where the bar is too narrow for both, the rest of it goes to a row of its own:
+              // whose family it is stays readable, and nothing lies over it.
+              "max-md:min-w-34",
+            )}
+          >
             {/* The family leaf, the app's icon: there even where the name gives way. */}
             <LeafMark className="mr-0.5 h-7 w-[19px] shrink-0" />
             <span
@@ -268,6 +291,7 @@ export function AppLayout() {
             <More onCopy={() => setCopying(true)} />
           </div>
         </header>
+        {!copy && <DatabaseWarning across />}
         {!copy && <UpdateBanner />}
         {!copy && <ExampleBar />}
         {!copy && <FamilyFolderBar />}

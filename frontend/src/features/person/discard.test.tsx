@@ -220,6 +220,18 @@ describe("leaving the form for another address", () => {
     expect(field("occupation").value).toBe("Guru");
   });
 
+  it("asks nothing for another layout or filter, as the form stays, and asks still after", async () => {
+    show(ali);
+    type(field("occupation"), "Guru");
+    await act(() => router?.navigate("/?layout=tree&gender=female"));
+    expect(asking("Discard your changes?")).toBe(false);
+    expect(router?.state.location.search).toBe("?layout=tree&gender=female");
+    expect(field("occupation").value).toBe("Guru");
+
+    await act(() => router?.navigate("/?layout=tree&person=aminah"));
+    await until("Discard your changes?");
+  });
+
   it("goes once Discard is chosen", async () => {
     show(ali);
     type(field("occupation"), "Guru");

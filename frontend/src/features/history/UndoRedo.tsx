@@ -1,13 +1,18 @@
 import { Redo2Icon, Undo2Icon } from "lucide-react";
-import { useCallback, useEffect, useRef } from "react";
-import { toast } from "sonner";
-import { useHistory, useHistoryMove } from "@/api/queries";
+import { useCallback, useEffect, useState } from "react";
+import { useHistory } from "@/api/queries";
 import { Hint } from "@/components/Hint";
 import { Button } from "@/components/ui/button";
 import { typing } from "@/lib/keyboard";
-import { ACTION_MS, offerTryAgain } from "@/lib/notify";
+import { type Direction, useMoves } from "./useMoves";
 
-type Direction = "undo" | "redo";
+/** What's open over the page. A list that's always there, as a search's may be, isn't. */
+const OPEN = [
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  '[role="menu"][data-state="open"]',
+  '[role="listbox"][data-state="open"]',
+].join(",");
 
 /**
  * Undo and Redo in the top bar, and Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z. They take back
@@ -16,36 +21,7 @@ type Direction = "undo" | "redo";
  */
 export function UndoRedo() {
   const history = useHistory();
-  const { mutate: undo, isPending: undoing } = useHistoryMove("undo");
-  const { mutate: redo, isPending: redoing } = useHistoryMove("redo");
-  const busy = undoing || redoing;
-  // Set at once, unlike `busy`: a second Ctrl+Z pressed straight after the first waits.
-  const moving = useRef(false);
-
-  const move = useCallback(
-    (direction: Direction, step: string) => {
-      if (moving.current) return;
-      moving.current = true;
-      const run = direction === "undo" ? undo : redo;
-      run(step, {
-        onSettled: () => {
-          moving.current = false;
-        },
-        onSuccess: ({ done }) => {
-          const back: Direction = direction === "undo" ? "redo" : "undo";
-          toast(`${direction === "undo" ? "Undone" : "Redone"}: ${done.label}`, {
-            duration: ACTION_MS,
-            action: {
-              label: back === "redo" ? "Redo" : "Undo",
-              onClick: () => move(back, done.id),
-            },
-          });
-        },
-        onError: (error) => offerTryAgain(error, () => move(direction, step)),
-      });
-    },
-    [undo, redo],
-  );
+  const { move, busy } = useMoves();
 
   const next = useCallback(
     (direction: Direction) => {
@@ -60,10 +36,8 @@ export function UndoRedo() {
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
       const key = event.key.toLowerCase();
       if (key !== "z" && key !== "y") return;
-      // A dialog or a menu that's open has the keys, like a field being typed in.
-      if (typing(event.target) || document.querySelector('[role="dialog"],[role="alertdialog"]')) {
-        return;
-      }
+      // A dialog, a menu or a list that's open has the keys, like a field being typed in.
+      if (typing(event.target) || document.querySelector(OPEN)) return;
       event.preventDefault();
       next(key === "y" || event.shiftKey ? "redo" : "undo");
     };
@@ -73,14 +47,24 @@ export function UndoRedo() {
 
   const undoStep = history.data?.undo;
   const redoStep = history.data?.redo;
+  // A button pressed by keyboard keeps the focus, while its step is on its way and once there's
+  // none left: switched off, it would lose it to the page, and each press after the first.
+  const [focused, setFocused] = useState<Direction | null>(null);
+  const keeping = (direction: Direction, step: unknown) => ({
+    disabled: !step && focused !== direction,
+    "aria-disabled": !step || busy,
+    className: "aria-disabled:opacity-50",
+    onClick: () => next(direction),
+    onFocus: () => setFocused(direction),
+    onBlur: () => setFocused(null),
+  });
   return (
     <div className="flex items-center">
       <Hint label={undoStep ? `Undo: ${undoStep.label} (Ctrl+Z)` : "Nothing to undo"}>
         <Button
           variant="ghost"
           size="icon-sm"
-          disabled={!undoStep || busy}
-          onClick={() => next("undo")}
+          {...keeping("undo", undoStep)}
           aria-label={undoStep ? `Undo: ${undoStep.label}` : "Nothing to undo"}
         >
           <Undo2Icon />
@@ -90,8 +74,7 @@ export function UndoRedo() {
         <Button
           variant="ghost"
           size="icon-sm"
-          disabled={!redoStep || busy}
-          onClick={() => next("redo")}
+          {...keeping("redo", redoStep)}
           aria-label={redoStep ? `Redo: ${redoStep.label}` : "Nothing to redo"}
         >
           <Redo2Icon />

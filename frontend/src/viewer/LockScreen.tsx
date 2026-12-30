@@ -23,7 +23,7 @@ export function LockScreen({ onOpen }: { onOpen: (password: string) => Promise<v
   }
 
   return (
-    <div className="flex h-full items-center justify-center bg-background p-6">
+    <main className="flex h-full items-center justify-center bg-background p-6">
       <form
         onSubmit={open}
         className="w-full max-w-sm space-y-4 rounded-xl border border-border bg-card p-6 shadow-sm"
@@ -57,6 +57,6 @@ export function LockScreen({ onOpen }: { onOpen: (password: string) => Promise<v
           {opening ? "Opening…" : "Open"}
         </Button>
       </form>
-    </div>
+    </main>
   );
 }

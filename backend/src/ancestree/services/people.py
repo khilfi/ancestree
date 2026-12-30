@@ -1,9 +1,13 @@
 """People: create, edit, find, order children, and delete to (and restore from) the Trash."""
 
 import asyncio
-from collections.abc import Mapping, Sequence
+import contextlib
+import logging
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid7
 
@@ -48,12 +52,27 @@ from ancestree.services.snapshots import refresh_snapshots
 from ancestree.storage.files import (
     TRASH_DAYS,
     TrashItem,
-    list_trash,
+    damaged_trash_item,
+    end_move,
+    files_back_to_trash,
+    files_out_of_trash,
+    finish_move,
     move_to_trash,
+    moves_cut_short,
     read_trash_item,
+    remove_entry,
+    start_move,
     take_out_of_trash,
+    trash_names,
 )
 from ancestree.storage.settings import read_kinship_settings
+
+log = logging.getLogger("uvicorn.error")
+
+TRASH_DAMAGED = (
+    "What the Trash kept of them is damaged, so they can't be restored from it. A backup made "
+    "before they were deleted still has them."
+)
 
 
 async def get_person(ctx: Context, person_id: UUID) -> PersonDetail:
@@ -296,7 +315,10 @@ async def delete_person(ctx: Context, person_id: UUID) -> TrashEntry:
             "links": [{**link, "props": _plain(link["props"])} for link in links],
             "unknown_parents": [_plain(parent) for parent in unknown],
         }
-        entry = await asyncio.to_thread(move_to_trash, ctx.data_dir, pid, tombstone)
+        try:
+            entry = await asyncio.to_thread(move_to_trash, ctx.data_dir, pid, tombstone)
+        except PermissionError as error:
+            raise in_use(str(props["full_name"])) from error
 
         async def remove(tx: Tx) -> set[str]:
             await people_repo.delete_person(tx, pid)
@@ -312,21 +334,72 @@ async def delete_person(ctx: Context, person_id: UUID) -> TrashEntry:
         except BaseException:
             await asyncio.to_thread(take_out_of_trash, ctx.data_dir, entry, pid)
             raise
+        await asyncio.to_thread(end_move, ctx.data_dir, entry)
     await refresh_snapshots(
         ctx, {link[end] for link in links for end in ("source", "target")} - {pid} - gone
     )
     return _trash_entry(await asyncio.to_thread(read_trash_item, ctx.data_dir, entry))
 
 
+def in_use(name: str) -> RuleError:
+    """A file of someone's can't be moved or replaced now, so all of it is as it was."""
+    return RuleError(
+        "folder_in_use",
+        f"A file in {name}'s folder is open in another program, so nothing was changed. Close "
+        "it, then try again.",
+    )
+
+
+async def settle_trash(ctx: Context) -> int:
+    """As the app starts: a move to or from the Trash that a crash or a power cut stopped half
+    way, between the folder and the tree, finished as the tree has it. Someone still in the tree
+    whose files are in the Trash gets them back, before the 30 days take them; someone who's
+    gone has the folder they left moved beside their entry. How many were settled."""
+    cut_short = await asyncio.to_thread(moves_cut_short, ctx.data_dir)
+    if not cut_short:
+        return 0
+    ids = [pid for _, pid in cut_short]
+    present = await read(ctx, lambda tx: people_repo.fetch_people(tx, ids))
+    settled = 0
+    for entry, pid in cut_short:
+        try:
+            await asyncio.to_thread(finish_move, ctx.data_dir, entry, pid, in_tree=pid in present)
+            settled += 1
+        except OSError as error:
+            log.warning("%s in the Trash couldn't be settled yet: %s", entry, error)
+    return settled
+
+
 async def trash(ctx: Context) -> list[TrashEntry]:
-    return [_trash_entry(item) for item in await asyncio.to_thread(list_trash, ctx.data_dir)]
+    """Who's in the Trash, and which of them are in the tree again: brought back by a relative's
+    change, say, as each computer's Trash is its own."""
+    entries = await asyncio.to_thread(in_the_trash, ctx.data_dir)
+    ids = [str(entry.person_id) for entry in entries]
+    here = await read(ctx, lambda tx: people_repo.fetch_people(tx, ids)) if ids else {}
+    return [entry.model_copy(update={"in_tree": str(entry.person_id) in here}) for entry in entries]
+
+
+def in_the_trash(data_dir: Path) -> list[TrashEntry]:
+    """Who's in the Trash, the latest first; and whose record there is damaged, however it is:
+    they can't be restored from it, but it's said, rather than their vanishing from the list."""
+    entries = []
+    for name in trash_names(data_dir):
+        try:
+            entries.append(_trash_entry(read_trash_item(data_dir, name)))
+        except FileNotFoundError:
+            continue  # back this moment
+        except Exception as error:
+            log.warning("%s in the Trash can't be read: %r", name, error)
+            with contextlib.suppress(ValueError):  # a day there never was, in its name
+                entries.append(_damaged_entry(data_dir, name))
+    return sorted(entries, key=lambda entry: entry.deleted_at, reverse=True)
 
 
 async def trash_entry(ctx: Context, entry: str) -> TrashEntry:
-    try:
-        return _trash_entry(await asyncio.to_thread(read_trash_item, ctx.data_dir, entry))
-    except (KeyError, FileNotFoundError) as error:
-        raise NotFoundError("That isn't in the Trash.") from error
+    found = next((each for each in await trash(ctx) if each.entry == entry), None)
+    if found is None or found.damaged:
+        raise NotFoundError("That isn't in the Trash." if found is None else TRASH_DAMAGED)
+    return found
 
 
 @dataclass
@@ -412,7 +485,7 @@ async def restore(ctx: Context, entry: str, *, whole: bool = False) -> RestoreRe
     stays out, and is said. `whole`: all of it, or nothing, as Undo needs."""
     try:
         item = await asyncio.to_thread(read_trash_item, ctx.data_dir, entry)
-    except (KeyError, FileNotFoundError) as error:
+    except (KeyError, FileNotFoundError, ValueError, TypeError) as error:
         raise NotFoundError("That isn't in the Trash.") from error
     pid = item.tombstone["person"]["id"]
 
@@ -424,9 +497,8 @@ async def restore(ctx: Context, entry: str, *, whole: bool = False) -> RestoreRe
             raise RuleError("not_whole", why)
         return back
 
-    async with folder_lock(pid):
+    async with folder_lock(pid), files_back(ctx, [item]):
         back = await write(ctx, work)
-        await asyncio.to_thread(take_out_of_trash, ctx.data_dir, entry, pid)
     others = {link[end] for link in item.tombstone["links"] for end in ("source", "target")}
     await refresh_snapshots(ctx, others | {pid})
     detail = await get_person(ctx, UUID(pid))
@@ -436,6 +508,41 @@ async def restore(ctx: Context, entry: str, *, whole: bool = False) -> RestoreRe
         skipped_links=back.skipped,
         left_out=back.left_out,
     )
+
+
+@asynccontextmanager
+async def files_back(ctx: Context, items: Sequence[TrashItem]) -> AsyncIterator[None]:
+    """The photos and stories of people coming back from the Trash, moved back before the tree
+    is written in the body: should one be open in another program, or the body fail, they're
+    all in the Trash still, and nothing was changed. Their entries go once it's done."""
+    started: list[TrashItem] = []
+    out: list[TrashItem] = []
+    try:
+        for item in items:
+            person = item.tombstone["person"]
+            started.append(item)
+            try:
+                await asyncio.to_thread(start_move, ctx.data_dir, item.entry)
+                await asyncio.to_thread(files_out_of_trash, ctx.data_dir, item.entry, person["id"])
+            except PermissionError as error:
+                raise in_use(str(person["full_name"])) from error
+            except FileExistsError as error:
+                raise RuleError(
+                    "folder_there",
+                    f"There's a folder of {person['full_name']}'s in the data folder already, "
+                    f"people/{person['id']}, so nothing was changed. Move it away, then try again.",
+                ) from error
+            out.append(item)
+        yield
+    except BaseException:
+        for item in reversed(out):
+            pid = item.tombstone["person"]["id"]
+            await asyncio.to_thread(files_back_to_trash, ctx.data_dir, item.entry, pid)
+        for item in started:
+            await asyncio.to_thread(end_move, ctx.data_dir, item.entry)
+        raise
+    for item in items:
+        await asyncio.to_thread(remove_entry, ctx.data_dir, item.entry)
 
 
 @dataclass
@@ -453,7 +560,7 @@ async def bring_back(ctx: Context, person_ids: list[str]) -> Brought:
     brought = Brought()
     if not person_ids:
         return brought
-    entries = await trash(ctx)
+    entries = [entry for entry in await trash(ctx) if not entry.damaged]
     for pid in person_ids:
         entry = next((e.entry for e in entries if str(e.person_id) == pid), None)
         if entry is None:
@@ -525,4 +632,17 @@ def _trash_entry(item: TrashItem) -> TrashEntry:
         deleted_at=item.deleted_at,
         restore_until=item.deleted_at + timedelta(days=TRASH_DAYS),
         link_count=len(item.tombstone["links"]),
+    )
+
+
+def _damaged_entry(data_dir: Path, entry: str) -> TrashEntry:
+    deleted_at, name = damaged_trash_item(data_dir, entry)
+    return TrashEntry(
+        entry=entry,
+        person_id=UUID(entry.rpartition("_")[2]),
+        full_name=name or "Someone",
+        deleted_at=deleted_at,
+        restore_until=deleted_at + timedelta(days=TRASH_DAYS),
+        link_count=0,
+        damaged=True,
     )

@@ -34,6 +34,7 @@ permissions:
 jobs:
   systems:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.pick.outputs.matrix }}
     steps:
@@ -147,6 +148,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/v010"
           cp -R src-tauri/target/release/bundle/. "$RUNNER_TEMP/v010/"
           find "$RUNNER_TEMP/v010" -maxdepth 2 | sort
+
+      # A release is signed by release.py, in Python: the shell's own tests check that such a
+      # signature holds for the updater's library, whatever its version. One system is enough.
+      - name: The shell's own tests
+        if: runner.os == 'Linux'
+        working-directory: desktop/src-tauri
+        run: cargo test --locked --features test-settings
 
       - name: Install 0.1.0, and how the system sees it unsigned
         run: |
@@ -366,6 +374,80 @@ jobs:
           refuses other-key "created with a different key"
           refuses other-version "signed for version 0.1.1"
           refuses no-version "does not specify the version"
+
+      # The other way an update comes in (M24): found while the app runs, and installed when
+      # it's asked for. An app started at sign-in, with no window, comes back with one (0.9.4).
+      # On Linux it's asked for once first where nothing can be written: the family opens again
+      # in 0.1.0, which says what went wrong and offers the update still.
+      - name: Restart to update, in an app started at sign-in
+        run: |
+          log="$DATA/logs/shell.log"
+          readies() { grep -c '"stage": "ready"' "$log" || true; }
+          ready() {  # waits for one more start than $1, and says the engine's port
+            for i in $(seq 1 60); do
+              if [ "$(readies)" -gt "$1" ]; then
+                grep -o '"stage": "ready", "port": [0-9]*' "$log" | tail -n 1 | grep -o '[0-9]*$'
+                return 0
+              fi
+              sleep 5
+            done
+            echo "the engine never said it was ready" >&2
+            return 1
+          }
+          if [ "$RUNNER_OS" = Windows ]; then taskkill //F //IM AncesTree.exe || true; else pkill -9 -x AncesTree || true; fi
+          for i in $(seq 1 30); do  # until its engine and Neo4j have gone too
+            if [ "$RUNNER_OS" = Windows ]; then tasklist | grep -i ancestree-engine > /dev/null || break
+            else pgrep -f 'ancestree-engine|org[.]neo4j[.]server' > /dev/null || break; fi
+            sleep 2
+          done
+          case "$RUNNER_OS" in
+            Windows) setup=$(ls "$RUNNER_TEMP"/v010/nsis/*-setup.exe); "$setup" //S ;;
+            macOS)
+              rm -rf "$HOME/Applications/AncesTree.app"
+              cp -R "$RUNNER_TEMP/v010/macos/AncesTree.app" "$HOME/Applications/" ;;
+            Linux)
+              cp "$RUNNER_TEMP"/v010/appimage/*.AppImage "$HOME/apps/AncesTree.AppImage"
+              chmod +x "$HOME/apps/AncesTree.AppImage" ;;
+          esac
+          secret=$("$PY" -c "import secrets; print(secrets.token_hex(32))")
+          as_window() { curl -sf -H "Cookie: ancestree_session=$secret" "$@"; }
+          says() {  # waits until what the app says of updates has $1 in it
+            for i in $(seq 1 60); do
+              state=$(as_window "http://127.0.0.1:$port/api/desktop/update" || true)
+              if [[ "$state" == *"$1"* ]]; then echo "$state"; return 0; fi
+              sleep 5
+            done
+            echo "never said $1: $state"; return 1
+          }
+
+          # Nothing is on offer yet as it starts.
+          before=$(readies)
+          seen=$(wc -l < "$log")
+          ANCESTREE_SESSION=$secret ANCESTREE_UPDATE_URL=http://127.0.0.1:18765/asked.json "$APP" --hidden &
+          port=$(ready "$before")
+          after=$(tail -n +"$((seen + 1))" "$log")
+          [[ "$after" == *"starting 0.1.0 (hidden: true"* ]]
+          cp "$RUNNER_TEMP/updates/latest.json" "$RUNNER_TEMP/updates/asked.json"
+          as_window -X POST "http://127.0.0.1:$port/api/desktop/update/check"
+          says '"version":"0.1.1"'
+
+          if [ "$RUNNER_OS" = Linux ]; then
+            chmod a-w "$HOME/apps"
+            before=$(readies)
+            as_window -X POST "http://127.0.0.1:$port/api/desktop/update/restart"
+            port=$(ready "$before")
+            says '"problem":"'
+            [[ "$state" == *'"version":"0.1.1"'* ]]
+            chmod u+w "$HOME/apps"
+          fi
+
+          before=$(readies)
+          seen=$(wc -l < "$log")
+          as_window -X POST "http://127.0.0.1:$port/api/desktop/update/restart"
+          ready "$before"
+          after=$(tail -n +"$((seen + 1))" "$log")
+          echo "$after" | grep -E "starting|install|update"
+          [[ "$after" == *"starting 0.1.1 (hidden: false"* ]]
 
       # Remove AncesTree from this computer… (D88), as Settings → About asks it, with two
       # families, each with backups. On Windows the app starts its uninstaller: here a stand-in,

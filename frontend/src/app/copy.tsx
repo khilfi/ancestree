@@ -1,5 +1,5 @@
 import { createContext, type ReactNode, useContext } from "react";
-import { useFamilyFolder, useKeptByTheKeeper } from "@/api/familyFolder";
+import { stillToArrive, useFamilyFolder, useKeptByTheKeeper } from "@/api/familyFolder";
 
 /** What a copy says about itself: shown in its top bar and About. */
 export type CopyAbout = {
@@ -12,6 +12,16 @@ export type CopyAbout = {
   version: string;
   centres: string[]; // whom a viewer can put at the centre: the copy carries their seats
 };
+
+/** The day a copy was made, "1 January 2027": the day it was there, as in the file's name and
+ *  as its facts are, wherever it's opened. */
+export function madeOn(copy: CopyAbout, month: "short" | "long"): string {
+  return new Date(`${copy.made_at.slice(0, 10)}T00:00:00`).toLocaleDateString("en-GB", {
+    day: "numeric",
+    month,
+    year: "numeric",
+  });
+}
 
 const CopyContext = createContext<CopyAbout | null>(null);
 
@@ -38,7 +48,7 @@ export function useCanEdit(): boolean {
  * What people say about someone, here: whether you may write your own words, as
  * anyone in the family may, on a viewer's computer too; and whether anyone's may be taken out,
  * as on the keeper's computer, or one with no family folder. Neither in a copy, nor while the
- * keeper offers the family to another computer.
+ * keeper offers the family to another computer, nor before the family has arrived.
  */
 export function useWordsHere(): { write: boolean; takeOut: boolean } {
   const copy = useContext(CopyContext);
@@ -46,7 +56,8 @@ export function useWordsHere(): { write: boolean; takeOut: boolean } {
   if (copy !== null) return { write: false, takeOut: false };
   if (status?.setup === "member") {
     const role = status.role ?? "";
-    return { write: ["contributor", "trusted", "viewer"].includes(role), takeOut: false };
+    const writes = ["contributor", "trusted", "viewer"].includes(role);
+    return { write: writes && !stillToArrive(status), takeOut: false };
   }
   const offered = status?.setup === "keeper" && Boolean(status.offer_made);
   return { write: !offered, takeOut: !offered };

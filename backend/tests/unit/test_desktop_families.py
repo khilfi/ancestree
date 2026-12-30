@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from ancestree.desktop.families import FILE, Families, FamiliesError
+from ancestree.storage import files
 
 
 def made_before_0_4_0(root: Path) -> None:
@@ -199,3 +204,144 @@ def test_what_a_later_version_keeps_of_a_family_is_left_aside(tmp_path: Path) ->
     saved["families"][0]["colour"] = "teal"  # as a later version might keep
     (tmp_path / FILE).write_text(json.dumps(saved), encoding="utf-8")
     assert Families.load(tmp_path).open.id == families.open.id
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_a_family_with_a_file_in_use_is_removed_whole_or_not_at_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: bool
+) -> None:
+    """Its photos had moved to removed/ and its database hadn't: opened again, it was empty,
+    and what had moved was in no list, to be put back or deleted."""
+    made_before_0_4_0(tmp_path)
+    families = Families.load(tmp_path, "Keluarga Contoh")
+    other = families.add("Keluarga Ibu")
+    for folder in ("family", "neo4j", "backups"):
+        (tmp_path / "families" / other.id / folder / "kept").mkdir(parents=True, exist_ok=True)
+    going = families.open if first else other
+    if first:
+        families.choose(other.id)
+    before = sorted(tmp_path.rglob("*"))
+    listed = families.listed()
+    in_use = "store" if first else "neo4j"
+    for name in ("rename", "replace"):
+        go = getattr(Path, name)
+
+        def busy(self: Path, target: Path, go: Any = go) -> Path:
+            if self.name == in_use:
+                raise PermissionError(13, "The process cannot access the file")
+            moved: Path = go(self, target)
+            return moved
+
+        monkeypatch.setattr(Path, name, busy)
+    monkeypatch.setattr(files, "_WAITS", (), raising=False)
+
+    with pytest.raises(FamiliesError, match="nothing was changed"):
+        families.remove(going.id)
+
+    assert [path for path in sorted(tmp_path.rglob("*")) if path != tmp_path / "removed"] == before
+    assert families.listed() == Families.load(tmp_path).listed() == listed
+
+
+def test_a_family_whose_removal_couldnt_be_noted_is_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The disk filled as the list was written: its folders went back, but it was still listed
+    in removed/ while AncesTree ran, and opened empty."""
+    families = Families.load(tmp_path, "Keluarga Contoh")
+    other = families.add("Keluarga Ibu")
+    (tmp_path / "families" / other.id / "family").mkdir(parents=True, exist_ok=True)
+    listed = families.listed()
+    save, full = families.save, [True]
+
+    def on_a_full_disk() -> None:
+        if full:
+            full.pop()
+            raise OSError(28, "No space left on device")
+        save()
+
+    monkeypatch.setattr(families, "save", on_a_full_disk)
+    with pytest.raises(FamiliesError, match="nothing was changed"):
+        families.remove(other.id)
+
+    assert families.places(families.get(other.id)).data.is_dir()
+    assert families.listed() == Families.load(tmp_path).listed() == listed
+
+
+def test_the_list_of_families_is_on_the_disk_before_it_takes_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A power cut just after left it full of zeros, and AncesTree opened no more."""
+    done: list[str] = []
+    synced, replaced = os.fsync, Path.replace
+
+    def sync(file: int) -> None:
+        done.append("on the disk")
+        synced(file)
+
+    def replace(self: Path, target: Path) -> Path:
+        done.append("renamed")
+        return replaced(self, target)
+
+    monkeypatch.setattr(os, "fsync", sync)
+    monkeypatch.setattr(Path, "replace", replace)
+
+    Families.load(tmp_path)
+
+    assert done == ["on the disk", "renamed"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda families, other: families.add("Keluarga Baru"),
+        lambda families, other: families.rename(other, "Another name"),
+        lambda families, other: families.choose(other),
+        lambda families, other: families.note(other, in_step="2026-12-01T09:00:00+00:00"),
+    ],
+    ids=["added", "renamed", "chosen", "noted"],
+)
+def test_a_change_that_couldnt_be_saved_isnt_made_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Callable[[Families, str], object]
+) -> None:
+    """Said to have failed, it was made all the same by the next save: another family opened at
+    the next start, or one that was tried again was there twice."""
+    families = Families.load(tmp_path, "Keluarga Contoh")
+    other = families.add("Keluarga Ibu").id
+    before, folders = families.listed(), sorted(tmp_path.rglob("*"))
+    save = families.save
+
+    def on_a_full_disk() -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(families, "save", on_a_full_disk)
+    with pytest.raises(OSError, match="No space"):
+        change(families, other)
+    assert families.listed() == before
+    assert sorted(tmp_path.rglob("*")) == folders
+
+    monkeypatch.setattr(families, "save", save)
+    change(families, other)
+    assert families.listed() == Families.load(tmp_path).listed() != before
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows keeps an open file where it is")
+def test_a_family_with_a_file_in_use_waits_whole_to_be_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its open file stayed on the disk for good, in no list, and it was said to be deleted."""
+    monkeypatch.setattr(files, "_WAITS", (0.0,))
+    families = Families.load(tmp_path)
+    old = families.add("Long gone")
+    photo = tmp_path / old.folder / "family" / "photo.jpg"
+    photo.write_bytes(b"a made-up photo")
+    families.remove(old.id)
+    [removed] = families.removed
+    removed.removed = (datetime.now(UTC) - timedelta(days=31)).isoformat()
+    kept = sorted(tmp_path.rglob("*"))
+
+    with (tmp_path / removed.folder / "family" / "photo.jpg").open("rb"):
+        assert families.tidy() == []
+    assert sorted(tmp_path.rglob("*")) == kept
+
+    assert families.tidy() == ["Long gone"]
+    assert not list((tmp_path / "removed").iterdir())

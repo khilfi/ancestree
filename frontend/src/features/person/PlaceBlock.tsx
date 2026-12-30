@@ -1,12 +1,14 @@
 import { ChevronDownIcon, ChevronRightIcon, type LucideIcon } from "lucide-react";
 import { useFormContext } from "react-hook-form";
 import { Button } from "@/components/ui/button";
+import { BoxError } from "./boxError";
 import { PlaceFields } from "./PlaceFields";
 import type { PersonFormValues } from "./personSchema";
 import { placeLine } from "./places";
 
 export type PlaceKey = "residence" | "birth_place" | "death_place";
 export type FormPlace = PersonFormValues["residence"];
+const PARTS = ["address", "town", "district", "state", "postcode", "country"] as const;
 /** Another place to fill this one in from, in one click: "Same as where they were born". */
 export type Copy = { label: string; place: FormPlace };
 
@@ -31,7 +33,10 @@ export function PlaceBlock({
   onOpen: () => void;
   copies: Copy[];
 }) {
-  const { watch, setValue } = useFormContext<PersonFormValues>();
+  const { watch, setValue, formState } = useFormContext<PersonFormValues>();
+  const wrong = formState.errors[name];
+  // Of the place as a whole, or of the first of its parts.
+  const message = wrong?.message ?? PARTS.map((part) => wrong?.[part]?.message).find(Boolean);
   const line = placeLine(watch(name));
   const Chevron = open ? ChevronDownIcon : ChevronRightIcon;
   return (
@@ -68,6 +73,11 @@ export function PlaceBlock({
             </div>
           )}
           <PlaceFields name={name} label={title} />
+        </div>
+      )}
+      {message && (
+        <div className="px-3 pb-2">
+          <BoxError id={name} message={message} />
         </div>
       )}
     </div>

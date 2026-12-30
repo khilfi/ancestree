@@ -130,7 +130,7 @@ export function Question({
       <div className="min-w-0 flex-1 space-y-1.5">
         <p>
           <span className="text-faint">{question.column}</span>{" "}
-          <span className="font-medium">“{question.written}”</span>: {question.text}
+          <bdi className="font-medium">“{question.written}”</bdi>: {question.text}
         </p>
         <RadioGroup
           value={question.answer}
@@ -156,7 +156,8 @@ export function Question({
   );
 }
 
-/** What a change does, in a line. */
+/** What a change does, in a line. Each piece someone else wrote keeps its own direction: Jawi, or
+ *  a name with characters that reverse text, never turns the rest of its line round. */
 function ChangeText({ change }: { change: ImportChange }) {
   switch (change.kind) {
     case "set":
@@ -164,15 +165,16 @@ function ChangeText({ change }: { change: ImportChange }) {
     case "change_link":
       return (
         <>
-          <span className="font-medium">{change.name}</span>
+          <bdi className="font-medium">{change.name}</bdi>
           <span className="text-faint"> · {change.column}: </span>
-          {quoted(change.before)} → <span className="font-medium">{quoted(change.after)}</span>
+          <bdi>{quoted(change.before)}</bdi> →{" "}
+          <bdi className="font-medium">{quoted(change.after)}</bdi>
         </>
       );
     case "story":
       return (
         <>
-          <span className="font-medium">{change.name}</span>
+          <bdi className="font-medium">{change.name}</bdi>
           <span className="text-faint"> · life story {change.detail}</span>
           {change.after && (
             <span className="mt-0.5 block border-l-2 border-border pl-2 text-xs text-muted-foreground">
@@ -185,10 +187,10 @@ function ChangeText({ change }: { change: ImportChange }) {
       // What someone says about them: whose words, and what they are, or were.
       return (
         <>
-          <span className="font-medium">{change.name}</span>
+          <bdi className="font-medium">{change.name}</bdi>
           <span className="text-faint">
             {" "}
-            · what {change.by || "someone"} says, {change.detail}
+            · what <bdi>{change.by || "someone"}</bdi> says, {change.detail}
           </span>
           {(change.after || change.before) && (
             <span className="mt-0.5 block border-l-2 border-highlight-border pl-2 text-xs text-muted-foreground">
@@ -204,7 +206,7 @@ function ChangeText({ change }: { change: ImportChange }) {
             <img src={change.picture} alt="" className="size-10 shrink-0 rounded-full" />
           )}
           <span>
-            <span className="font-medium">{change.name}</span>
+            <bdi className="font-medium">{change.name}</bdi>
             <span className="text-faint"> · photo {change.detail}</span>
           </span>
         </span>
@@ -214,17 +216,34 @@ function ChangeText({ change }: { change: ImportChange }) {
     case "fill_in":
       return (
         <>
-          <span className="font-medium">{change.name}</span>, {change.detail}
+          <bdi className="font-medium">{change.name}</bdi>, <bdi>{change.detail}</bdi>
         </>
       );
     default:
       return (
         <>
-          <span className="font-medium">{change.name}</span>
-          {change.detail && <span className="text-faint"> · {change.detail}</span>}
+          <bdi className="font-medium">{change.name}</bdi>
+          {change.detail && (
+            <span className="text-faint">
+              {" "}
+              · <bdi>{change.detail}</bdi>
+            </span>
+          )}
         </>
       );
   }
+}
+
+/** All of a story, or of someone's words, when its line shows only some: it comes in whole. */
+function Whole({ text }: { text: string }) {
+  return (
+    <details className="mt-1 text-xs text-muted-foreground">
+      <summary className="cursor-pointer">All of it</summary>
+      <p className="mt-1 max-h-72 overflow-y-auto whitespace-pre-wrap border-l-2 border-border pl-2">
+        {text}
+      </p>
+    </details>
+  );
 }
 
 /** Why a change starts unticked, or can't happen as ticked. */
@@ -287,13 +306,16 @@ function ChangeRow({
           {change.row === null || change.row === undefined ? "" : `Row ${change.row}`}
         </span>
       )}
-      <Label
-        htmlFor={id}
-        className={`block min-w-0 flex-1 font-normal leading-snug ${held && ticked ? "text-faint" : ""}`}
-      >
-        <ChangeText change={change} />
-        <ChangeNote change={change} held={ticked ? held : null} source={source} />
-      </Label>
+      <div className="min-w-0 flex-1">
+        <Label
+          htmlFor={id}
+          className={`block font-normal leading-snug ${held && ticked ? "text-faint" : ""}`}
+        >
+          <ChangeText change={change} />
+          <ChangeNote change={change} held={ticked ? held : null} source={source} />
+        </Label>
+        {change.whole && <Whole text={change.whole} />}
+      </div>
     </li>
   );
 }
@@ -385,8 +407,8 @@ export function LeftOut({ items }: { items: ImportLeftOut[] }) {
       <ul>
         {items.map((item) => (
           <Row key={`${item.row}-${item.column}-${item.written}-${item.why}`} row={item.row}>
-            <span className="text-faint">{item.column}</span>
-            {item.written && <span className="font-medium"> “{item.written}”</span>}: {item.why}
+            <bdi className="text-faint">{item.column}</bdi>
+            {item.written && <bdi className="font-medium"> “{item.written}”</bdi>}: {item.why}
           </Row>
         ))}
       </ul>

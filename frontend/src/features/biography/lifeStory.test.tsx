@@ -8,9 +8,10 @@
  * up.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, type ReactNode } from "react";
+import { act, type ReactNode, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { createMemoryRouter, RouterProvider } from "react-router";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys } from "@/api/queries";
 import type { Biography, Graph, KindView, PersonDetail } from "@/api/types";
@@ -302,6 +303,31 @@ describe("the life story's window", () => {
     expect(document.body.textContent).not.toContain("changed outside AncesTree");
   });
 
+  // Folded away and opened again, a part showed the file as it was when the window opened, and the
+  // next word typed was saved over everything written in it since.
+  it("keeps what was written in a part that's folded away and opened again", async () => {
+    answer({});
+    show(null);
+    act(() => openLifeStory("hassan"));
+    await until("The parts of their life");
+    const talent = (index: number) =>
+      document.querySelector<HTMLTextAreaElement>(`[aria-label="Hidden talents: ${index}"]`);
+    act(() => button("Hidden talents")?.click());
+    act(() => button("Add one")?.click());
+    type(talent(1), "Whistling like a bulbul");
+    act(() => button("Hidden talents")?.click()); // folded away
+    expect(talent(1)).toBeNull();
+    act(() => button("Hidden talents")?.click());
+    expect(talent(1)?.value).toBe("Whistling like a bulbul");
+    act(() => button("Add one")?.click());
+    type(talent(2), "Mending nets");
+    act(() => windowButton("Read")?.click()); // leaving saves
+    await until("Mending nets");
+    expect(saved.at(-1)).toMatchObject({
+      parts: { talents: "- Whistling like a bulbul\n- Mending nets" },
+    });
+  });
+
   it("goes to a relative's life story from the family strip", async () => {
     answer({ hassan: TOLD });
     show(null);
@@ -314,6 +340,25 @@ describe("the life story's window", () => {
     await until("Aminah binti Hassan: life story");
   });
 
+  it("gives the focus back to what opened the first, after going to a relative's", async () => {
+    answer({ hassan: TOLD });
+    show(<button type="button">Life story</button>);
+    const opener = button("Life story");
+    act(() => opener?.focus());
+    act(() => openLifeStory("hassan"));
+    await until("Their family");
+    const chip = [...document.querySelectorAll("button")].find((each) =>
+      each.textContent?.endsWith("Aminah binti HassanDaughter"),
+    );
+    act(() => chip?.focus());
+    act(() => chip?.click());
+    await until("Aminah binti Hassan: life story");
+    act(() => closeLifeStory());
+    // Radix gives it back a moment after the dialog has gone.
+    await act(() => new Promise((done) => setTimeout(done, 20)));
+    expect(document.activeElement).toBe(opener);
+  });
+
   it("prints the page alone", async () => {
     answer({ hassan: TOLD });
     const print = vi.fn();
@@ -324,6 +369,12 @@ describe("the life story's window", () => {
     act(() => button("Print")?.click());
     expect(print).toHaveBeenCalled();
     expect(document.querySelector(".life-story-print")).not.toBeNull();
+    // The cards are kept whole on a page; the story runs on, or a long one would start on the
+    // second page, the first empty but for the name.
+    await until("Their family");
+    const whole = [...document.querySelectorAll(".life-story-card")];
+    expect(whole).not.toHaveLength(0);
+    expect(whole.map((card) => card.getAttribute("aria-label"))).not.toContain("Their story");
   });
 
   it("only reads, in a view-only copy", async () => {
@@ -389,6 +440,33 @@ describe("where they live, on the life story", () => {
     show(<StoryPage person={{ ...hassan, residence: home } as PersonDetail} story={NONE} />);
     await until("Lived in Kuantan");
     expect(document.body.textContent).not.toContain("Lives in");
+  });
+});
+
+describe("two alike in a life story's list", () => {
+  // Two of one hobby, saying or source had one key between them, and React kept the first of
+  // them on the page after both were taken out.
+  it("leaves the page once it's taken out", async () => {
+    answer({ hassan: NONE });
+    const said = (items: string[]): Biography => ({
+      ...NONE,
+      parts: { talents: items.map((item) => `- ${item}`).join("\n") },
+      sources: items,
+    });
+    let write: (story: Biography) => void = () => {};
+    function Page() {
+      const [story, setStory] = useState(said(["Whistling", "Fishing", "Whistling"]));
+      write = setStory;
+      return <StoryPage person={hassan} story={story} />;
+    }
+    show(<Page />);
+    await until("Whistling");
+    const listed = () =>
+      [...document.querySelectorAll("ul.list-disc li")].map((item) => item.textContent);
+    expect(listed()).toEqual([...Array(2)].flatMap(() => ["Whistling", "Fishing", "Whistling"]));
+
+    act(() => write(said(["Fishing"])));
+    expect(listed()).toEqual(["Fishing", "Fishing"]);
   });
 });
 
@@ -466,6 +544,84 @@ function type(box: HTMLTextAreaElement | null, text: string) {
   });
 }
 
+describe("closing the window on a story that's still being saved", () => {
+  const talent = () =>
+    document.querySelector<HTMLTextAreaElement>('[aria-label="Hidden talents: 1"]');
+
+  /** Opens an empty story on Write, with a talent typed and its save on the way, held there: each
+   *  save waits to be let through, or refused. */
+  async function savingHassan() {
+    answer({});
+    const engine = globalThis.fetch;
+    const held: ((refused?: Response) => void)[] = [];
+    vi.stubGlobal("fetch", async (input: Request) => {
+      if (input.method !== "PUT") return engine(input);
+      const refused = await new Promise<Response | undefined>((go) => held.push(go));
+      return refused ?? engine(input);
+    });
+    show(null);
+    act(() => openLifeStory("hassan"));
+    await until("The parts of their life");
+    act(() => button("Hidden talents")?.click());
+    act(() => button("Add one")?.click());
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      type(talent(), "Whistling");
+      await act(() => vi.advanceTimersByTimeAsync(2000));
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(held).toHaveLength(1);
+    return held;
+  }
+  const soon = () => act(() => new Promise((done) => setTimeout(done, 20)));
+
+  it("saves what was typed since that save began", async () => {
+    const held = await savingHassan();
+    type(talent(), "Whistling like a bulbul");
+    act(() => closeLifeStory());
+    held[0]?.();
+    await soon();
+    held[1]?.();
+    await soon();
+    expect(saved).toHaveLength(2);
+    expect(saved.at(-1)).toMatchObject({ parts: { talents: "- Whistling like a bulbul" } });
+  });
+
+  it("offers a copy of it when the file has changed elsewhere, till it's copied", async () => {
+    const raise = vi.spyOn(toast, "error").mockReturnValue(0);
+    const say = vi.spyOn(toast, "success").mockReturnValue(0);
+    const held = await savingHassan();
+    act(() => closeLifeStory());
+    held[0]?.(
+      Response.json(
+        { detail: { code: "changed_outside", message: "Changed elsewhere.", ...TOLD } },
+        { status: 409 },
+      ),
+    );
+    await soon();
+    expect(raise).toHaveBeenCalledOnce();
+
+    // Windows gives the clipboard to one program at a time: refused, the words are still offered.
+    const copy = vi.fn().mockRejectedValueOnce(new Error("busy")).mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText: copy } });
+    const again = () => {
+      const action = raise.mock.lastCall?.[1]?.action as unknown as { onClick: () => void };
+      action.onClick();
+    };
+    again();
+    await soon();
+    expect(raise).toHaveBeenCalledTimes(2);
+    expect(say).not.toHaveBeenCalled();
+    again();
+    await soon();
+    expect(say).toHaveBeenCalledWith("Copied: paste it somewhere safe.");
+    expect(copy).toHaveBeenLastCalledWith("## Hidden talents\n\n- Whistling");
+    raise.mockRestore();
+    say.mockRestore();
+  });
+});
+
 const captions = () =>
   [...document.querySelectorAll("#what-people-say ~ ul figcaption > span:first-child")].map(
     (each) => each.textContent,
@@ -531,6 +687,61 @@ describe("what people say about them", () => {
     await until("Add your words");
     expect(pressed("Write")).toBeUndefined();
     expect(button("Take out")).toBeUndefined();
+  });
+
+  // Someone's memories of them, perhaps an evening's writing, went at a press of Esc.
+  it("asks before words that aren't saved are left, whichever way", async () => {
+    answer({ hassan: { ...TOLD, said: [] } });
+    show(null);
+    act(() => openLifeStory("hassan"));
+    await until("What people say about Hassan bin Ismail");
+    const box = () =>
+      document.querySelector<HTMLTextAreaElement>(
+        '[aria-label="Your words about Hassan bin Ismail"]',
+      );
+    const asks = () => document.querySelector("[role=alertdialog]") !== null;
+    const esc = () =>
+      act(() => {
+        const key = { key: "Escape", bubbles: true, cancelable: true };
+        document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", key));
+      });
+    // Nothing typed, nothing asked.
+    act(() => button("Add your words")?.click());
+    act(() => button("Cancel")?.click());
+    expect(box()).toBeNull();
+    expect(asks()).toBe(false);
+
+    act(() => button("Add your words")?.click());
+    type(box(), "He taught me to fish.");
+    const relative = () =>
+      [...document.querySelectorAll("button")].find((each) =>
+        each.textContent?.endsWith("Aminah binti HassanDaughter"),
+      );
+    const ways: [string, () => void][] = [
+      ["Cancel", () => act(() => button("Cancel")?.click())],
+      ["a relative", () => act(() => relative()?.click())],
+      ["Write", () => act(() => windowButton("Write")?.click())],
+      ["the window's Close", () => act(() => button("Close")?.click())],
+      ["Esc", esc],
+    ];
+    for (const [way, leave] of ways) {
+      box()?.focus();
+      leave();
+      await until("Discard your changes?");
+      act(() => button("Keep editing")?.click());
+      expect(asks(), way).toBe(false);
+      expect(box()?.value, way).toBe("He taught me to fish.");
+    }
+    // Closing the app, or Restart to update, finds it too.
+    const closing = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(closing);
+    expect(closing.defaultPrevented).toBe(true);
+
+    act(() => relative()?.click());
+    await until("Discard your changes?");
+    act(() => button("Discard")?.click());
+    await until("Aminah binti Hassan: life story");
+    expect(saved).toEqual([]);
   });
 
   it("in a view-only copy, are only read", async () => {

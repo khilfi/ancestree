@@ -6,6 +6,7 @@ DATA_DIR/exports. Backups made there before BACKUP_DIR was set are still listed.
 
 import asyncio
 import hashlib
+import logging
 import re
 import shutil
 from datetime import date, datetime
@@ -21,7 +22,8 @@ from ancestree.domain.exports import (
     ExportFile,
     ExportFormat,
 )
-from ancestree.exchange.backup import create_backup, is_automatic, unused_path
+from ancestree.domain.plain import plainly
+from ancestree.exchange.backup import create_backup, is_automatic
 from ancestree.exchange.copies import CopyOptions, make_copy
 from ancestree.exchange.copy_app import CopyAppError, copy_app
 from ancestree.exchange.family import load_family
@@ -37,8 +39,10 @@ from ancestree.exchange.restore import (
 from ancestree.exchange.spreadsheet import ENCODING, write_people_csv
 from ancestree.services import elsewhere, keeping
 from ancestree.services.context import Context, NotFoundError, RuleError
-from ancestree.storage.files import atomic_write
+from ancestree.storage.files import atomic_write, moved, unused_path
 from ancestree.storage.system_bin import bin_name
+
+log = logging.getLogger("uvicorn.error")
 
 EXPORTS = "exports"
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,150}\.(zip|ged|csv|html)$")
@@ -53,7 +57,12 @@ def _folders(ctx: Context) -> list[Path]:
     return list(dict.fromkeys([ctx.backups, exports_dir(ctx)]))
 
 
-def _unreachable(ctx: Context, error: OSError) -> RuleError:
+def _not_kept(ctx: Context, error: OSError) -> RuleError:
+    """Why a backup couldn't be made or added: a full disk, or a photo in use, isn't its
+    folder being out of reach."""
+    if ctx.backups.is_dir():
+        log.error("A backup couldn't be kept", exc_info=error)
+        return RuleError("not_backed_up", f"The backup couldn't be kept: {plainly(error)}.")
     return RuleError(
         "backup_folder",
         f"The backup folder {ctx.backups} can't be reached ({error.strerror or error}). "
@@ -101,7 +110,7 @@ async def make_export(
                 ctx.driver, ctx.database, ctx.data_dir, folder or ctx.backups, ctx.family
             )
         except OSError as error:
-            raise _unreachable(ctx, error) from error
+            raise _not_kept(ctx, error) from error
         path = backup.path
         if folder is None:  # a backup: copied elsewhere too, if a place is chosen (0.4.0)
             await asyncio.to_thread(elsewhere.catch_up, ctx)
@@ -225,15 +234,15 @@ def _keep(ctx: Context, upload: BinaryIO, folder: Path, password: str | None = N
                 unlock(partial, opened, key_for(partial, password))
             except LockedError as error:
                 raise RuleError("not_unlocked", str(error)) from error
-            opened.replace(partial)
-        info = read_info(partial)  # refuses anything but a backup archive
+            moved(opened, partial)
+        info = read_info(partial, "That file")  # refuses anything but a backup archive
         ours(ctx, info)
         made_at = info.made_at
         name = folder / f"ancestree-backup-{made_at:%Y-%m-%dT%H-%M-%S}.zip"
         if name.exists() and _sha256(name) == _sha256(partial):
             return name  # already here: no second copy
         final = unused_path(name)
-        partial.replace(final)
+        moved(partial, final)
         return final
     finally:
         partial.unlink(missing_ok=True)
@@ -247,7 +256,7 @@ async def add_backup(ctx: Context, upload: BinaryIO, password: str | None = None
     try:
         path = await asyncio.to_thread(_keep, ctx, upload, ctx.backups, password)
     except OSError as error:
-        raise _unreachable(ctx, error) from error
+        raise _not_kept(ctx, error) from error
     return await asyncio.to_thread(_backup, path)
 
 

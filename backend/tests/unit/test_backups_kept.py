@@ -130,6 +130,17 @@ def test_one_that_cant_go_stays_and_says_why(ctx: Context) -> None:
     assert old in here(ctx.backups)  # never deleted for good
 
 
+def test_why_one_cant_go_is_in_plain_words(ctx: Context) -> None:
+    for days in (1, 2, 3, 120):
+        made(ctx.backups, days, ".zip")
+
+    def in_use(path: Path) -> None:
+        raise PermissionError(13, "The process cannot access the file", str(path))
+
+    done = keeping.tidy(ctx.backups, NOW, in_use)
+    assert done.why == "this computer didn't let AncesTree use a file it needs"
+
+
 def test_copies_in_another_place_are_kept_the_same_way(
     ctx: Context, tmp_path: Path, bin: StandIn
 ) -> None:

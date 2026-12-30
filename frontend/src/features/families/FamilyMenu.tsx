@@ -31,12 +31,15 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useAskFirst } from "@/features/person/useDiscardGuard";
 import { ago } from "@/lib/ago";
 import { showError } from "@/lib/notify";
 
 const PLACES: Record<DesktopFamily["role"], string> = {
   keeper: "You keep its family folder",
   member: "From its keeper's family folder",
+  waiting: "Waiting to be let in to its family folder",
+  removed: "Removed from its family folder: nothing new arrives",
   "": "On this computer only",
 };
 
@@ -44,7 +47,9 @@ const PLACES: Record<DesktopFamily["role"], string> = {
 export function familyPlace(family: DesktopFamily): string {
   if (family.example) return "The example family: made up, to look around in";
   const place = PLACES[family.role] ?? PLACES[""];
-  return family.role && family.in_step ? `${place} · in step ${ago(family.in_step)}` : place;
+  // A computer waiting or removed has its rounds go through too: that isn't being in step.
+  const takesPart = family.role === "keeper" || family.role === "member";
+  return takesPart && family.in_step ? `${place} · in step ${ago(family.in_step)}` : place;
 }
 
 /** While AncesTree starts again on another family: the shell shows its loading page soon. */
@@ -266,6 +271,7 @@ export function ExampleBar() {
 export function FamilyMenu() {
   const families = useFamilies().data;
   const another = useOpenAnother();
+  const asking = useAskFirst(); // a form on the page may have changes not saved yet
   const [adding, setAdding] = useState(false);
   if (!families) return null;
   const current = families.families.find((family) => family.open);
@@ -297,8 +303,9 @@ export function FamilyMenu() {
             <DropdownMenuItem
               key={family.id}
               disabled={family.open}
-              onSelect={() => another.choose(family)}
-              className="items-start"
+              onSelect={() => asking.first(() => another.choose(family))}
+              // The open one has nothing to choose, but is read: ticked, never greyed.
+              className="items-start data-disabled:opacity-100"
             >
               {family.open ? (
                 <CheckIcon className="mt-0.5" />
@@ -313,7 +320,7 @@ export function FamilyMenu() {
           ))}
           <DropdownMenuSeparator />
           {!families.single && (
-            <DropdownMenuItem onSelect={() => setAdding(true)}>
+            <DropdownMenuItem onSelect={() => asking.first(() => setAdding(true))}>
               <PlusIcon />
               Add a family…
             </DropdownMenuItem>
@@ -327,6 +334,7 @@ export function FamilyMenu() {
         </DropdownMenuContent>
       </DropdownMenu>
       <AddFamilyDialog open={adding} onClose={() => setAdding(false)} />
+      {asking.question}
       {another.opening && <Opening name={another.opening} />}
     </>
   );

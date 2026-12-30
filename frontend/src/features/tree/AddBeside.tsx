@@ -58,7 +58,7 @@ export function AddBeside({
         <AddRelativeDialog
           person={person}
           relation={adding}
-          onClose={() => setAdding(null)}
+          onClose={() => setAdding((now) => (now === adding ? null : now))}
           onOpenPerson={onOpen}
         />
       )}

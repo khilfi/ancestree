@@ -61,7 +61,7 @@ def test_one_projects_clients_share_its_number() -> None:
         ("[1, 2]", "isn't the file"),
         (json.dumps({"web": {"client_id": OURS, "client_secret": "s"}}), "web application"),
         (client_file(client_id="someone@example.com"), "no Desktop app client"),
-        (client_file(client_secret=""), "no secret"),
+        (client_file(client_secret=""), "make another client for a Desktop app"),
     ],
 )
 def test_a_file_that_isnt_a_desktop_apps_client_says_why(text: str, says: str) -> None:

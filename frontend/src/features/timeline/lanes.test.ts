@@ -231,6 +231,20 @@ describe("zooming", () => {
     expect(deep.end).toBeGreaterThan(1950);
   });
 
+  // From someone born in 1580, everyone is over 400 years, the most zooming out goes to: a
+  // press of − came closer, and lost sight of today.
+  it("never comes closer by zooming out, however far back a family goes", () => {
+    const old = span(
+      person("a", { born: date({ year: 1580 }), died: date({ year: 1640 }) }),
+      TODAY,
+    );
+    const everyone = fitAll(old ? [old] : [], TODAY);
+    const out = zoomAround(everyone, 1 / 1.6, (everyone.start + everyone.end) / 2);
+    expect(out.start).toBeCloseTo(everyone.start);
+    expect(out.end).toBeCloseTo(everyone.end);
+    expect(zoomAround({ start: 1700, end: 2050 }, 1 / 1.6, 1900).start).toBeCloseTo(1671.43); // 400
+  });
+
   it("fits everyone's lives, up to today", () => {
     const lanes = [
       span(person("a", { born: date({ year: 1901 }), died: date({ year: 1975 }) }), TODAY),

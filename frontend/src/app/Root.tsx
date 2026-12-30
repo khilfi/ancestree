@@ -7,8 +7,14 @@ import { useNotesPlace } from "@/lib/notesBeside";
 import { watchNotes } from "@/lib/notesBox";
 import { type CopyAbout, CopyProvider } from "./copy";
 
+// The engine is on this computer, and a copy answers itself, so reading and saving never wait for
+// the internet: left as it comes, everything asked and saved is held back, with nothing said, from
+// when the Wi-Fi drops until it's back. Once it's back, what's on screen is still read again.
 const queryClient = new QueryClient({
-  defaultOptions: { queries: { staleTime: 30_000, retry: 1 } },
+  defaultOptions: {
+    queries: { staleTime: 30_000, retry: 1, networkMode: "always", refetchOnReconnect: true },
+    mutations: { networkMode: "always" },
+  },
 });
 
 /** The notes in the corner, at the bottom right; while someone's panel is open beside a view, at

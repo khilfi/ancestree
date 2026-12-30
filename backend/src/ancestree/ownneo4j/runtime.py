@@ -3,22 +3,32 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
 import platform
+import secrets
 import shutil
 import sys
 import tarfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from ancestree.storage.files import moved
+
 NEO4J_VERSION = "2026.08.1"
 JAVA_RELEASE = "25.0.4+7"
 
 # What's being fetched, bytes so far, and bytes in all when the server says.
 Progress = Callable[[str, int, int | None], None]
+
+PLACE = "runtime-place"  # beside runtime/: where they are instead, if Java can't run there
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -62,6 +72,10 @@ class FetchError(Exception):
     """Neo4j or its Java couldn't be fetched or used."""
 
 
+class CutOffError(FetchError):
+    """The connection broke while one of them came."""
+
+
 def this_system() -> tuple[str, str]:
     """("windows", "x64"), ("mac", "aarch64"), ("linux", "x64") and so on."""
     name = {"win32": "windows", "darwin": "mac"}.get(sys.platform, "linux")
@@ -78,7 +92,9 @@ def sha256(path: Path) -> str:
 
 
 def fetch(download: Download, into: Path, progress: Progress) -> Path:
-    """Download once, keeping the file only if it matches its fingerprint."""
+    """Download once, keeping the file only if it matches its fingerprint. What came before the
+    connection broke is kept, and the next try carries on from there: together they're about
+    330 MB, which a poor connection would otherwise never finish."""
     if not download.url.startswith("https://"):
         raise FetchError(f"{download.name} isn't fetched over https")
     into.mkdir(parents=True, exist_ok=True)
@@ -86,27 +102,35 @@ def fetch(download: Download, into: Path, progress: Progress) -> Path:
     if target.is_file() and sha256(target) == download.sha256:
         return target
     partial = target.with_name(target.name + ".part")
-    digest = hashlib.sha256()
-    request = urllib.request.Request(download.url, headers={"User-Agent": "AncesTree"})  # noqa: S310 - https only
-    with (
-        urllib.request.urlopen(request, timeout=60) as response,  # noqa: S310 - https only
-        partial.open("wb") as out,
-    ):
-        total = int(response.headers.get("Content-Length") or 0) or None
-        done = 0
-        told = 0.0
-        while chunk := response.read(1 << 20):
-            out.write(chunk)
-            digest.update(chunk)
-            done += len(chunk)
-            if time.monotonic() - told > 0.25:  # a few times a second is enough to show
-                progress(download.name, done, total)
-                told = time.monotonic()
+    done = partial.stat().st_size if partial.is_file() else 0
+    headers = {"User-Agent": "AncesTree"} | ({"Range": f"bytes={done}-"} if done else {})
+    request = urllib.request.Request(download.url, headers=headers)  # noqa: S310 - https only
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310 - https only
+            if response.status != 206:
+                done = 0  # the whole file again: the server didn't carry on
+            coming = int(response.headers.get("Content-Length") or 0)
+            total = done + coming if coming else None
+            told = 0.0
+            with partial.open("ab" if done else "wb") as out:
+                while chunk := response.read(1 << 20):
+                    out.write(chunk)
+                    done += len(chunk)
+                    if time.monotonic() - told > 0.25:  # a few times a second is enough to show
+                        progress(download.name, done, total)
+                        told = time.monotonic()
+    except urllib.error.HTTPError as error:
+        # Nothing past what's here (416): all of it came, before it could be checked.
+        if error.code != 416:
+            raise
+        total = done
     progress(download.name, done, total)
-    if digest.hexdigest() != download.sha256:
+    if total and done < total:
+        raise CutOffError(f"{download.name} was cut off: the next try carries on from there")
+    if sha256(partial) != download.sha256:
         partial.unlink(missing_ok=True)
         raise FetchError(f"{download.name} didn't match its fingerprint, so it wasn't used")
-    partial.replace(target)
+    moved(partial, target)
     return target
 
 
@@ -129,9 +153,49 @@ def unpack(archive: Path, into: Path) -> Path:
         raise FetchError(f"{archive.name} doesn't hold one folder")
     shutil.rmtree(into, ignore_errors=True)
     into.parent.mkdir(parents=True, exist_ok=True)
-    tops[0].replace(into)
+    moved(tops[0], into)  # just unpacked: an antivirus may be looking through it
     shutil.rmtree(work, ignore_errors=True)
     return into
+
+
+def java_reads(path: Path) -> bool:
+    """Whether Java can be given this path: on Windows it reads its command line, and its own
+    files, in the letters of Windows' own language only."""
+    if sys.platform != "win32":
+        return True
+    try:
+        str(path).encode("mbcs")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def runtime_place(root: Path) -> Path:
+    """Where Neo4j and Java are unpacked: in AncesTree's own folder, `root`. Java can't run from
+    a folder it can't read the name of, though, such as that of a user named in Chinese or Jawi
+    where Windows is in English or Malay, not even by the folder's short name. There, a folder
+    in ProgramData, which this user alone (and the computer's administrators) can open or
+    change, named at random so nobody could make it first, and noted in `root`."""
+    usual = root / "neo4j" / "runtime"
+    if java_reads(usual):
+        return usual
+    note = root / "neo4j" / PLACE
+    try:
+        noted = Path(note.read_text(encoding="utf-8").strip())
+        if noted.is_absolute() and noted.is_dir():
+            return noted
+    except OSError, ValueError:
+        pass
+    place = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData")
+    place /= f"AncesTree-{secrets.token_hex(8)}"
+    try:
+        note.parent.mkdir(parents=True, exist_ok=True)
+        place.mkdir(mode=0o700)
+        note.write_text(str(place), encoding="utf-8")
+    except OSError as error:
+        log.warning("No folder could be made for Java outside %s: %s", root, error)
+        return usual
+    return place
 
 
 class Runtime:

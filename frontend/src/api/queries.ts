@@ -10,7 +10,9 @@ import { useCallback } from "react";
 import { exportAddress, importReportAddress, templateAddress } from "./addresses";
 import { api } from "./client";
 import { saveDownload } from "./downloads";
-import { reach, toApiError, unwrap } from "./errors";
+import { ApiError, reach, toApiError, unwrap, within } from "./errors";
+import { changedSince, LookAgainError } from "./lookAgain";
+import { useTold } from "./told";
 import type {
   Backup,
   BackupList,
@@ -21,6 +23,7 @@ import type {
   ExportRequest,
   FillIn,
   Graph,
+  ImportChange,
   ImportDone,
   ImportPreview,
   KindInput,
@@ -67,7 +70,7 @@ export const keys = {
 export function useHealth() {
   return useQuery({
     queryKey: keys.health,
-    queryFn: () => unwrap(api.GET("/api/health")),
+    queryFn: () => within(10, (signal) => unwrap(api.GET("/api/health", { signal }))),
     refetchInterval: 15_000,
   });
 }
@@ -166,10 +169,16 @@ export function useTreeSettings() {
  *  centre, coloured by branch, married-in families as fans. */
 export const TREE_DEFAULTS: TreeSettings = { centre: null, colours: "branch", married_in: "fans" };
 
+/** The tree's settings are saved whole, so what's chosen goes on them as they are now, read just
+ *  before: they may have changed since this page read them, in another window. One at a time. */
 export function useSaveTreeSettings() {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (body: TreeSettings) => unwrap(api.PUT("/api/settings", { body })),
+    scope: { id: "tree-settings" },
+    mutationFn: async (chosen: Partial<TreeSettings>) => {
+      const now = await unwrap(api.GET("/api/settings"));
+      return unwrap(api.PUT("/api/settings", { body: { ...now, ...chosen } }));
+    },
     onSuccess: (saved) => {
       client.setQueryData(keys.treeSettings, saved);
       // The centre decides the generations, which Family facts counts.
@@ -231,13 +240,15 @@ export function useHistory() {
 /** Undo or redo a step, if it's still the next one; then everything is read again. */
 export function useHistoryMove(direction: "undo" | "redo") {
   const client = useQueryClient();
-  return useMutation({
-    mutationFn: (step: string) =>
-      direction === "undo"
-        ? unwrap(api.POST("/api/history/undo", { params: { query: { step } } }))
-        : unwrap(api.POST("/api/history/redo", { params: { query: { step } } })),
-    onSettled: () => client.invalidateQueries(),
-  });
+  return useTold(
+    useMutation({
+      mutationFn: (step: string) =>
+        direction === "undo"
+          ? unwrap(api.POST("/api/history/undo", { params: { query: { step } } }))
+          : unwrap(api.POST("/api/history/redo", { params: { query: { step } } })),
+      onSettled: () => client.invalidateQueries(),
+    }),
+  );
 }
 
 /** Who changed someone, and when: the newest first, from their journal. Asked again
@@ -344,13 +355,23 @@ export function useKinshipLanguage(): KinshipLanguage {
   return useKinshipSettings().data?.language ?? "en";
 }
 
-/** Switch the kinship language or change the titles. The switch shows at once; the
- *  Relatives tab and the dictionary follow once it's saved. Not an Undo step. */
+/** Switch the kinship language or change the titles, the other as it is now, as for the tree's
+ *  settings: the family's titles may just have arrived from the keeper. The switch shows at
+ *  once; the Relatives tab and the dictionary follow once it's saved. Not an Undo step. */
 export function useSaveKinshipSettings() {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (body: KinshipSettings) => unwrap(api.PUT("/api/kinship/settings", { body })),
-    onMutate: (body) => client.setQueryData(keys.kinshipSettings, body),
+    scope: { id: "kinship-settings" },
+    mutationFn: async (chosen: Partial<KinshipSettings>) => {
+      const now = await unwrap(api.GET("/api/kinship/settings"));
+      return unwrap(api.PUT("/api/kinship/settings", { body: { ...now, ...chosen } }));
+    },
+    onMutate: (chosen) => {
+      client.setQueryData<KinshipSettings>(
+        keys.kinshipSettings,
+        (shown) => shown && { ...shown, ...chosen },
+      );
+    },
     onSuccess: (saved) => {
       client.setQueryData(keys.kinshipSettings, saved);
       return Promise.all(
@@ -422,23 +443,28 @@ function useRefreshFamily() {
         keys.dictionary, // the kinds' words are in it
         keys.facts,
         keys.map, // where people live and were born
+        ["biography"], // two made one copies a story, and its Undo takes it back
       ].map((queryKey) => client.invalidateQueries({ queryKey })),
     );
 }
 
 function useFamilyMutation<Input, Output>(run: (input: Input) => Promise<Output>) {
   const refresh = useRefreshFamily();
-  return useMutation({ mutationFn: run, onSuccess: () => refresh() });
+  return useTold(useMutation({ mutationFn: run, onSuccess: () => refresh() }));
 }
 
 export function useCreatePerson() {
   return useFamilyMutation((body: PersonInput) => unwrap(api.POST("/api/persons", { body })));
 }
 
+/** Someone's details saved whole, so from what they are now, read just before: they may have
+ *  changed since the form opened, by a relative's change coming in, or in another window. */
 export function useUpdatePerson(id: string) {
-  return useFamilyMutation((body: PersonInput) =>
-    unwrap(api.PUT("/api/persons/{person_id}", { params: { path: { person_id: id } }, body })),
-  );
+  const params = { path: { person_id: id } };
+  return useFamilyMutation(async (changed: (now: PersonDetail) => PersonInput) => {
+    const now = await unwrap(api.GET("/api/persons/{person_id}", { params }));
+    return unwrap(api.PUT("/api/persons/{person_id}", { params, body: changed(now) }));
+  });
 }
 
 /** A quick fix from What's missing: only the fields given change. */
@@ -497,14 +523,29 @@ export function useLink() {
   );
 }
 
+/** A change to a link. Gone already, taken out in another window, say, it's still shown here: the
+ *  family is read again then too, rather than the link staying, to be refused each time. */
+function useLinkMutation<Input, Output>(run: (input: Input) => Promise<Output>) {
+  const refresh = useRefreshFamily();
+  return useTold(
+    useMutation({
+      mutationFn: run,
+      onSuccess: () => refresh(),
+      onError: async (error) => {
+        if (error instanceof ApiError && error.status === 404) await refresh();
+      },
+    }),
+  );
+}
+
 export function useUpdateLink() {
-  return useFamilyMutation(({ id, body }: { id: string; body: RelationshipUpdate }) =>
+  return useLinkMutation(({ id, body }: { id: string; body: RelationshipUpdate }) =>
     unwrap(api.PATCH("/api/relationships/{link_id}", { params: { path: { link_id: id } }, body })),
   );
 }
 
 export function useUnlink() {
-  return useFamilyMutation((id: string) =>
+  return useLinkMutation((id: string) =>
     unwrap(api.DELETE("/api/relationships/{link_id}", { params: { path: { link_id: id } } })),
   );
 }
@@ -674,28 +715,30 @@ export function addPicture(id: string, file: File): Promise<PictureAdded> {
  *  edit also whom it's for and what they may do. */
 export function useMakeExport() {
   const client = useQueryClient();
-  return useMutation({
-    mutationFn: (request: ExportFormat | ExportRequest) =>
-      unwrap(
-        api.POST("/api/exports", {
-          body:
-            typeof request === "string"
-              ? {
-                  format: request,
-                  title: "",
-                  hide_living: false,
-                  archive: true,
-                  addresses: false,
-                }
-              : request,
-        }),
-      ),
-    // Even when it fails: the backup folder's disk may have gone, and the list says so.
-    onSettled: (_, __, request) =>
-      (typeof request === "string" ? request : request.format) === "archive"
-        ? client.invalidateQueries({ queryKey: keys.backups })
-        : undefined,
-  });
+  return useTold(
+    useMutation({
+      mutationFn: (request: ExportFormat | ExportRequest) =>
+        unwrap(
+          api.POST("/api/exports", {
+            body:
+              typeof request === "string"
+                ? {
+                    format: request,
+                    title: "",
+                    hide_living: false,
+                    archive: true,
+                    addresses: false,
+                  }
+                : request,
+          }),
+        ),
+      // Even when it fails: the backup folder's disk may have gone, and the list says so.
+      onSettled: (_, __, request) =>
+        (typeof request === "string" ? request : request.format) === "archive"
+          ? client.invalidateQueries({ queryKey: keys.backups })
+          : undefined,
+    }),
+  );
 }
 
 /** Save a file the backend makes: the browser downloads it under its own name. */
@@ -705,31 +748,39 @@ export function downloadExport(name: string, then?: string): Promise<boolean> {
   return saveDownload({ what: "export", name }, exportAddress(name), name, then);
 }
 
-export function useBackups() {
-  return useQuery({ queryKey: keys.backups, queryFn: () => unwrap(api.GET("/api/backups")) });
+export function useBackups(enabled = true) {
+  return useQuery({
+    queryKey: keys.backups,
+    queryFn: () => unwrap(api.GET("/api/backups")),
+    enabled,
+  });
 }
 
 /** A backup archive from elsewhere, kept with the others so it can be restored. One locked
  *  with a password, as copies kept elsewhere can be (0.4.0), is opened with `password`. */
 export function useAddBackup() {
   const client = useQueryClient();
-  return useMutation({
-    mutationFn: ({ file, password }: { file: File; password?: string }) => {
-      const form = new FormData();
-      form.append("file", file);
-      if (password) form.append("password", password);
-      return sendForm<Backup>("/api/backups", "POST", form);
-    },
-    onSettled: () => client.invalidateQueries({ queryKey: keys.backups }),
-  });
+  return useTold(
+    useMutation({
+      mutationFn: ({ file, password }: { file: File; password?: string }) => {
+        const form = new FormData();
+        form.append("file", file);
+        if (password) form.append("password", password);
+        return sendForm<Backup>("/api/backups", "POST", form);
+      },
+      onSettled: () => client.invalidateQueries({ queryKey: keys.backups }),
+    }),
+  );
 }
 
 /** A backup read whole, every file against its checksum, restoring nothing (0.4.0). */
 export function useCheckBackup() {
-  return useMutation({
-    mutationFn: (name: string) =>
-      unwrap(api.POST("/api/backups/{name}/check", { params: { path: { name } } })),
-  });
+  return useTold(
+    useMutation({
+      mutationFn: (name: string) =>
+        unwrap(api.POST("/api/backups/{name}/check", { params: { path: { name } } })),
+    }),
+  );
 }
 
 /** Places on this computer that suit copies of the backups (0.4.0). */
@@ -744,10 +795,12 @@ export function usePlacesForCopies(enabled: boolean) {
 
 function useBackupsChange<T>(send: (input: T) => Promise<BackupList>) {
   const client = useQueryClient();
-  return useMutation({
-    mutationFn: send,
-    onSuccess: (list) => client.setQueryData(keys.backups, list),
-  });
+  return useTold(
+    useMutation({
+      mutationFn: send,
+      onSuccess: (list) => client.setQueryData(keys.backups, list),
+    }),
+  );
 }
 
 /** Copies of every backup in a second place from now on, locked with a password if one is
@@ -766,11 +819,13 @@ export const useStopCopying = () =>
 /** Replace everything with a backup. Afterwards, everything on screen is read again. */
 export function useRestoreBackup() {
   const client = useQueryClient();
-  return useMutation({
-    mutationFn: (name: string) =>
-      unwrap(api.POST("/api/backups/{name}/restore", { params: { path: { name } } })),
-    onSuccess: () => client.invalidateQueries(),
-  });
+  return useTold(
+    useMutation({
+      mutationFn: (name: string) =>
+        unwrap(api.POST("/api/backups/{name}/restore", { params: { path: { name } } })),
+      onSuccess: () => client.invalidateQueries(),
+    }),
+  );
 }
 
 export function useCreateKind() {
@@ -812,6 +867,9 @@ function importForm(file: File, answers: Record<string, string>): FormData {
   return form;
 }
 
+const previewed = (file: File, answers: Record<string, string>) =>
+  sendForm<ImportPreview>("/api/imports/preview", "POST", importForm(file, answers));
+
 export function useImports() {
   return useQuery({ queryKey: keys.imports, queryFn: () => unwrap(api.GET("/api/imports")) });
 }
@@ -825,8 +883,7 @@ export function useImportPreview(
 ) {
   return useQuery({
     queryKey: ["import-preview", token, answers],
-    queryFn: () =>
-      sendForm<ImportPreview>("/api/imports/preview", "POST", importForm(file as File, answers)),
+    queryFn: () => previewed(file as File, answers),
     enabled: file !== null,
     placeholderData: keepPreviousData, // answering a question keeps the preview on screen
     staleTime: Number.POSITIVE_INFINITY,
@@ -836,42 +893,58 @@ export function useImportPreview(
 }
 
 /** Import for real what's ticked: a backup first, then one Undo step. Everything that
- *  shows people is read again, and the backups too. */
+ *  shows people is read again, and the backups too. The file is compared with the tree once more
+ *  first, as it may have changed since the changes were `shown`. */
 export function useRunImport() {
   const refresh = useRefreshFamily();
   const client = useQueryClient();
-  return useMutation({
-    mutationFn: ({
-      file,
-      answers,
-      chosen,
-    }: {
-      file: File;
-      answers: Record<string, string>;
-      chosen: string[];
-    }) => {
-      const form = importForm(file, answers);
-      form.append("chosen", JSON.stringify(chosen));
-      return sendForm<ImportDone>("/api/imports", "POST", form);
-    },
-    onSuccess: () => refresh(),
-    onSettled: () =>
-      Promise.all(
-        [keys.imports, keys.backups].map((queryKey) => client.invalidateQueries({ queryKey })),
-      ),
-  });
+  return useTold(
+    useMutation({
+      mutationFn: async ({
+        file,
+        answers,
+        shown,
+        chosen,
+      }: {
+        file: File;
+        answers: Record<string, string>;
+        shown: ImportChange[];
+        chosen: string[];
+      }) => {
+        const now = await previewed(file, answers);
+        const since = changedSince(shown, now.changes ?? [], chosen);
+        if (since.length > 0) throw new LookAgainError(since);
+        const form = importForm(file, answers);
+        form.append("chosen", JSON.stringify(chosen));
+        return sendForm<ImportDone>("/api/imports", "POST", form);
+      },
+      onSuccess: () => refresh(),
+      onError: (error) =>
+        error instanceof LookAgainError
+          ? client.invalidateQueries({ queryKey: ["import-preview"] })
+          : undefined,
+      onSettled: () =>
+        Promise.all(
+          [keys.imports, keys.backups].map((queryKey) => client.invalidateQueries({ queryKey })),
+        ),
+    }),
+  );
 }
 
 /** Undo an import: everyone it added to the Trash, and what it changed or removed put back. */
 export function useTakeBack() {
   const refresh = useRefreshFamily();
   const client = useQueryClient();
-  return useMutation({
-    mutationFn: (id: string) =>
-      unwrap(
-        api.POST("/api/imports/{import_id}/take-back", { params: { path: { import_id: id } } }),
-      ),
-    onSuccess: () => refresh(),
-    onSettled: () => client.invalidateQueries({ queryKey: keys.imports }),
-  });
+  return useTold(
+    useMutation({
+      mutationFn: (id: string) =>
+        unwrap(
+          api.POST("/api/imports/{import_id}/take-back", { params: { path: { import_id: id } } }),
+        ),
+      onSettled: () => {
+        void client.invalidateQueries({ queryKey: keys.imports });
+        return refresh(); // stopped on its way too: part of it is done
+      },
+    }),
+  );
 }

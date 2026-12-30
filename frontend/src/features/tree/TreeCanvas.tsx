@@ -104,6 +104,14 @@ function reachable(nodes: PersonFlowNode[]): PersonFlowNode[] {
   }));
 }
 
+/** Which lines a card is about. */
+const linesIn = (pick: EdgePick): string =>
+  pick.type === "child"
+    ? pick.links.map((link) => link.id).join(" ")
+    : pick.type === "spouse"
+      ? pick.link.id
+      : `${pick.a} ${pick.b}`;
+
 type Pending =
   | { kind: "link"; source: GraphPerson; target: GraphPerson; at: Point }
   | { kind: "edit"; pick: EdgePick; at: Point }
@@ -467,6 +475,8 @@ export function TreeCanvas({
   // Esc closes what's on top: an open card, or finding a relationship, whichever opened
   // last, once a menu or a dialog over them has closed. It works even from a card's search box.
   useEscape(() => setPending(null), pending !== null);
+  // Closed by its own answer, which may come once another's open: only itself.
+  const closeCard = () => setPending((now) => (now === pending ? null : now));
   useEscape(() => onStopRelating?.(), Boolean(relating));
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -767,29 +777,32 @@ export function TreeCanvas({
           </ReactFlow>
           {pending?.kind === "link" && (
             <LinkPicker
+              key={`${pending.source.id} ${pending.target.id}`} // each pair is asked afresh
               source={pending.source}
               target={pending.target}
               at={pending.at}
               bounds={bounds}
-              onClose={() => setPending(null)}
+              onClose={closeCard}
             />
           )}
           {pending?.kind === "edit" && (
             <LinkEditor
+              key={linesIn(pending.pick)}
               pick={pending.pick}
               people={people}
               at={pending.at}
               bounds={bounds}
-              onClose={() => setPending(null)}
+              onClose={closeCard}
             />
           )}
           {pending?.kind === "unknown" && (
             <UnknownParentCard
+              key={pending.id}
               id={pending.id}
               kids={unknownChildren(pending.id)}
               at={pending.at}
               bounds={bounds}
-              onClose={() => setPending(null)}
+              onClose={closeCard}
             />
           )}
         </TreeActionsContext.Provider>

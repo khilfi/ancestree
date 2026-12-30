@@ -2,7 +2,7 @@ import asyncio
 
 from fastapi import APIRouter
 
-from ancestree.api.deps import Ctx
+from ancestree.api.deps import Ctx, Hist
 from ancestree.domain.facts import FamilyFacts
 from ancestree.domain.graph import MeSettings
 from ancestree.repo import people as people_repo
@@ -28,14 +28,17 @@ async def get_me(ctx: Ctx) -> MeSettings:
 
 
 @router.put("/me")
-async def set_me(ctx: Ctx, body: MeSettings) -> MeSettings:
+async def set_me(ctx: Ctx, history: Hist, body: MeSettings) -> MeSettings:
     """Choose which person you are, or none to forget. Not an Undo step: it isn't a change to
     the tree, like the kinship language."""
-    if body.person is not None:
-        person = await read(ctx, lambda tx: people_repo.fetch_person(tx, str(body.person)))
-        if person is None:
-            raise NotFoundError("That person isn't in the tree.")
-        if person.get("placeholder"):
-            raise RuleError("not_a_person", "An unknown parent can't be you. Fill them in first.")
-    await asyncio.to_thread(write_me, ctx.data_dir, body)
+    async with history.lock:  # never while a restore, or the family arriving, puts settings back
+        if body.person is not None:
+            person = await read(ctx, lambda tx: people_repo.fetch_person(tx, str(body.person)))
+            if person is None:
+                raise NotFoundError("That person isn't in the tree.")
+            if person.get("placeholder"):
+                raise RuleError(
+                    "not_a_person", "An unknown parent can't be you. Fill them in first."
+                )
+        await asyncio.to_thread(write_me, ctx.data_dir, body)
     return body

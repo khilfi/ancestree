@@ -90,12 +90,7 @@ def relate(
         # adopted you. Only relations with a name, either way round: a granddaughter
         # who married your grandson is your granddaughter-in-law, and you are her husband's
         # grandfather. Chains with no name either way would just be noise.
-        hidden = [
-            route
-            for route in _routes(a, b, lambda x, y: short_routes(family, x, y, SHORT_ROUTE))
-            if _named(family, a, route)
-        ]
-        hidden.sort(key=lambda route: (len(route), _marriage_ends(route), *_stable(family, route)))
+        hidden = _named_routes(family, a, b)
         found += [_route_relation(family, a, route, english, books) for route in hidden]
     elif routes := _routes(a, b, lambda x, y: shortest_routes(family, x, y)):
         scored = [(_route_score(family, a, route), route) for route in routes]
@@ -105,7 +100,10 @@ def relate(
             (route for score, route in scored if score == best),
             key=lambda route: (_marriage_ends(route), *_stable(family, route)),
         )
-        found += [_route_relation(family, a, route, english, books) for route in tied]
+        # And what a shorter link hides: an adopted daughter who married their son is their
+        # daughter-in-law too.
+        hidden = [r for r in _named_routes(family, a, b) if len(r) > len(tied[0])]
+        found += [_route_relation(family, a, route, english, books) for route in tied + hidden]
     unique: dict[tuple[str, str], Relation] = {}
     for relation in found:
         # Both ways round: two lines down from the same great-grandfather say "great-grandson"
@@ -121,6 +119,18 @@ def _routes(a: str, b: str, find: Callable[[str, str], list[list[Step]]]) -> lis
     if a < b:
         return find(a, b)
     return [_reversed(b, route) for route in find(b, a)]
+
+
+def _named_routes(family: Family, a: str, b: str) -> list[list[Step]]:
+    """The short routes from A to B that are relations with a name, shortest first."""
+    named = [
+        route
+        for route in _routes(a, b, lambda x, y: short_routes(family, x, y, SHORT_ROUTE))
+        if _named(family, a, route)
+    ]
+    return sorted(
+        named, key=lambda route: (len(route), _marriage_ends(route), *_stable(family, route))
+    )
 
 
 def _named(family: Family, a: str, route: list[Step]) -> bool:

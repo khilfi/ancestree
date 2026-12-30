@@ -190,14 +190,14 @@ async def get_avatar(
 ) -> FileResponse:
     if size not in AVATAR_SIZES:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail="size must be 128 or 512")
-    path = photos.photo_path(ctx, person_id, f"avatar-{size}.webp")
+    path = await photos.shown(ctx, person_id, f"avatar-{size}.webp")
     return FileResponse(path, media_type="image/webp", headers=_cache(v))
 
 
 @router.get("/{person_id}/photo/display", response_class=FileResponse)
 async def get_display_photo(ctx: Ctx, person_id: UUID, v: int | None = None) -> FileResponse:
     """The whole photo, upright, for choosing a new crop."""
-    path = photos.photo_path(ctx, person_id, "display.webp")
+    path = await photos.shown(ctx, person_id, "display.webp")
     return FileResponse(path, media_type="image/webp", headers=_cache(v))
 
 

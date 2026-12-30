@@ -1,9 +1,9 @@
 """Reading a spreadsheet saved as CSV, however Excel saved it.
 
 Excel's "CSV UTF-8" starts with a byte-order mark; its plain "CSV" uses the Windows code
-page; "Unicode Text" is UTF-16. Commas separate the cells, or semicolons where Excel's
-settings use a decimal comma, or tabs. Rows are numbered as Excel numbers them, the column
-names being row 1, so "row 7" in a report is row 7 on screen.
+page, and on a Mac the Mac's own; "Unicode Text" is UTF-16. Commas separate the cells, or
+semicolons where Excel's settings use a decimal comma, or tabs. Rows are numbered as Excel
+numbers them, the column names being row 1, so "row 7" in a report is row 7 on screen.
 """
 
 import csv
@@ -52,6 +52,8 @@ def _decode(data: bytes) -> str:
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
+        if b"\n" not in data:  # Excel on a Mac's "CSV (Macintosh)": its own letters and lines
+            return data.decode("mac_roman")
         # Excel's plain "CSV" on Windows. Five bytes have no character in cp1252; Latin-1
         # reads anything, so the file is never refused for its encoding alone.
         try:
@@ -82,15 +84,41 @@ def _key(name: str) -> str:
 _KNOWN = {_key(column): column for column in (*READ, *PASSED_OVER)}
 
 
+# How a workbook's file begins: .xlsx, which is a zip, and the .xls before it.
+WORKBOOK = (b"PK\x03\x04", b"\xd0\xcf\x11\xe0")
+
+
 def read_sheet(data: bytes) -> Sheet:
+    if data.startswith(WORKBOOK):
+        raise SheetError(
+            "This is a workbook, not a CSV file. Open it in Excel, choose File → Save As, then "
+            "“CSV UTF-8” as its type, and choose the new file here. In Google Sheets it's File → "
+            "Download → Comma-separated values; in Numbers, File → Export To → CSV."
+        )
     if len(data) > MAX_BYTES:
         raise SheetError("The file is bigger than 5 MB, too big for a spreadsheet of people.")
-    text = _decode(data).replace("\x00", "")
-    if not text.strip():
-        raise SheetError("The file is empty.")
-    records = list(csv.reader(io.StringIO(text, newline=""), delimiter=_delimiter(text)))
+    try:
+        text = _decode(data).replace("\x00", "")
+        if not text.strip():
+            raise SheetError("The file is empty.")
+        records = list(csv.reader(io.StringIO(text, newline=""), delimiter=_delimiter(text)))
+    except UnicodeDecodeError as error:
+        raise SheetError(
+            "The file can't be read: it's cut short, or damaged. Save it again as CSV."
+        ) from error
+    except csv.Error as error:  # a cell of more than 128 KB, as a quote never closed makes
+        raise SheetError(
+            "The file can't be read: one cell is longer than any can be. Look for a quote mark "
+            '(") with no other to close it.'
+        ) from error
 
-    header_at = next((i for i, record in enumerate(records) if any(c.strip() for c in record)), 0)
+    # The first line with anything in it; or, where Numbers puts the table's name first, or
+    # Excel "sep=;", the one after.
+    lines = [i for i, record in enumerate(records) if any(c.strip() for c in record)][:3]
+    header_at = next(
+        (i for i in lines if any(_key(name) == "full name" for name in records[i])),
+        lines[0] if lines else 0,
+    )
     positions: dict[str, int] = {}
     not_read: list[str] = []
     for position, name in enumerate(records[header_at]):

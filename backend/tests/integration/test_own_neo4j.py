@@ -13,14 +13,16 @@ import shlex
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 from neo4j import GraphDatabase
+from neo4j.exceptions import AuthError
 
 from ancestree.ownneo4j.runtime import Runtime
-from ancestree.ownneo4j.server import OwnNeo4j
+from ancestree.ownneo4j.server import OwnNeo4j, StoppedError
 
 pytestmark = pytest.mark.integration
 
@@ -118,6 +120,54 @@ def test_the_server_starts_as_neo4js_launcher_would_start_it(
     assert sorted(heap_bytes(p) for p in theirs if p.startswith(heap)) == sorted(
         heap_bytes(p) for p in ours if p.startswith(heap)
     )
+
+
+def test_a_family_whose_password_was_lost_still_opens(runtime: Runtime, tmp_path: Path) -> None:
+    """Its file gone or damaged, Neo4j refused every start for 3 minutes, and then AncesTree
+    stopped: the family was there, and could never be opened."""
+    own = OwnNeo4j(tmp_path / "neo4j", runtime, HELPER)
+    own.configure(free_port())
+    own.start()
+    try:
+        own.wait_ready()
+        with GraphDatabase.driver(own.uri, auth=("neo4j", own.password())) as driver:
+            driver.execute_query("CREATE (:Person {name: 'Hassan bin Ismail'})")
+    finally:
+        own.stop()
+    first = own.password()
+    (own.root / "password").write_bytes(bytes(48))  # as a power cut can leave it
+
+    again = OwnNeo4j(tmp_path / "neo4j", runtime, HELPER)
+    # Asked to stop meanwhile, it stops, locked again, and the next start does it all.
+    stopping = threading.Event()
+    stopping.set()
+    with pytest.raises(StoppedError):
+        again.configure(free_port(), stopping=stopping)
+    assert again.process is not None
+    assert again.process.poll() is not None
+    assert "auth_enabled=false" not in settings_kept(again)
+    again.configure(free_port())
+    assert again.password() != first
+    assert "auth_enabled=false" not in settings_kept(again)
+    again.start()
+    try:
+        again.wait_ready(timeout=60)
+        with GraphDatabase.driver(again.uri, auth=("neo4j", again.password())) as driver:
+            found, _, _ = driver.execute_query("MATCH (p:Person) RETURN p.name AS name")
+            assert [row["name"] for row in found] == ["Hassan bin Ismail"]
+        with (
+            GraphDatabase.driver(again.uri, auth=("neo4j", first)) as driver,
+            pytest.raises(AuthError),
+        ):
+            driver.verify_connectivity()
+    finally:
+        again.stop()
+
+
+def settings_kept(own: OwnNeo4j) -> str:
+    """Neo4j's settings in force: what it ships commented out left out."""
+    lines = (own.conf_dir / "neo4j.conf").read_text(encoding="utf-8").splitlines()
+    return "\n".join(line for line in lines if not line.startswith("#"))
 
 
 def test_it_listens_on_this_computer_alone_reports_nothing_and_stops_cleanly(

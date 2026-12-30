@@ -35,6 +35,8 @@ afterEach(() => {
 });
 
 let asked: string[] = [];
+let router: ReturnType<typeof createMemoryRouter>;
+let client: QueryClient;
 
 // The desktop app's engine, for a new install: its update state, and its families (0.4.0).
 const FIRST = { id: "aaaaaaaaaaaaaaaa", name: "My family", open: true, role: "", in_step: null };
@@ -62,11 +64,11 @@ function show(status: object, desktop = false) {
     }
     return new Response("{}", { status: 404 });
   });
-  const router = createMemoryRouter([{ path: "/", element: <FamilyFolderBar /> }]);
+  router = createMemoryRouter([{ path: "*", element: <FamilyFolderBar /> }]);
   const host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   act(() =>
     root?.render(
       <QueryClientProvider client={client}>
@@ -78,6 +80,35 @@ function show(status: object, desktop = false) {
 
 const sendNow = () =>
   [...document.querySelectorAll("button")].some((each) => each.textContent === "Send now");
+
+describe("the family changed by itself", () => {
+  it("is read again on the keeper's screen when a trusted computer's changes come in", async () => {
+    const status = { setup: "keeper", role: "keeper", family: "Keluarga Contoh" };
+    const now: Record<string, unknown> = { ...status, came_in: null };
+    show(now);
+    const settle = () => act(async () => new Promise((done) => setTimeout(done, 30)));
+    await settle();
+    const graphs = () => asked.filter((each) => each === "GET /api/graph").length;
+    expect(graphs()).toBe(1);
+    now.came_in = "2026-12-01T09:00:00+00:00";
+    await act(async () => client.invalidateQueries({ queryKey: ["family-folder"] })); // asked again
+    await settle();
+    expect(graphs()).toBe(2);
+  });
+});
+
+describe("the keeper's word at the top", () => {
+  it("on their new computer, says the family is still coming back, and to change nothing", async () => {
+    const keeper = { setup: "keeper", role: "keeper", family: "Keluarga Contoh" };
+    show({ ...keeper, coming_back: true });
+    await until("The family is on its way back here, from its family folder. Change nothing");
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    show({ ...keeper, coming_back: false });
+    await act(async () => new Promise((done) => setTimeout(done, 30)));
+    expect(document.querySelector('[role="status"]')).toBeNull();
+  });
+});
 
 describe("a relative's word at the top", () => {
   it("on a viewer's computer, says its words go to the keeper, and sends them now", async () => {
@@ -98,6 +129,42 @@ describe("a relative's word at the top", () => {
     expect(sendNow()).toBe(true);
   });
 
+  it("on a computer removed from the family, says so, not that the family arrives", async () => {
+    show({ setup: "member", role: "removed", family: "Keluarga Contoh", pending: 0 });
+    await until("This computer was removed from Keluarga Contoh: nothing new reaches it");
+    expect(document.body.textContent).not.toContain("arrives here");
+  });
+
+  it("on one whose part can't be opened, says it isn't in step, not that the family arrives", async () => {
+    show({ setup: "member", role: null, family: "Keluarga Contoh", broken: true, problem: "Why." });
+    await until(
+      "Keluarga Contoh isn't keeping in step on this computer, and can't be changed here.",
+    );
+    expect(document.body.textContent).not.toContain("arrives here");
+  });
+
+  it.each([
+    ["its family folder is gone", { lost: true, trouble: "lost" }],
+    ["the family's record went on without it", { trouble: "behind" }],
+  ])("where %s, says nothing new reaches it, not that the family arrives", async (_, why) => {
+    show({ setup: "member", role: "contributor", family: "Keluarga Contoh", pending: 0, ...why });
+    await until(
+      "Nothing new reaches Keluarga Contoh on this computer. To see why, and what to do:",
+    );
+    expect(document.body.textContent).not.toContain("arrives here");
+    expect(document.body.textContent).not.toContain("What you change goes");
+  });
+
+  it("on a trusted one, says what it changes comes in by itself", async () => {
+    show({ setup: "member", role: "trusted", family: "Keluarga Contoh", pending: 0 });
+    await until("What you change goes to them, and comes in by itself.");
+  });
+
+  it("before the family has first arrived, says it's on its way, and when it can change", async () => {
+    show({ setup: "member", role: "contributor", family: "", pending: 0, received: null });
+    await until("The family is on its way here, from its keeper. It can be changed here once it");
+  });
+
   it("on a new install, offers to look around the example family first", async () => {
     show({}, true);
     await until("Look around first");
@@ -108,5 +175,14 @@ describe("a relative's word at the top", () => {
     await until("Opening Keluarga Contoh…");
     expect(asked).toContain("POST /api/desktop/families/example");
     expect(asked).toContain(`POST /api/desktop/families/${EXAMPLE.id}/open`);
+  });
+
+  it("on a new install, isn't over the page it leads to, joining or starting one", async () => {
+    show({}, true);
+    await until("Welcome to AncesTree");
+    await act(async () => router.navigate("/settings/family#family-folder"));
+    expect(document.body.textContent).not.toContain("Welcome to AncesTree");
+    await act(async () => router.navigate("/tree")); // not answered yet: back elsewhere
+    expect(document.body.textContent).toContain("Welcome to AncesTree");
   });
 });

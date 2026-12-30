@@ -13,7 +13,12 @@ from pathlib import Path
 from uuid import UUID
 
 from ancestree.domain.biography import lines_ended
-from ancestree.storage.files import atomic_write, person_dir
+from ancestree.storage.files import (
+    atomic_write,
+    bytes_when_free,
+    person_dir,
+    taken_away,
+)
 
 BIOGRAPHY = "biography.md"
 MEDIA = "media"
@@ -27,8 +32,30 @@ def read_story(data_dir: Path, person_id: UUID | str) -> str | None:
     path = person_dir(data_dir, person_id) / BIOGRAPHY
     if not path.is_file():
         return None
-    # utf-8-sig: Notepad may have added a byte-order mark.
-    return lines_ended(path.read_text(encoding="utf-8-sig"))
+    return lines_ended(story_text(bytes_when_free(path)))
+
+
+def story_text(data: bytes) -> str:
+    """A story as the program that saved it wrote it: UTF-8, maybe with Notepad's byte-order
+    mark; or UTF-16 or Windows' own encoding, as older ones write. Never refused: one that
+    can't be read would stop the whole family's exports."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
+def in_utf8(data: bytes) -> bytes:
+    """A story's file for the family's other computers: as it is, or as UTF-8 if it was saved as
+    anything else. An earlier version reads no other, and one such story there stopped everything
+    that computer had to send."""
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return story_text(data).encode("utf-8")
+    return data
 
 
 def with_stories(data_dir: Path, ids: Iterable[str]) -> set[str]:
@@ -47,7 +74,7 @@ def write_story(data_dir: Path, person_id: UUID | str, text: str) -> None:
     if text.strip():
         atomic_write(path, lines_ended(text).encode("utf-8"))
     else:
-        path.unlink(missing_ok=True)
+        taken_away(path)
 
 
 def store_picture(data_dir: Path, person_id: UUID | str, webp: bytes) -> str:

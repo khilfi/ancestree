@@ -1,10 +1,10 @@
 import { zodResolver } from "@hookform/resolvers/zod";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { Controller, type UseFormRegister, useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { ApiError } from "@/api/errors";
 import { useCreateKind, useUpdateKind } from "@/api/queries";
-import type { KindView, KindWords } from "@/api/types";
+import type { KindUpdate, KindView, KindWords } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -85,6 +85,19 @@ function wordsToSend(values: KindValues): Partial<Record<LanguageCode, KindWords
     if (words.label && words.parent_label.neutral && words.child_label.neutral) sent[code] = words;
   }
   return sent;
+}
+
+/** What the form changed of a kind, and nothing else: the rest may have changed since it opened,
+ *  in another window or with the family arriving. */
+function changedOf(values: KindValues, opened: KindValues): KindUpdate {
+  const before = { ...opened, words: wordsToSend(opened) };
+  const now = { ...values, words: wordsToSend(values) };
+  return Object.fromEntries(
+    Object.entries(now).filter(
+      ([name, value]) =>
+        JSON.stringify(value) !== JSON.stringify(before[name as keyof typeof before]),
+    ),
+  );
 }
 
 /** "Foster" suggests "foster parent", "foster father", "foster mother", "foster son"… */
@@ -237,9 +250,10 @@ function Hint({ children }: { children: ReactNode }) {
  *  without the person form's question: Cancel, Esc and × ask "Discard your
  *  changes?" first. */
 export function KindDialog({ kind, onClose }: { kind: KindView | null; onClose: () => void }) {
+  const [opened] = useState(() => values(kind));
   const form = useForm<KindValues>({
     resolver: zodResolver(kindSchema),
-    defaultValues: values(kind),
+    defaultValues: opened,
   });
   const { register, control, formState } = form;
   const { errors, isDirty } = formState;
@@ -259,13 +273,12 @@ export function KindDialog({ kind, onClose }: { kind: KindView | null; onClose: 
   });
 
   const submit = form.handleSubmit(async (data) => {
-    const body = { ...data, words: wordsToSend(data) };
     try {
       if (kind) {
-        await update.mutateAsync({ key: kind.key, body });
+        await update.mutateAsync({ key: kind.key, body: changedOf(data, opened) });
         toast.success(`Saved “${data.label}”.`);
       } else {
-        await create.mutateAsync(body);
+        await create.mutateAsync({ ...data, words: wordsToSend(data) });
         toast.success(`Added “${data.label}”. It's now offered when linking parents and children.`);
       }
       onClose();

@@ -9,7 +9,7 @@ import socket
 import sys
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from uuid import UUID
 
 import docker
@@ -42,11 +42,19 @@ def _docker_is_running() -> bool:
     return True
 
 
+def _without(why: str) -> NoReturn:
+    """No Neo4j to test on: these tests are skipped; but where every check was asked for
+    (scripts/check.ps1), all stops there, or it would end on "All checks passed"."""
+    if os.environ.get("ANCESTREE_TEST_NEO4J_NEEDED"):
+        pytest.exit(why, returncode=1)
+    pytest.skip(why)
+
+
 def _own_neo4j(root: Path) -> Iterator[tuple[str, str]]:
     folder = os.environ.get("ANCESTREE_NEO4J_RUNTIME", "")
     runtime = Runtime(Path(folder))
     if not folder or not runtime.ready():
-        pytest.skip("ANCESTREE_NEO4J_RUNTIME must name a folder with Neo4j and Java fetched")
+        _without("ANCESTREE_NEO4J_RUNTIME must name a folder with Neo4j and Java fetched")
     own = OwnNeo4j(root, runtime, [sys.executable, "-m", "ancestree.ownneo4j.server"])
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -67,7 +75,7 @@ def neo4j_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[str
         yield from _own_neo4j(tmp_path_factory.mktemp("own-neo4j"))
         return
     if not _docker_is_running():
-        pytest.skip("Docker is not running; integration tests need a throwaway Neo4j")
+        _without("Docker is not running; integration tests need a throwaway Neo4j")
     neo4j = (
         Neo4jContainer(NEO4J_IMAGE, password=TEST_PASSWORD)
         # As in docker-compose.yml: nothing reported to Neo4j, nothing broadcast.

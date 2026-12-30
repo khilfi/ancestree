@@ -20,6 +20,7 @@ from ancestree.domain.links import three_birth_parents
 from ancestree.domain.person import Gender, PartialDate
 from ancestree.domain.relationship import BIOLOGICAL
 from ancestree.lineage import seating
+from ancestree.places.names import country_named, state_named
 from ancestree.repo.graph import PERSON_FIELDS, read_family
 from ancestree.repo.mapping import date_from_row
 from ancestree.services.detail import living_from
@@ -238,10 +239,14 @@ def birth_from_row(row: Mapping[str, Any]) -> PartialDate | None:
 
 def birth_region(row: Mapping[str, Any]) -> str | None:
     """Where someone was born, as the filters and Family facts group it: the state; the
-    country, if abroad; else the town."""
-    country = row.get("birth_country")
-    abroad = country if country and country != "Malaysia" else None
-    region = row.get("birth_state") or abroad or row.get("birth_town")
+    country, if abroad; else the town. Under one name, however it's written, as the map
+    groups them: "Penang" is Pulau Pinang."""
+    written, state, town = row.get("birth_country"), row.get("birth_state"), row.get("birth_town")
+    country = country_named(written) or written or "Malaysia"
+    if country == "Malaysia":
+        region = state_named(state) or state or state_named(town) or town
+    else:
+        region = state or country
     return str(region) if region else None
 
 

@@ -1,9 +1,11 @@
 import {
+  type Announcements,
   closestCenter,
   DndContext,
   type DragEndEvent,
   KeyboardSensor,
   PointerSensor,
+  type UniqueIdentifier,
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
@@ -16,8 +18,7 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { EllipsisIcon, GripVerticalIcon, PlusIcon } from "lucide-react";
-import { type CSSProperties, type ReactNode, type Ref, useState } from "react";
-import { toast } from "sonner";
+import { type CSSProperties, type ReactNode, type Ref, useRef, useState } from "react";
 import { useChildrenOrder, useKinds, useUnlink, useUpdateLink } from "@/api/queries";
 import type {
   ChildGroup,
@@ -50,7 +51,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { showError } from "@/lib/notify";
+import { useUndoLatest } from "@/features/history/useMoves";
+import { showDone, showError, UNDO_MS } from "@/lib/notify";
 import { lifeYears } from "@/lib/people";
 import { cn } from "@/lib/utils";
 import { AddRelativeDialog } from "./AddRelativeDialog";
@@ -152,6 +154,7 @@ function LinkMenu({
   const kinds = useKinds();
   const update = useUpdateLink();
   const unlink = useUnlink();
+  const undoLatest = useUndoLatest();
   const feedback = useFeedback();
   const canEdit = useCanEdit();
   const [confirming, setConfirming] = useState(false);
@@ -180,7 +183,10 @@ function LinkMenu({
 
   function remove() {
     if (!linkId) return;
-    unlink.mutate(linkId, { onSuccess: () => toast.success("Link removed."), onError: showError });
+    unlink.mutate(linkId, {
+      onSuccess: () => showDone("Link removed.", { action: undoLatest(), duration: UNDO_MS }),
+      onError: showError,
+    });
   }
 
   return (
@@ -335,6 +341,25 @@ function ChildGroupList({
     order.mutate(next, { onError: showError, onSettled: () => setMoved(null) });
   }
 
+  // What a screen reader hears of it: who, and at which place, in place of the ids it's done by.
+  const named = (id: UniqueIdentifier) => byId.get(String(id))?.full_name ?? "";
+  const place = (id: UniqueIdentifier) => `${ids.indexOf(String(id)) + 1} of ${ids.length}`;
+  const lifted = useRef(false); // picked up now: dnd-kit says at once that it's over its own place
+  const announcements: Announcements = {
+    onDragStart: ({ active }) => {
+      lifted.current = true;
+      return `Picked up ${named(active.id)}, ${place(active.id)}.`;
+    },
+    onDragOver: ({ active, over }) => {
+      const first = lifted.current;
+      lifted.current = false;
+      return over && !first ? `${named(active.id)} is at ${place(over.id)}.` : undefined;
+    },
+    onDragEnd: ({ active, over }) =>
+      over ? `${named(active.id)} is now ${place(over.id)}.` : undefined,
+    onDragCancel: ({ active }) => `${named(active.id)} stays where they were.`,
+  };
+
   return (
     <div className="space-y-1">
       {showHeading && <p className="pt-1 text-xs text-faint">{heading}</p>}
@@ -345,7 +370,12 @@ function ChildGroupList({
         </p>
       )}
       {sortable ? (
-        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+        <DndContext
+          sensors={sensors}
+          collisionDetection={closestCenter}
+          onDragEnd={onDragEnd}
+          accessibility={{ announcements }}
+        >
           <SortableContext items={ids} strategy={verticalListSortingStrategy}>
             <ul>
               {children.map((child) => (
@@ -458,7 +488,7 @@ export function RelativesTab({
         <AddRelativeDialog
           person={person}
           relation={adding}
-          onClose={() => setAdding(null)}
+          onClose={() => setAdding((now) => (now === adding ? null : now))}
           onOpenPerson={onOpen}
         />
       )}

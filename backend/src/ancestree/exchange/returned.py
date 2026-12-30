@@ -167,6 +167,11 @@ class _Sent(_Strict):
     # whom someone lives with, since 0.8.0. Before it, a place is its town, state and country
     # alone, and the rest isn't said: it isn't taken away.
     addresses: bool = False
+    # What the keeper changed too, differently, since it was changed there: a clash, though the
+    # computer has taken the keeper's in beneath it since. None from an earlier version.
+    clashes: list[Annotated[str, StringConstraints(max_length=100)]] = Field(
+        default_factory=list, max_length=200_000
+    )
 
 
 @dataclass(frozen=True)
@@ -180,6 +185,7 @@ class Returned:
     files: dict[str, str]  # data: addresses, by the address the app asks for them at
     photos: dict[str, ReturnedPhoto]
     addresses: bool = True  # False from a computer before 0.8.0 (_Sent.addresses)
+    clashes: frozenset[str] = frozenset()  # "<id>:<what>", as familyfolder/changes.py names it
 
     def picture(self, address: str) -> bytes | None:
         """A picture it sent, as bytes: only WebP, which is all the app sends."""
@@ -214,4 +220,5 @@ def sent_family(found: object, sender: str) -> Returned:
         files=sent.files,
         photos={str(pid): photo for pid, photo in sent.photos.items()},
         addresses=sent.addresses,
+        clashes=frozenset(sent.clashes),
     )

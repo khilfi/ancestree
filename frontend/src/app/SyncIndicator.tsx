@@ -1,20 +1,34 @@
-import { CircleCheckIcon, CloudOffIcon, RefreshCwIcon, TriangleAlertIcon } from "lucide-react";
+import {
+  CircleCheckIcon,
+  ClockIcon,
+  CloudOffIcon,
+  RefreshCwIcon,
+  TriangleAlertIcon,
+} from "lucide-react";
 import { useEffect } from "react";
 import { Link } from "react-router";
-import { useFamilyFolder, useSyncNow, waitingIn } from "@/api/familyFolder";
+import {
+  holdsTheFamily,
+  sendsWords,
+  stillToArrive,
+  useFamilyFolder,
+  useSyncNow,
+  waitingIn,
+} from "@/api/familyFolder";
 import type { FamilyFolderStatus } from "@/api/types";
 import { Hint } from "@/components/Hint";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { ago } from "@/lib/ago";
+import { ago, daysApart, otherYear } from "@/lib/ago";
 import { showError } from "@/lib/notify";
 import { cn } from "@/lib/utils";
+import { useDatabaseDown } from "./DatabaseWarning";
 
 const DAY = 86_400_000;
 // The window back after this long away: a round at once, rather than within the minute.
 const AWAY = 2 * 60_000;
 
-type Tone = "good" | "busy" | "warn";
+type Tone = "good" | "wait" | "busy" | "warn";
 
 export interface InStep {
   tone: Tone;
@@ -22,19 +36,20 @@ export interface InStep {
   why: string; // in its window: what stands in the way, if anything
 }
 
-/** "today at 14:02", "yesterday at 09:15", or "Tue 1 Oct at 18:40". */
+/** "today at 14:02", "yesterday at 09:15", "Tue 1 Oct at 18:40", or, in another year,
+ *  "1 Oct 2025 at 18:40". */
 export function at(iso: string, now: number = Date.now()): string {
   const when = new Date(iso);
   const time = when.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-  const days =
-    Math.floor(new Date(now).setHours(0, 0, 0, 0) / DAY) -
-    Math.floor(new Date(when).setHours(0, 0, 0, 0) / DAY);
+  const days = daysApart(when, new Date(now));
   if (days === 0) return `today at ${time}`;
   if (days === 1) return `yesterday at ${time}`;
+  const year = otherYear(when, now);
   const day = when.toLocaleDateString("en-GB", {
-    weekday: "short",
+    weekday: year ? undefined : "short",
     day: "numeric",
     month: "short",
+    year,
   });
   return `${day} at ${time}`;
 }
@@ -66,7 +81,44 @@ export function inStep(
       why: status.problem || "The sign-in to Google has ended: sign in again.",
     };
   }
+  if (status.moving) {
+    // Not in the account it moves to until it's rebuilt there: not one that's gone.
+    return {
+      tone: "wait",
+      text: "Moving the family folder",
+      why: "Rebuild the family folder in its new place: the button is in the family folder's settings.",
+    };
+  }
+  if (status.role === "removed") {
+    // Its rounds go through, to hear so: "In step", with a tick, was never true of the family.
+    return { tone: "warn", text: "Removed from the family", why: status.problem || REMOVED };
+  }
   if (status.syncing) return { tone: "busy", text: "Keeping in step…", why: "" };
+  if (status.role === "waiting" && status.through && !long) {
+    return {
+      tone: "wait",
+      text: "Waiting to be let in",
+      why:
+        status.problem ||
+        "Read the code to your family's keeper: it's in the family folder's settings.",
+    };
+  }
+  if ((stillToArrive(status) || status.coming_back) && status.through && !long) {
+    const from = status.coming_back ? "its family folder" : "its keeper";
+    return {
+      tone: "wait",
+      text: "On its way here",
+      why: status.problem || `The family is on its way here, from ${from}.`,
+    };
+  }
+  if (status.trouble === "files") {
+    // Nothing of anyone's was taken out for it; but this computer hasn't all of the family.
+    return { tone: "warn", text: "Photos or stories missing here", why: status.problem };
+  }
+  if (status.trouble === "behind") {
+    // Its rounds go through too, but the family's record went on without it.
+    return { tone: "warn", text: "Not in step", why: status.problem };
+  }
   if (status.through && !long) {
     return {
       tone: "good",
@@ -84,7 +136,7 @@ export function inStep(
   if (status.trouble === "offline") {
     return {
       tone: "warn",
-      text: since ? `Offline · in step ${ago(since, now)}` : "Offline",
+      text: since && holdsTheFamily(status) ? `Offline · in step ${ago(since, now)}` : "Offline",
       why: status.problem,
     };
   }
@@ -104,8 +156,11 @@ export function inStep(
   return { tone: "good", text: `In step · ${ago(since, now)}`, why: status.problem };
 }
 
+const REMOVED = "This computer was removed from the family: nothing new reaches it.";
+
 const ICONS: Record<Tone, typeof CircleCheckIcon> = {
   good: CircleCheckIcon,
+  wait: ClockIcon,
   busy: RefreshCwIcon,
   warn: TriangleAlertIcon,
 };
@@ -133,9 +188,12 @@ export function waits(status: FamilyFolderStatus): string[] {
     );
   const pending = status.pending ?? 0;
   if (pending) {
-    const what = pending === 1 ? "1 person or link" : `${pending} people and links`;
+    // A viewer's computer sends its words about people alone.
+    const what = sendsWords(status)
+      ? `Your words about ${pending === 1 ? "1 person" : `${pending} people`}`
+      : `Your changes to ${pending === 1 ? "1 person or link" : `${pending} people and links`}`;
     lines.push(
-      `Your changes to ${what} wait for the keeper${status.sent_at ? `, sent ${ago(status.sent_at)}` : ""}`,
+      `${what} wait for the keeper${status.sent_at ? `, sent ${ago(status.sent_at)}` : ""}`,
     );
   }
   return lines;
@@ -162,8 +220,11 @@ export function SyncIndicator() {
     document.addEventListener("visibilitychange", back);
     return () => document.removeEventListener("visibilitychange", back);
   }, [setup, tried, sync]);
+  // With the engine or its database not answering, what's here is what was last heard: a tick
+  // beside "Can't reach the database" would say what nobody can know.
+  const down = useDatabaseDown();
   const state = inStep(status);
-  if (!status || !state) return null;
+  if (!status || !state || down) return null;
   const Icon =
     state.tone === "warn" && status.trouble === "offline" ? CloudOffIcon : ICONS[state.tone];
   const busy = state.tone === "busy" || sync.isPending;
@@ -204,7 +265,9 @@ export function SyncIndicator() {
         <div className="space-y-1">
           <p className="font-medium">{status.family || "The family"}'s family folder</p>
           <p className="text-muted-foreground">
-            {status.last_sync ? `Last in step ${at(status.last_sync)}.` : "Not in step yet."}{" "}
+            {status.last_sync
+              ? `${holdsTheFamily(status) ? "Last in step" : "Last looked"} ${at(status.last_sync)}.`
+              : "Not in step yet."}{" "}
             {keeper
               ? status.published
                 ? `Your last change went out ${at(status.published)}.`
@@ -230,9 +293,11 @@ export function SyncIndicator() {
             ))}
           </ul>
         )}
-        <p className="text-xs text-faint">
-          AncesTree keeps in step every minute while it's on, and soon after each change here.
-        </p>
+        {status.role !== "removed" && (
+          <p className="text-xs text-faint">
+            AncesTree keeps in step every minute while it's on, and soon after each change here.
+          </p>
+        )}
         <div className="flex items-center justify-between gap-2">
           <Button
             size="sm"

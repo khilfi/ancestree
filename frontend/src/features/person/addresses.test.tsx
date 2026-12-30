@@ -301,6 +301,7 @@ describe("living at their parents'", () => {
         atParents={new Map([["aina", "mother"]])}
         pins={[]}
         editable
+        pinsHere
         onShow={() => {}}
         onSelect={() => {}}
         onPlace={() => {}}

@@ -7,8 +7,8 @@ import errno
 # The computer's own troubles that a family can do something about, as they'd say them.
 _SAID = {
     errno.ENOSPC: "the disk is full",
-    errno.EACCES: "this computer didn't let AncesTree at a file it needs",
-    errno.EPERM: "this computer didn't let AncesTree at a file it needs",
+    errno.EACCES: "this computer didn't let AncesTree use a file it needs",
+    errno.EPERM: "this computer didn't let AncesTree use a file it needs",
     errno.EROFS: "the disk can't be written to",
     errno.ENOENT: "a file it needs isn't there any more",
 }
@@ -18,7 +18,7 @@ _IN_USE = 32  # Windows: another program has the file open
 def plainly(error: BaseException) -> str:
     """Why, in a few words: AncesTree's own errors as they say it, which are sentences
     already; a computer's own by what it means; anything else as unexpected."""
-    if type(error).__module__.startswith("ancestree."):
+    if type(error).__module__.startswith("ancestree.") and getattr(error, "errno", None) is None:
         return str(error)
     if isinstance(error, OSError):
         if getattr(error, "winerror", None) == _IN_USE:

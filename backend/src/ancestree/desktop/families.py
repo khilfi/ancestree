@@ -17,25 +17,37 @@ the engine starting again on the other family's folders.
 
 A family removed goes to removed/, with its three folders, for 30 days, and can be put back;
 then it's deleted, as people are from the Trash.
+
+A list that's damaged or gone is made again from the families' folders (found.py), and what was
+there is kept beside it: it never stops AncesTree opening, and no family is left out.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
-import os
+import logging
 import re
 import secrets
 import shutil
-from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, fields
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ancestree.desktop.found import families_found
+from ancestree.storage.files import atomic_write, moved, read_when_free, unused_path
+
+log = logging.getLogger(__name__)
+
 FILE = "families.json"
+DAMAGED = "families.damaged.json"  # one that couldn't be read, kept for whoever can mend it
 FIRST = "."  # the first family's folder: AncesTree's own, where it always was
 REMOVED = "removed"
 KEEP_REMOVED = timedelta(days=30)
+GOING = ".going"  # after the name of a removed family's folder being deleted: what's left of one
 ID = re.compile(r"[0-9a-f]{16}")
 NAME_LENGTH = 60
 # A family's database files in its neo4j/ folder: Neo4j's program and Java, in the first
@@ -59,7 +71,8 @@ class Family:
     folder: str  # relative to AncesTree's own folder
     added: str
     # What the family last said of itself while open: its part in a family folder ("keeper",
-    # "member", or "" for none) and when it was last in step with it.
+    # "member", "waiting" to be let in, "removed", or "" for none) and when it was last in step
+    # with it.
     role: str = ""
     in_step: str = ""
     # A backup to restore when it next opens, by name in its backups/: a family added from it.
@@ -69,6 +82,7 @@ class Family:
     # next opens, which it is once.
     example: bool = False
     fill: bool = False
+    tried: bool = False  # a start began on `restore` or `fill`, and hasn't said it's done
     # When its backups were last saved to a folder by Remove AncesTree from this computer… (D88):
     # a copy in another place, as the uninstaller's note counts them.
     saved: str = ""
@@ -106,25 +120,42 @@ class Families:
     def load(cls, root: Path, first_name: str = "My family") -> Families:
         """The families here; the first time, the family already here, as the first."""
         path = root / FILE
-        if not path.is_file():
-            first = Family(secrets.token_hex(8), clean_name(first_name), FIRST, _now())
-            families = cls(root, first.id, [first])
-            families.save()
-            return families
-        saved = json.loads(path.read_text(encoding="utf-8"))
+        damaged: bytes | None = None
+        if path.exists():
+            try:
+                if path.is_dir():
+                    raise ValueError("a folder is in its place")
+                return cls._listed(root, json.loads(read_when_free(path)))
+            except (ValueError, KeyError, TypeError, AttributeError) as error:
+                log.warning("The families' list can't be read, and is made again: %r", error)
+                damaged = None if path.is_dir() else path.read_bytes()
+                moved(path, unused_path(root / DAMAGED))
+        families = cls._listed(root, families_found(root, damaged, clean_name(first_name)))
+        families.save()
+        return families
+
+    @classmethod
+    def _listed(cls, root: Path, saved: dict[str, Any]) -> Families:
+        """The families as `families.json` keeps them; ValueError, KeyError or TypeError where
+        it isn't as AncesTree writes it."""
         families = cls(
             root,
             saved["open"],
             [_family(family) for family in saved["families"]],
             [_family(family) for family in saved.get("removed", [])],
         )
+        if not families.families:
+            raise ValueError("no family in it")
+        for family in families.removed:
+            if datetime.fromisoformat(family.removed).tzinfo is None:
+                raise ValueError("a time with no zone")
         if families.find(families.open_id) is None:
             families.open_id = families.families[0].id  # chosen, then removed by hand
         return families
 
     def save(self) -> None:
-        """Written whole: under a temporary name, then renamed, so a power cut never leaves
-        half of it."""
+        """Written whole: under a temporary name, on the disk, then renamed, so a power cut
+        never leaves half of it."""
         self.root.mkdir(parents=True, exist_ok=True)
         saved = {
             "format": 1,
@@ -132,9 +163,7 @@ class Families:
             "families": [asdict(family) for family in self.families],
             "removed": [asdict(family) for family in self.removed],
         }
-        partial = self.root / f"{FILE}.part"
-        partial.write_text(json.dumps(saved, indent=1, ensure_ascii=False), encoding="utf-8")
-        os.replace(partial, self.root / FILE)
+        atomic_write(self.root / FILE, json.dumps(saved, indent=1, ensure_ascii=False).encode())
         if self.saved is not None:
             self.saved(self)
 
@@ -162,11 +191,35 @@ class Families:
 
     # Changing
 
-    def add(self, name: str, family_id: str | None = None, *, example: bool = False) -> Family:
+    @contextmanager
+    def _changing(self) -> Iterator[None]:
+        """A change to the list, saved as it ends; or, where it can't be, the list as it was:
+        else the next save, a minute later, made what had been said to have failed."""
+        open_id, families, removed = self.open_id, list(self.families), list(self.removed)
+        kept = [(family, replace(family)) for family in [*families, *removed]]
+        try:
+            yield
+            self.save()
+        except OSError:
+            for family, was in kept:
+                for each in fields(Family):
+                    setattr(family, each.name, getattr(was, each.name))
+            self.open_id, self.families, self.removed = open_id, families, removed
+            raise
+
+    def add(
+        self,
+        name: str,
+        family_id: str | None = None,
+        *,
+        example: bool = False,
+        backup: tuple[Path, str] | None = None,
+    ) -> Family:
         """A new family, empty, in a folder of its own; `family_id`: the id it had elsewhere,
         when it comes from a backup. An id that isn't one AncesTree makes (16 hex digits) is
         a backup's that was tampered with: the family gets a new one, and never a folder named
-        by it. The example family is filled when it first opens."""
+        by it. The example family is filled when it first opens. `backup`: a backup to move
+        into its backups, by this name, and to restore when it first opens."""
         if family_id is not None and not ID.fullmatch(family_id):
             family_id = None
         if family_id is not None and (self.find(family_id) or self._removed(family_id)):
@@ -177,23 +230,33 @@ class Families:
         family_id = family_id or secrets.token_hex(8)
         family = Family(family_id, clean_name(name), f"families/{family_id}", _now())
         family.example = family.fill = example
-        for place in (self.places(family).data, self.places(family).backups):
-            place.mkdir(parents=True, exist_ok=True)
-        self.families.append(family)
-        self.save()
+        folder = self.root / family.folder
+        new = not folder.exists()
+        try:
+            for place in (self.places(family).data, self.places(family).backups):
+                place.mkdir(parents=True, exist_ok=True)
+            if backup is not None:  # there before it's listed: it would open empty
+                moved(backup[0], self.places(family).backups / backup[1])
+                family.restore = backup[1]
+            with self._changing():
+                self.families.append(family)
+        except OSError:
+            if new:
+                shutil.rmtree(folder, ignore_errors=True)
+            raise
         return family
 
     def rename(self, family_id: str, name: str) -> Family:
         family = self.get(family_id)
-        family.name = clean_name(name)
-        self.save()
+        with self._changing():
+            family.name = clean_name(name)
         return family
 
     def choose(self, family_id: str) -> Family:
         """The family to open at the next start."""
         family = self.get(family_id)
-        self.open_id = family.id
-        self.save()
+        with self._changing():
+            self.open_id = family.id
         return family
 
     def note(self, family_id: str, **what: str | bool) -> None:
@@ -202,13 +265,27 @@ class Families:
         family = self.find(family_id)
         if family is None:
             return
-        changed = False
-        for key, value in what.items():
-            if getattr(family, key) != value:
-                setattr(family, key, value)
-                changed = True
-        if changed:
-            self.save()
+        if any(getattr(family, key) != value for key, value in what.items()):
+            with self._changing():
+                for key, value in what.items():
+                    setattr(family, key, value)
+
+    def first_filled(self, family_id: str) -> tuple[str, bool]:
+        """What fills a family as it first opens: a backup's name, or whether the example. If
+        AncesTree is stopped before it's `filled`, the next start tries once more, and none after
+        that: it may be the backup that stops it, and the family is to open."""
+        family = self.get(family_id)
+        asked = family.restore, family.fill
+        if family.tried:
+            self.filled(family_id)
+        elif any(asked):
+            self.note(family_id, tried=True)
+        return asked
+
+    def filled(self, family_id: str) -> None:
+        """The family has opened, filled or not: one that can't be restored stays in its
+        backups."""
+        self.note(family_id, restore="", fill=False, tried=False)
 
     def remove(self, family_id: str) -> Family:
         """A family out of the way: in removed/, with its three folders, for 30 days. Not the
@@ -220,29 +297,60 @@ class Families:
             )
         stamp = datetime.now().astimezone().strftime("%Y-%m-%dT%H-%M-%S")
         aside = self.root / REMOVED / f"{family.id}-{stamp}"
-        aside.mkdir(parents=True)
+        moves: list[tuple[Path, Path]] = []
         if family.folder == FIRST:
             # Its folders sit beside Neo4j's program and Java, which stay.
             places = self.places(family)
             for place, name in ((places.data, "family"), (places.backups, "backups")):
                 if place.exists():
-                    place.rename(aside / name)
-            (aside / "neo4j").mkdir()
+                    moves.append((place, aside / name))
             for name in DATABASE:
                 if (places.neo4j / name).exists():
-                    (places.neo4j / name).rename(aside / "neo4j" / name)
+                    moves.append((places.neo4j / name, aside / "neo4j" / name))
         else:
             source = self.root / family.folder
             if source.exists():
-                for item in source.iterdir():
-                    item.rename(aside / item.name)
-                source.rmdir()
-        self.families.remove(family)
-        family.folder = aside.relative_to(self.root).as_posix()
-        family.removed = _now()
-        self.removed.append(family)
-        self.save()
+                moves += [(item, aside / item.name) for item in source.iterdir()]
+        aside.mkdir(parents=True)
+        if family.folder == FIRST:
+            (aside / "neo4j").mkdir()
+        with self._moved(family, moves):
+            was = family.folder
+            self.families.remove(family)
+            family.folder = aside.relative_to(self.root).as_posix()
+            family.removed = _now()
+            self.removed.append(family)
+        if was != FIRST:
+            with contextlib.suppress(OSError):
+                (self.root / was).rmdir()  # empty now
         return family
+
+    @contextmanager
+    def _moved(self, family: Family, moves: list[tuple[Path, Path]]) -> Iterator[None]:
+        """A family's folders moved, then the list written in the body: all of it, or, with a
+        file open in another program or the disk full, nothing, and the list as it was. Half
+        moved, its database and its photos were in two places, and neither was listed."""
+        done: list[tuple[Path, Path]] = []
+        try:
+            for source, target in moves:
+                moved(source, target)
+                done.append((source, target))
+            with self._changing():
+                yield
+        except OSError as error:
+            for source, target in reversed(done):
+                moved(target, source)
+            made = {target.parent for _, target in moves}
+            for folder in sorted(made, key=lambda each: len(each.parts), reverse=True):
+                with contextlib.suppress(OSError):
+                    folder.rmdir()  # made for this, and empty again
+            with contextlib.suppress(OSError):
+                self.save()
+            raise FamiliesError(
+                "folder_in_use",
+                f"{family.name}'s folder couldn't be moved, so nothing was changed. Close any "
+                "program with a file of it open, then try again.",
+            ) from error
 
     def _removed(self, family_id: str) -> Family | None:
         return next((family for family in self.removed if family.id == family_id), None)
@@ -256,16 +364,16 @@ class Families:
         if target.exists():
             raise FamiliesError("family_here", "That family's folder is in use already.")
         target.parent.mkdir(parents=True, exist_ok=True)
-        (self.root / family.folder).rename(target)
-        self.removed.remove(family)
-        family.folder = target.relative_to(self.root).as_posix()
-        family.removed = ""
-        self.families.append(family)
-        self.save()
+        with self._moved(family, [(self.root / family.folder, target)]):
+            self.removed.remove(family)
+            family.folder = target.relative_to(self.root).as_posix()
+            family.removed = ""
+            self.families.append(family)
         return family
 
     def tidy(self, now: datetime | None = None) -> list[str]:
-        """Families removed over 30 days ago, deleted; the names of those that went."""
+        """Families removed over 30 days ago, deleted; the names of those that went. One with a
+        file open in another program stays, whole and listed, for a later start."""
         now = now or datetime.now(UTC)
         gone: list[str] = []
         for family in list(self.removed):
@@ -273,12 +381,18 @@ class Families:
                 continue
             folder = self.root / family.folder
             inside = folder.resolve().is_relative_to(self.root.resolve())
-            if inside and folder.resolve() != self.root.resolve():
-                shutil.rmtree(folder, ignore_errors=True)
+            if inside and folder.resolve() != self.root.resolve() and folder.exists():
+                try:
+                    moved(folder, folder.with_name(f"{folder.name}{GOING}"))
+                except OSError as error:
+                    log.warning("%s couldn't be deleted yet: %s", family.id, error)
+                    continue
             self.removed.remove(family)
             gone.append(family.name)
         if gone:
             self.save()
+        for left in (self.root / REMOVED).glob(f"*{GOING}"):
+            shutil.rmtree(left, ignore_errors=True)
         return gone
 
     def listed(self) -> dict[str, Any]:
@@ -307,8 +421,12 @@ def _shown(family: Family, open_id: str) -> dict[str, Any]:
 
 def _family(saved: dict[str, Any]) -> Family:
     """A family as families.json keeps it, what a later version adds to it left aside."""
-    known = {field.name for field in fields(Family)}
-    return Family(**{key: value for key, value in saved.items() if key in known})
+    known = {field.name: bool if field.type == "bool" else str for field in fields(Family)}
+    family = Family(**{key: value for key, value in saved.items() if key in known})
+    for name, kind in known.items():
+        if not isinstance(getattr(family, name), kind):
+            raise TypeError(f"{name} isn't as AncesTree writes it")
+    return family
 
 
 def _now() -> str:

@@ -92,5 +92,9 @@ export function formatPlace(place: Place | null | undefined, district?: string |
   const country = place.country && place.country !== "Malaysia" ? place.country : null;
   // Its district, where the gazetteer knows the town, unless the town is named for it.
   const said = district && district.toLowerCase() !== place.town?.toLowerCase() ? district : null;
-  return [place.town, said, place.state, country].filter(Boolean).join(", ");
+  // Nor a state named as its district is, nor a country as its town: Putrajaya, Singapore.
+  return [place.town, said, place.state, country]
+    .filter(Boolean)
+    .filter((part, at, parts) => part !== parts[at - 1])
+    .join(", ");
 }

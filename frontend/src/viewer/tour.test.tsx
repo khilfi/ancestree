@@ -158,6 +158,26 @@ describe("a view-only copy, looked around", () => {
     });
   });
 
+  it("says where the template to send a correction with is, and Find relationship", async () => {
+    const about = [...document.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("view-only"),
+    );
+    act(() => about?.click());
+    await until("To add someone or correct something");
+    // The styles, which jsdom hasn't, show More or, in a very wide window, Export.
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+      "MoreExport → Import template",
+    );
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+      "open someone, click More under their name, and choose Find relationship",
+    );
+    act(() => {
+      document
+        .querySelector('[role="dialog"]')
+        ?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+  });
+
   it("gives Family facts as they were when the copy was made", async () => {
     act(() => named("Family facts").click());
     await until("when this copy was made");
@@ -179,6 +199,7 @@ describe("a view-only copy, looked around", () => {
       );
     });
 
+    Element.prototype.scrollIntoView ??= () => {}; // the list keeps who's pointed at in view
     act(() => named("Me").click());
     await until("Which person are you?");
     const search = document.querySelector<HTMLInputElement>('[aria-label="Search for yourself"]');
@@ -188,8 +209,8 @@ describe("a view-only copy, looked around", () => {
       search?.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await until("Zulkifli bin Hassan");
-    const zul = [...document.querySelectorAll<HTMLElement>('[aria-label="People"] button')].find(
-      (button) => button.textContent?.includes("Zulkifli bin Hassan"),
+    const zul = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((option) =>
+      option.textContent?.includes("Zulkifli bin Hassan"),
     );
     act(() => zul?.click());
 

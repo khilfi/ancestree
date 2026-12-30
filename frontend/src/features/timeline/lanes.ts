@@ -299,9 +299,11 @@ function clamp(value: number, low: number, high: number): number {
   return Math.min(high, Math.max(low, value));
 }
 
-/** Zoom by `factor` (more than 1 zooms in) keeping the year `at` where it is on screen. */
+/** Zoom by `factor` (more than 1 zooms in) keeping the year `at` where it is on screen. Out as
+ *  far as MAX_SPAN, or as far as it is now, where everyone's lives reach further. */
 export function zoomAround(view: View, factor: number, at: number): View {
-  const span = clamp((view.end - view.start) / factor, MIN_SPAN, MAX_SPAN);
+  const most = Math.max(MAX_SPAN, view.end - view.start);
+  const span = clamp((view.end - view.start) / factor, MIN_SPAN, most);
   const start = at - ((at - view.start) * span) / (view.end - view.start);
   return { start, end: start + span };
 }

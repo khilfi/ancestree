@@ -87,6 +87,7 @@ afterEach(() => {
   act(() => root?.unmount());
   document.body.replaceChildren();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   asked = [];
   people = {};
 });
@@ -152,6 +153,21 @@ function show(shown: PersonDetail, ...relatives: PersonDetail[]) {
   );
 }
 
+/** A key pressed on something, and what it does done. */
+const press = (on: Element | null | undefined, key = "Enter") =>
+  act(async () => {
+    on?.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    await new Promise((done) => setTimeout(done, 20));
+  });
+
+/** One of a list's answers, chosen as from the keyboard, the list closed again. */
+async function choose(id: string, words: string) {
+  await press(document.getElementById(id));
+  await press(
+    [...document.querySelectorAll('[role="option"]')].find((each) => each.textContent === words),
+  );
+}
+
 /** Each place block's header, in the form's order: its title and its one line. */
 const blocks = () =>
   [...document.querySelectorAll<HTMLButtonElement>('button[aria-controls$="-place"]')].map(
@@ -183,6 +199,41 @@ describe("each place where it's meant", () => {
     expect(blocks().some((each) => each.open)).toBe(false);
     expect(document.body.textContent).not.toContain("Buried at");
     expect(document.querySelector("#death_date")).toBeNull();
+  });
+
+  // Half the panel wide, the list cut off the longer "Work it out from the dates".
+  it("says in words that fit when living or deceased comes from the dates", () => {
+    show(person({}));
+    expect(document.getElementById("living")?.textContent).toBe("From the dates");
+  });
+
+  // The part opened further down, out of sight, and nothing seemed to happen.
+  it("brings the death part into view once Deceased is chosen, the cursor in its date", async () => {
+    show(person({ is_living: true }));
+    const shown: Element[] = [];
+    Element.prototype.scrollIntoView ??= () => {}; // jsdom has none
+    vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) {
+      shown.push(this);
+    });
+    await choose("living", "Living");
+    expect(document.activeElement?.id).toBe("living"); // as any list, back to itself
+    await choose("living", "Deceased");
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Date of death");
+    expect(shown.at(-1)?.querySelector("h3")?.textContent).toBe("Death");
+  });
+
+  it("leaves the keyboard on the list when Deceased was typed on it, and it's only looked at", async () => {
+    Element.prototype.scrollIntoView ??= () => {}; // jsdom has none
+    show(person({ is_living: true }));
+    const list = document.getElementById("living");
+    act(() => {
+      list?.focus();
+      list?.dispatchEvent(new KeyboardEvent("keydown", { key: "D", bubbles: true })); // closed
+    });
+    expect(list?.textContent).toBe("Deceased");
+    await press(list);
+    await press(document.activeElement, "Escape");
+    expect(document.activeElement?.id).toBe("living");
   });
 
   it("opens one place at a time", () => {
@@ -282,6 +333,7 @@ describe("the map's Where they were born", () => {
         atParents={new Map()}
         pins={[]}
         editable
+        pinsHere
         onShow={() => {}}
         onSelect={() => {}}
         onPlace={() => {}}

@@ -17,7 +17,7 @@ test("the test pages aren't in the app", async ({ page }, testInfo) => {
 
   for (const address of ["/sample", "/sample/families?people=50"]) {
     await page.goto(address);
-    await expect(page.getByText("404 Not Found")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "There's no page here" })).toBeVisible();
     await expect(page.getByText("A made-up family of")).toHaveCount(0);
   }
 

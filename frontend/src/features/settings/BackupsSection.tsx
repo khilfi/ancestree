@@ -3,6 +3,7 @@ import { useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { toast } from "sonner";
 import { ApiError } from "@/api/errors";
+import { useKeepersAlone } from "@/api/familyFolder";
 import {
   downloadExport,
   useAddBackup,
@@ -84,6 +85,7 @@ export function binnedWords(binned: BackupsBinned): { went: string | null; staye
  *  app, one is also made each day, and every backup is kept for 3 months. */
 export function BackupsSection() {
   const backups = useBackups();
+  const keepers = useKeepersAlone(); // a relative's: the keeper alone restores one
   const list = backups.data?.backups ?? [];
   const folder = backups.data?.folder;
   const daily = backups.data?.automatic_backups ?? false;
@@ -123,7 +125,7 @@ export function BackupsSection() {
           setLocked(null);
           setPassword("");
           toast.success(`Added the backup from ${when(backup.made_at)}.`, {
-            description: "Restore it from the list when you're ready.",
+            description: keepers ? undefined : "Restore it from the list when you're ready.",
           });
         },
         onError: (error) => {
@@ -167,8 +169,9 @@ export function BackupsSection() {
 
   return (
     <section className="space-y-4 rounded-xl border border-border bg-card p-5">
-      <div className="flex items-start justify-between gap-4">
-        <div className="space-y-1">
+      {/* The buttons beside the words where both have room, else below them. */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0 flex-1 basis-80 space-y-1">
           <h2 className="font-semibold">Backups</h2>
           <p className="max-w-2xl text-sm text-faint">
             A backup holds everything: people, links, photos, stories and settings.{" "}
@@ -188,6 +191,12 @@ export function BackupsSection() {
               <span className="font-normal text-faint">
                 Older ones go to the {backups.data?.bin || "bin"}, but the newest 3 always stay.
               </span>
+            </p>
+          )}
+          {keepers === "keeper" && (
+            <p className="max-w-2xl rounded-md bg-highlight-soft px-3 py-2 text-sm text-highlight-soft-foreground">
+              Only the family's keeper restores a backup, for everyone. To look inside one, download
+              it, then add it as a family of its own, from the family's name at the top.
             </p>
           )}
           {went && <p className="max-w-2xl text-sm text-faint">{went}</p>}
@@ -301,16 +310,18 @@ export function BackupsSection() {
                       <CheckCheckIcon />
                     </Button>
                   </Hint>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={busy}
-                    onClick={() => setConfirming(backup)}
-                  >
-                    {restore.isPending && restore.variables === backup.name
-                      ? "Restoring…"
-                      : "Restore…"}
-                  </Button>
+                  {!keepers && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => setConfirming(backup)}
+                    >
+                      {restore.isPending && restore.variables === backup.name
+                        ? "Restoring…"
+                        : "Restore…"}
+                    </Button>
+                  )}
                 </TableCell>
               </TableRow>
             ))}

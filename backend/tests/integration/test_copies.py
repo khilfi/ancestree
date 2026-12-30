@@ -2,8 +2,10 @@
 out what it's asked to, and carries nothing from this PC but the family."""
 
 import base64
+import re
 from collections.abc import Iterator
 from datetime import date
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -11,17 +13,20 @@ from typing import Any
 import httpx
 import pytest
 from cryptography.exceptions import InvalidTag
-from neo4j import AsyncDriver
+from neo4j import AsyncDriver, AsyncManagedTransaction
 from PIL import Image
 
-from ancestree.config import Settings
+from ancestree.api.system import Health
+from ancestree.config import REPO_ROOT, Settings
 from ancestree.domain.search import find_people
 from ancestree.exchange.copies import CopyOptions, family_snapshot, read_page, unseal
 from ancestree.exchange.restore import read_info
 from ancestree.places.gazetteer import km_between
 from ancestree.seed.loader import load_seed
 from ancestree.services import exports as exports_service
-from ancestree.services.context import Context
+from ancestree.services.context import Context, read
+from ancestree.services.detail import Everyone, load_detail
+from ancestree.services.snapshots import refresh_snapshots
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
 
@@ -131,6 +136,13 @@ async def copy_of(client: httpx.AsyncClient, **choices: Any) -> dict[str, Any]:
     return unseal(read_page(download.text))
 
 
+def fields_of(page: str, name: str) -> set[str]:
+    """The fields of one of the pages' types written by hand: what a copy's app counts on."""
+    text = (REPO_ROOT / "frontend" / "src" / page).read_text(encoding="utf-8")
+    body = text.split(f"export type {name} = {{\n", 1)[1].split("\n};", 1)[0]
+    return set(re.findall(r"^  (\w+):", body, re.MULTILINE))
+
+
 def carried(file: dict[str, Any]) -> bytes:
     return base64.b64decode(file["data"])
 
@@ -158,6 +170,8 @@ async def test_a_copy_answers_as_the_app_does(
 ) -> None:
     ids = await family(client, driver, settings)
     hassan, aminah = ids["Hassan bin Ismail"], ids["Aminah binti Hassan"]
+    pin = {"town": "Kampung Contoh", "state": "Pahang", "lat": 3.5, "lon": 102.5}
+    assert (await client.put("/api/places/pins", json=pin)).is_success
 
     name, download = await copy_page(client, title="  Keluarga   Contoh ")
     copy = unseal(read_page(download.text))
@@ -174,6 +188,11 @@ async def test_a_copy_answers_as_the_app_does(
         False,
         True,
     )
+
+    # All of it there under the names the copy's app has for it.
+    assert set(copy) == fields_of("viewer/snapshot.ts", "CopySnapshot")
+    assert set(about) == fields_of("app/copy.tsx", "CopyAbout")
+    assert set(copy["health"]) == set(Health.model_fields)
 
     # Everything the app asks, answered as the API answers it.
     for route, key in (
@@ -342,6 +361,47 @@ async def test_hiding_living_people_leaves_out_their_details(
     assert copy["about"]["archive"] is False
 
 
+def dates_in(value: Any, at: str = "") -> Iterator[tuple[str, tuple[int, int, int]]]:
+    """Every whole date in an answer, however deep, and where it is."""
+    if isinstance(value, dict):
+        if value.get("day") is not None:
+            yield at, (value["year"], value["month"], value["day"])
+        for key, item in value.items():
+            yield from dates_in(item, f"{at}/{key}")
+    elif isinstance(value, list):
+        for item in value:
+            yield from dates_in(item, at)
+
+
+async def test_no_living_persons_whole_birth_date_is_anywhere_in_a_copy_that_hides_them(
+    client: httpx.AsyncClient, driver: AsyncDriver, settings: Settings
+) -> None:
+    """A MyKad number begins with it. Their own panel says the year alone, and so does
+    everyone else's: each parent, husband or wife, brother, sister and child named there."""
+    ids = await family(client, driver, settings)
+    living: dict[tuple[int, int, int], str] = {}
+    for name, person_id in ids.items():
+        shown = (await client.get(f"/api/persons/{person_id}")).json()
+        if shown["is_living"] is not False and shown["birth_date"]:
+            for _, born in dates_in(shown["birth_date"]):
+                living[born] = name
+    assert len(living) >= 4, "the test family has living people with whole birth dates"
+
+    copy = await copy_of(client, hide_living=True)
+
+    found = sorted({(living[day], at) for at, day in dates_in(copy) if day in living})
+    assert found == []
+    # The years stay, there too; and those who have died keep their dates whole.
+    hassan, ali = ids["Hassan bin Ismail"], ids["Ali bin Rosli"]
+    parent = copy["persons"][copy["persons"][ali]["en"]["parents"][0]["id"]]["en"]
+    children = [child for group in parent["child_groups"] for child in group["children"]]
+    [his] = [child for child in children if child["id"] == ali]
+    assert (his["born"]["year"], his["birth_year"]) == (1980, 1980)
+    aminahs = copy["persons"][ids["Aminah binti Hassan"]]["en"]["parents"]
+    [her_father] = [parent for parent in aminahs if parent["id"] == hassan]
+    assert (her_father["born"]["month"], her_father["born"]["day"]) == (3, 14)
+
+
 async def test_a_copy_carries_the_seats_for_other_centres_as_the_app_seats_them(
     client: httpx.AsyncClient, driver: AsyncDriver, settings: Settings
 ) -> None:
@@ -392,9 +452,11 @@ async def test_a_locked_copy_opens_with_its_password_only(
 ) -> None:
     ids = await family(client, driver, settings)
 
-    _, download = await copy_page(client, password="kunci rahsia keluarga")
+    choices = {"title": "Keluarga Contoh", "password": "kunci rahsia keluarga"}
+    _, download = await copy_page(client, **choices)
     sealed = read_page(download.text)
 
+    assert "Contoh" not in download.text  # whose family it is, too
     assert set(sealed) == {"format", "locked"}
     assert sealed["locked"]["iterations"] >= 600_000
     assert unseal(sealed, "kunci rahsia keluarga")["about"]["people"] == len(ids)
@@ -453,3 +515,61 @@ async def test_a_family_with_no_one_in_it_isnt_copied(client: httpx.AsyncClient)
 
     assert refused.status_code == 409
     assert refused.json()["detail"]["code"] == "empty_family"
+
+
+async def test_a_copy_and_an_import_ask_the_database_for_everyone_once(
+    client: httpx.AsyncClient,
+    driver: AsyncDriver,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each person's details took seven questions, in each of the copy's three languages: 82
+    seconds for a family of 500. An import asked them for each person's file."""
+    ids = await family(client, driver, settings)
+    context = Context(driver, settings.neo4j_database, settings.data_dir)
+    asked: list[str] = []
+    run = AsyncManagedTransaction.run
+
+    async def counted(tx: AsyncManagedTransaction, query: Any, *args: Any, **kwargs: Any) -> Any:
+        asked.append(str(query))
+        return await run(tx, query, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncManagedTransaction, "run", counted)
+    snapshot = await family_snapshot(context, CopyOptions())
+    assert set(ids.values()) <= set(snapshot["persons"])
+    assert len(asked) < len(ids), f"{len(asked)} questions for {len(ids)} people's copy"
+    asked.clear()
+    await refresh_snapshots(context, ids.values())
+    assert len(asked) < 10, f"{len(asked)} questions for {len(ids)} people's files"
+
+
+async def test_everyones_details_made_at_once_are_as_each_ones_alone(
+    client: httpx.AsyncClient, driver: AsyncDriver, settings: Settings
+) -> None:
+    """Word for word, brothers and sisters in the same order too, where their births don't say
+    who's older; and with the parent they sit under, where their parents live apart."""
+    ids = await family(client, driver, settings)
+    context = Context(driver, settings.neo4j_database, settings.data_dir)
+    await driver.execute_query(
+        """
+        MATCH (p:Person {id: $id})<-[:PARENT_OF]-(parent)
+        SET parent.living = true, parent.residence_town = 'Town of ' + parent.full_name,
+            parent.residence_country = 'Malaysia', p.living = true, p.lives_with = null,
+            p.residence_town = null, p.residence_state = null, p.residence_country = null
+        """,
+        id=ids["Ali bin Rosli"],
+        database_=settings.neo4j_database,
+    )
+
+    everyone, under = await read(context, Everyone.read)
+    assert set(ids.values()) < set(everyone.people)  # unknown parents too
+    apart = 0
+    for pid in everyone.people:
+        for language, kept in (*((language, False) for language in LANGUAGES), ("en", True)):
+            alone = await read(
+                context, partial(load_detail, person_id=pid, language=language, kept=kept)
+            )
+            assert everyone.detail(pid, under, language, kept=kept) == alone
+            apart += alone.parents_apart
+    assert apart
+    assert everyone.detail("not-in-the-tree", under) is None

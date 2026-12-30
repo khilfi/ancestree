@@ -21,9 +21,60 @@ class Places:
     living: bool | None = None  # as set by hand
     born_on: PartialDate | None = None
     died_on: PartialDate | None = None
-    # Each parent's details (unknown parents aside), with the kind of their link.
+    # Each parent's places, dates and gender (unknown parents aside), with the kind of their
+    # link.
     parents: tuple[tuple[dict[str, Any], str], ...] = field(default=())
     died: Place | None = None  # where they died
+
+
+# What's read of each person: their places and dates as mapping.py names them. One list in one
+# record, as graph.py reads them: a record each, with every property, took the driver longer
+# than all the rest of the map's work.
+_FIELDS = (
+    "id",
+    "gender",
+    "living",
+    "lives_with",
+    "residence_town",
+    "residence_state",
+    "residence_country",
+    "residence_address",
+    "residence_district",
+    "residence_postcode",
+    "residence_lat",
+    "residence_lon",
+    "residence_exact",
+    "birth_town",
+    "birth_state",
+    "birth_country",
+    "birth_address",
+    "birth_district",
+    "birth_postcode",
+    "birth_lat",
+    "birth_lon",
+    "birth_exact",
+    "death_town",
+    "death_state",
+    "death_country",
+    "death_address",
+    "death_district",
+    "death_postcode",
+    "death_lat",
+    "death_lon",
+    "death_exact",
+    "birth_year",
+    "birth_month",
+    "birth_day",
+    "birth_qualifier",
+    "birth_year_to",
+    "birth_original_text",
+    "death_year",
+    "death_month",
+    "death_day",
+    "death_qualifier",
+    "death_year_to",
+    "death_original_text",
+)
 
 
 async def read_places(tx: Tx) -> list[Places]:
@@ -35,27 +86,30 @@ async def read_places(tx: Tx) -> list[Places]:
         WHERE NOT coalesce(parent.placeholder, false)
         WITH p, parent, link
         ORDER BY coalesce(link.kind, 'biological') <> 'biological', link.id
-        RETURN properties(p) AS props,
-               collect([properties(parent), coalesce(link.kind, 'biological')]) AS parents
-        """
+        WITH p, collect([parent.id, coalesce(link.kind, 'biological')]) AS parents
+        RETURN collect([[field IN $fields | p[field]], parents]) AS rows
+        """,
+        fields=list(_FIELDS),
     )
-    rows = []
-    for row in await result.data():
-        props = row["props"]
-        rows.append(
-            Places(
-                props["id"],
-                place_from("residence", props),
-                place_from("birth", props),
-                props.get("lives_with"),
-                props.get("living"),
-                date_from_props("birth", props),
-                date_from_props("death", props),
-                tuple((parent, str(kind)) for parent, kind in row["parents"] if parent),
-                died=place_from("death", props),
-            )
+    answer = await result.single(strict=True)
+    read = [
+        (dict(zip(_FIELDS, values, strict=True)), parents) for values, parents in answer["rows"]
+    ]
+    people = {props["id"]: props for props, _ in read}
+    return [
+        Places(
+            props["id"],
+            place_from("residence", props),
+            place_from("birth", props),
+            props["lives_with"],
+            props["living"],
+            date_from_props("birth", props),
+            date_from_props("death", props),
+            tuple((people[parent], str(kind)) for parent, kind in parents if parent),
+            died=place_from("death", props),
         )
-    return rows
+        for props, parents in read
+    ]
 
 
 async def read_addresses(tx: Tx) -> list[tuple[str, dict[str, Place]]]:

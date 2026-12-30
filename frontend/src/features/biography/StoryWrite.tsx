@@ -60,9 +60,23 @@ function asText(draft: { story: string; parts?: Parts; sources: string[] }): str
 function offerCopy(message: string, text: string) {
   toast.error(message, {
     duration: 60_000,
-    action: { label: "Copy my text", onClick: () => void navigator.clipboard.writeText(text) },
+    action: { label: "Copy my text", onClick: () => void copyMine(text) },
   });
 }
+
+/** Copied, and said to be. While another program has the clipboard, Windows refuses: the words
+ *  may be nowhere else by now, so they're offered again. */
+async function copyMine(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast.success("Copied: paste it somewhere safe.");
+  } catch {
+    offerCopy("It couldn't be copied: another program may be using the clipboard.", text);
+  }
+}
+
+const CHANGED_ELSEWHERE =
+  "Your latest changes to the story weren't saved: the file had changed outside AncesTree.";
 
 type Status = "idle" | "saving" | "saved" | "failed";
 
@@ -125,6 +139,7 @@ export function StoryWrite({ person, opened }: { person: PersonDetail; opened: B
         halted.current = true;
         setConflict(error.detail as Biography);
         setStatus("idle");
+        if (!mounted.current) offerCopy(CHANGED_ELSEWHERE, asText(draft.current));
       } else {
         const message = error instanceof Error ? error.message : "Something went wrong.";
         setFailure(message);
@@ -135,8 +150,12 @@ export function StoryWrite({ person, opened }: { person: PersonDetail; opened: B
     } finally {
       busy.current = false;
     }
-    // Typing carried on while saving: that's saved after the next pause.
-    if (saved && edits.current !== savedEdits.current && mounted.current) later();
+    // Typing carried on while saving: that's saved after the next pause, or now, if the window
+    // was closed meanwhile.
+    if (saved && edits.current !== savedEdits.current) {
+      if (mounted.current) later();
+      else void flushRef.current();
+    }
   }, [save.mutateAsync, later]);
   flushRef.current = flush;
 
@@ -223,10 +242,7 @@ export function StoryWrite({ person, opened }: { person: PersonDetail; opened: B
       window.removeEventListener("beforeunload", leaving);
       mounted.current = false;
       if (halted.current && edits.current !== savedEdits.current) {
-        offerCopy(
-          "Your latest changes to the story weren't saved: the file had changed outside AncesTree.",
-          asText(draft.current),
-        );
+        offerCopy(CHANGED_ELSEWHERE, asText(draft.current));
       } else {
         void flushRef.current();
       }
@@ -331,6 +347,18 @@ function PartWriter({
   onChange: (key: PartKey, markdown: string) => void;
 }) {
   const [open, setOpen] = useState(Boolean(markdown.trim()));
+  // Folded away and opened again, it goes on from what's been written here, not from the file as it
+  // was when the window opened: its editor reads its words once, as it opens.
+  const written = useRef(markdown);
+  const [start, setStart] = useState(markdown);
+  const change = (text: string) => {
+    written.current = text;
+    onChange(part.key, text);
+  };
+  const toggle = () => {
+    setStart(written.current);
+    setOpen((now) => !now);
+  };
   const id = `part-${part.key}`;
   return (
     <section aria-labelledby={id} className="px-3 py-2">
@@ -338,7 +366,7 @@ function PartWriter({
         type="button"
         id={id}
         aria-expanded={open}
-        onClick={() => setOpen((now) => !now)}
+        onClick={toggle}
         className="flex w-full items-center gap-1.5 text-left text-sm font-medium text-foreground"
       >
         <ChevronRightIcon
@@ -353,8 +381,8 @@ function PartWriter({
             <Suspense fallback={<Skeleton className="h-24 w-full" />}>
               <StoryEditor
                 personId={personId}
-                markdown={markdown}
-                onChange={(text) => onChange(part.key, text)}
+                markdown={start}
+                onChange={change}
                 onUnreadable={() => {}}
                 part
               />
@@ -362,13 +390,13 @@ function PartWriter({
           ) : part.kind === "list" ? (
             <ItemsList
               title={part.title}
-              items={listItems(markdown)}
-              onChange={(items) => onChange(part.key, listMarkdown(items))}
+              items={listItems(start)}
+              onChange={(items) => change(listMarkdown(items))}
             />
           ) : (
             <SayingsList
-              sayings={sayingsOf(markdown)}
-              onChange={(sayings) => onChange(part.key, sayingsMarkdown(sayings))}
+              sayings={sayingsOf(start)}
+              onChange={(sayings) => change(sayingsMarkdown(sayings))}
             />
           )}
         </div>

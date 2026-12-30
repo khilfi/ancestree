@@ -86,6 +86,20 @@ describe("ringLayout", () => {
     expect(rings[0]?.radius).toBeGreaterThan(RING_GAP);
   });
 
+  it("keeps the first ring clear of someone in the middle with several wives beside him", () => {
+    // Four people in the middle reach 204 px either side of it: past where the first ring was.
+    const seats: Record<string, Seat> = { tok: seat("main:0", 1) };
+    for (let i = 0; i < 3; i++)
+      seats[`wife${i}`] = seat("main:0", 1, { partner_of: "tok", order: i });
+    for (let i = 0; i < 8; i++) seats[`c${i}`] = seat("main:0", 2, { parent: "tok", order: i });
+    const middle = { ...main, centre: ["tok", "wife0", "wife1", "wife2"] };
+    const { points } = ringLayout(graph(seats, [middle]), new Set());
+    const all = [...points.values()];
+    for (const [i, a] of all.entries()) {
+      for (const b of all.slice(i + 1)) expect(distance(a, b)).toBeGreaterThan(SPACING * 0.9);
+    }
+  });
+
   it("keeps a wife's family folded until it's opened, then places it outside the rings", () => {
     const cluster: LayoutUnit = {
       id: "cluster:wife",

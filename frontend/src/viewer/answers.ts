@@ -93,8 +93,13 @@ function dataOf(address: string): string | undefined {
   return family().files[address];
 }
 
-function dataFile(address: string): Blob | null {
-  const uri = dataOf(address);
+/** The whole photo, for a life story's page: a copy carries only the circles', so the panel's,
+ *  the larger of them. */
+function wholePhoto(base: string): string | undefined {
+  return dataOf(base) ?? dataOf(`${base.replace(/display$/, "avatar")}?size=512`);
+}
+
+function dataFile(address: string, uri = dataOf(address)): Blob | null {
   const match = uri?.match(/^data:([^;,]+);base64,(.*)$/);
   return match?.[1] && match[2] !== undefined
     ? new Blob([bytes(match[2])], { type: match[1] })
@@ -195,7 +200,8 @@ const reads: Record<Routes<"get">, Answering | typeof NOT_IN_COPY> = {
     return file ? { file } : missing("That photo isn't in this copy.");
   },
   "/api/persons/{person_id}/photo/display": (asked) => {
-    const file = dataFile(`/api/persons/${id(asked)}/photo/display`);
+    const whole = `/api/persons/${id(asked)}/photo/display`;
+    const file = dataFile(whole, wholePhoto(whole));
     return file ? { file } : missing("That photo isn't in this copy.");
   },
   "/api/persons/{person_id}/journal": () => ok([]), // a copy keeps no journal
@@ -470,7 +476,7 @@ function addressIn(path: string): string {
     const size = new URLSearchParams(query).get("size") ?? "128";
     return dataOf(`${base}?size=${size}`) ?? "";
   }
-  if (base?.endsWith("/photo/display")) return dataOf(base) ?? "";
+  if (base?.endsWith("/photo/display")) return wholePhoto(base) ?? "";
   if (base?.includes("/media/")) return dataOf(base) ?? "";
   let file: CopyFile | null = null;
   if (base?.startsWith("/api/exports/")) file = exportNamed(decodeURIComponent(base.slice(13)));

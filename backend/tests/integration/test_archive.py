@@ -1,6 +1,7 @@
 """Backups and restoring them: export → restore → export
 gives an identical result, and a bad archive changes nothing."""
 
+import errno
 import hashlib
 import json
 from io import BytesIO
@@ -16,6 +17,7 @@ from PIL import Image
 
 from ancestree.config import Settings
 from ancestree.exchange.backup import create_backup
+from ancestree.main import create_app
 from ancestree.services.context import Context
 from tests.integration.conftest import create_person, link
 
@@ -120,6 +122,36 @@ async def test_a_backup_with_copies_to_edit_restores_without_their_records(
     assert not (settings.data_dir / "copies").exists()
 
 
+async def test_a_backup_from_an_older_database_is_brought_up_to_date(
+    client: httpx.AsyncClient, settings: Settings
+) -> None:
+    """One made before the kinds of parent had Malay and Javanese words."""
+
+    async def words() -> dict[str, Any]:
+        kinds = (await client.get("/api/relationship-kinds")).json()
+        return {kind["key"]: kind["words"] for kind in kinds}
+
+    before = await words()
+    assert set(before["adoptive"]) == {"ms", "jv"}
+    good = await a_backup(client, settings)
+    with ZipFile(good) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        graph = json.loads(archive.read("graph.json"))
+    for kind in graph["relationship_kinds"]:
+        for name in [name for name in kind if name.endswith(("_ms", "_jv"))]:
+            del kind[name]
+    graph["schema_version"] = manifest["schema_version"] = 2
+    data = json.dumps(graph).encode()
+    manifest["sha256"]["graph.json"] = hashlib.sha256(data).hexdigest()
+    older = good.with_name("older.zip")
+    rezip(good, older, {"graph.json": data, "manifest.json": json.dumps(manifest).encode()})
+
+    restored = await client.post(f"/api/backups/{older.name}/restore")
+
+    assert restored.status_code == 200, restored.text
+    assert await words() == before
+
+
 async def test_restoring_into_an_empty_tree_backs_nothing_up(
     client: httpx.AsyncClient, settings: Settings, driver: AsyncDriver
 ) -> None:
@@ -133,6 +165,41 @@ async def test_restoring_into_an_empty_tree_backs_nothing_up(
     assert restored.status_code == 200, restored.text
     assert restored.json()["backup"] == ""  # nothing to keep
     assert sorted(p.name for p in (settings.data_dir / "exports").glob("*.zip")) == before
+
+
+async def test_a_family_from_a_backup_is_filled_with_it_only_while_no_ones_there(
+    client: httpx.AsyncClient, driver: AsyncDriver, settings: Settings
+) -> None:
+    """Tried again at a second start, when the first was stopped, it never takes the place of
+    anyone there by then."""
+    archive = await a_backup(client, settings)
+    held = {person["id"] for person in (await client.get("/api/graph")).json()["people"]}
+    async with driver.session(database=settings.neo4j_database) as session:
+        await session.run("MATCH (p:Person) DETACH DELETE p")
+
+    added = ""
+    for expected in (held, held):
+        app = create_app(settings.model_copy(update={"restore_first": archive}))
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as opened:
+                people = (await opened.get("/api/graph")).json()["people"]
+                assert {person["id"] for person in people} == expected | {added} - {""}
+                if not added:
+                    added = (await create_person(opened, "Added since"))["id"]
+
+
+async def test_a_restore_that_cant_back_up_first_says_why_in_plain_words(
+    client: httpx.AsyncClient, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    good = await a_backup(client, settings)
+
+    async def full(*_: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("ancestree.exchange.restore.create_backup", full)
+    message = await refused(client, settings, good)
+    assert message.endswith(": the disk is full."), message
 
 
 def rezip(source: Path, target: Path, change: dict[str, bytes | None]) -> None:
@@ -228,3 +295,98 @@ async def test_an_archive_from_a_newer_ancestree_is_refused(
     rezip(good, newer, {"manifest.json": json.dumps(manifest).encode()})
 
     assert "newer AncesTree" in await refused(client, settings, newer)
+
+
+async def test_a_backup_damaged_inside_is_said_to_be_damaged(
+    client: httpx.AsyncClient, settings: Settings
+) -> None:
+    """A disk that fails changes bytes inside the archive: they no longer unpack, and Python
+    raises zlib's own error for them, not the archive's."""
+    good = await a_backup(client, settings)
+    data = bytearray(good.read_bytes())
+    with ZipFile(good) as archive:
+        info = archive.getinfo("graph.json")
+    start = info.header_offset + 30 + len(info.filename)
+    data[start : start + 20] = b"\xff" * 20
+    damaged = good.with_name("damaged-inside.zip")
+    damaged.write_bytes(data)
+
+    assert "damaged" in await refused(client, settings, damaged)
+    checked = await client.post(f"/api/backups/{damaged.name}/check")
+    assert checked.status_code == 422, checked.text
+
+
+@pytest.mark.parametrize(
+    ("at", "value"),
+    [(6, 1), (8, 99)],  # locked with a zip's own password; packed in a way no one knows
+    ids=["locked", "packed oddly"],
+)
+async def test_an_archive_ancestree_never_makes_is_refused(
+    client: httpx.AsyncClient, settings: Settings, at: int, value: int
+) -> None:
+    good = await a_backup(client, settings)
+    data = bytearray(good.read_bytes())
+    entry = data.find(b"PK\x01\x02")  # the list at the archive's end: graph.json is its first
+    assert data[30:40] == data[entry + 46 : entry + 56] == b"graph.json"
+    data[at] = data[entry + at + 2] = value
+    odd = good.with_name("odd.zip")
+    odd.write_bytes(data)
+
+    assert "damaged" in await refused(client, settings, odd)
+
+
+async def test_a_backup_whose_day_has_no_time_zone_leaves_the_others_in_the_list(
+    client: httpx.AsyncClient, settings: Settings
+) -> None:
+    good = await a_backup(client, settings)
+    with ZipFile(good) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+    manifest["created_at"] = "2026-01-01T00:00:00"
+    odd = good.with_name("ancestree-backup-2026-01-01T00-00-00.zip")
+    rezip(good, odd, {"manifest.json": json.dumps(manifest).encode()})
+
+    listed = await client.get("/api/backups")
+
+    assert listed.status_code == 200, listed.text
+    assert good.name in [backup["name"] for backup in listed.json()["backups"]]
+
+
+async def test_a_file_thats_no_backup_is_refused_by_no_name_of_the_apps_own(
+    client: httpx.AsyncClient,
+) -> None:
+    sent = await client.post("/api/backups", files={"file": ("holiday.zip", b"not a zip at all")})
+    assert sent.status_code == 422, sent.text
+    message = sent.json()["detail"]["message"]
+    assert "isn't an AncesTree backup" in message
+    assert ".partial" not in message
+
+
+@pytest.mark.parametrize(
+    ("of", "changed"),
+    [
+        ("people", {"created_at": "not a time"}),
+        ("people", {"something": 2**70}),
+        ("people", {"something": {"nested": 1}}),
+        ("relationship_kinds", {"label": None}),
+    ],
+    ids=["no time", "too big a number", "nested", "a kind with no name"],
+)
+async def test_what_the_database_or_the_app_couldnt_hold_is_refused(
+    client: httpx.AsyncClient, settings: Settings, of: str, changed: dict[str, Any]
+) -> None:
+    good = await a_backup(client, settings)
+    with ZipFile(good) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        graph = json.loads(archive.read("graph.json"))
+    before = (await client.get("/api/graph")).json()
+    graph[of][0] |= changed
+    data = json.dumps(graph).encode()
+    manifest["sha256"]["graph.json"] = hashlib.sha256(data).hexdigest()
+    odd = good.with_name("odd.zip")
+    rezip(good, odd, {"graph.json": data, "manifest.json": json.dumps(manifest).encode()})
+
+    response = await client.post(f"/api/backups/{odd.name}/restore")
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "bad_archive"
+    assert (await client.get("/api/graph")).json() == before

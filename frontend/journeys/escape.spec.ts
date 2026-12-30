@@ -53,6 +53,8 @@ test("Esc closes each dialog of the person panel, and only that", async ({ page 
     await escapes(page, page.getByRole("menu", { name: "More" }), { under, back });
     await back.click();
     await page.getByRole("menuitem", { name: "Same person as…" }).click();
+    // What's typed goes in the box at once, the menu's button not taking the focus back.
+    await expect(page.getByRole("textbox", { name: "Search for the same person" })).toBeFocused();
     await escapes(
       page,
       page.getByRole("dialog", { name: "Is Rokiah binti Salleh in the tree twice?" }),
@@ -262,33 +264,90 @@ test("Esc in Is that where they live? keeps editing", async ({ page }) => {
   await expect(add).toBeFocused();
 });
 
+// The story editor's own box for a link takes the keyboard as it opens, and Esc closes it, then
+// the story. Once, a web address typed as it opened went into the story, and the box with it; and
+// Esc closed neither. Back in the text, the box closes by itself a moment later.
+test("Add a link takes the address typed, and Esc closes its box, then the story", async ({
+  page,
+}) => {
+  await page.goto("/tree");
+  const panel = await findPerson(page, "Rokiah binti Salleh");
+  await panel.getByRole("tab", { name: "Life story" }).click();
+  await panel.getByRole("button", { name: "Write", exact: true }).click();
+  const story = page.getByRole("dialog", { name: "Rokiah binti Salleh: life story" });
+  const text = story.locator('[contenteditable="true"]').first();
+  await text.click();
+  await story.getByRole("button", { name: "Add a link" }).first().click();
+  const address = page.getByLabel("Web address");
+  await expect(address).toBeFocused();
+  await page.keyboard.type("https://example.org");
+  await expect(address).toHaveValue("https://example.org");
+
+  await page.keyboard.press("Escape");
+  await expect(address).toBeHidden();
+  await expect(story).toBeVisible();
+  await expect(text).not.toContainText("example.org");
+  await page.keyboard.press("Escape");
+  await expect(story).toBeHidden();
+});
+
+// Words about someone are saved only by Save: Esc, a click beside the window or on a relative's
+// name once threw them away unasked. Nothing is saved here.
+test("words about someone are asked about before a life story closes on them", async ({ page }) => {
+  await page.goto("/tree");
+  const panel = await findPerson(page, "Rokiah binti Salleh");
+  await panel.getByRole("button", { name: "Life story", exact: true }).click();
+  const story = page.getByRole("dialog", { name: "Rokiah binti Salleh: life story" });
+  await story.getByRole("button", { name: "Read", exact: true }).click();
+  await story.getByRole("button", { name: "Add your words" }).click();
+  const words = story.getByRole("textbox", { name: "Your words about Rokiah binti Salleh" });
+  await words.fill("She sang while she cooked.");
+  const asking = page.getByRole("alertdialog", { name: "Discard your changes?" });
+  const relative = story.getByRole("region", { name: "Their family" }).getByRole("button").first();
+  for (const leave of [
+    () => page.keyboard.press("Escape"),
+    () => page.mouse.click(300, 8), // above it: at 800 wide, it fills the width
+    () => relative.click(),
+  ]) {
+    await leave();
+    await expect(asking).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(asking).toBeHidden();
+    await expect(words).toHaveValue("She sang while she cooked.");
+  }
+  await relative.click();
+  await asking.getByRole("button", { name: "Discard" }).click();
+  await expect(story).toBeHidden();
+  await expect(page.getByRole("dialog", { name: /life story$/ })).toBeVisible();
+});
+
 // The card after dragging a link from one person onto another: it has a name and a close
 // button, takes the focus, and Esc closes it, giving the focus back. It once had none of them.
 // The tree's people have no name to find them by yet: they're found as `.react-flow__node`,
 // by the words under their photo. Nothing is linked.
 test("the card after dragging a link: named, focused, and closed by Esc", async ({ page }) => {
   await page.goto("/tree");
-  // Rokiah's husband Yusof (Pak Ngah) and Lina, near her, in view at both sizes once her panel
-  // is closed.
+  // Rokiah's husband Yusof (Pak Ngah), and Zulkifli to the right of them: in view at both sizes
+  // once her panel is closed, whether the tree flew to her before it opened or after.
   const panel = await findPerson(page, "Rokiah binti Salleh");
   await panel.getByRole("button", { name: "Close the panel" }).click();
   await treeStill(page); // it glides to her first
   const person = (name: string) => page.locator(".react-flow__node").filter({ hasText: name });
   await person("Yusof bin Ismail").hover(); // his link's arrow shows
   const from = await person("Yusof bin Ismail").locator('[data-handleid="link"]').boundingBox();
-  const onto = await person("Lina binti Zakaria").boundingBox();
-  if (!from || !onto) throw new Error("Yusof or Lina isn't in view");
+  const onto = await person("Zulkifli bin Hassan").boundingBox();
+  if (!from || !onto) throw new Error("Yusof or Zulkifli isn't in view");
   await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
   await page.mouse.down();
   await page.mouse.move(onto.x + onto.width / 2, onto.y + 30, { steps: 10 });
   const before = await page.evaluateHandle(() => document.activeElement);
   await page.mouse.up();
 
-  const card = page.getByRole("dialog", { name: "Link Pak Ngah and Lina" });
+  const card = page.getByRole("dialog", { name: "Link Pak Ngah and Zul" });
   await expect(card).toBeVisible();
   await expect(card).toBeFocused();
   await expect(card.getByRole("button", { name: "Close" })).toBeVisible();
-  await expect(card.getByText("Pak Ngah is Lina's …")).toBeVisible();
+  await expect(card.getByText("Pak Ngah is Zul's …")).toBeVisible();
 
   await page.keyboard.press("Escape");
   await expect(card).toBeHidden();

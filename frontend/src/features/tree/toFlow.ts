@@ -238,7 +238,10 @@ export function toFlow(
       data: { children: true },
     });
   }
-  const all = edges as Edge[] as TreeEdge[];
+  // Drawn, never read out: who is whose is in the panel, in words. Left to React Flow, a screen
+  // reader says each line as "Edge from" one long id "to" another.
+  const unread = { "aria-hidden": true } as const;
+  const all = edges.map((edge) => ({ ...edge, domAttributes: unread })) as Edge[] as TreeEdge[];
   if (route) return { nodes, edges: routeLinks(graph, nodes, all) };
   if (!routes?.size) return { nodes, edges: all };
   return {

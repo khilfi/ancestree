@@ -9,8 +9,9 @@ from pydantic import AfterValidator, BaseModel, Field, StringConstraints
 def lines_ended(text: str) -> str:
     """Every line ended with a newline alone, as a story is read back from its file: a carriage
     return alone ends a line there too. So a story is checked as it will be read, never as one
-    thing then read as another (0.8.0)."""
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+    thing then read as another (0.8.0). Nor with the zeroes a power cut leaves for a file's words:
+    one that's nothing else has nothing in it."""
+    return text.replace("\0", "").replace("\r\n", "\n").replace("\r", "\n")
 
 
 Source = Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)]

@@ -11,11 +11,12 @@ reads.
 
 import json
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ancestree.storage.files import atomic_write, write_json
+from ancestree.storage.files import atomic_write, read_when_free, write_json
 
 RECORD = "spreadsheet.json"
 COPY_RECORD = "copy.json"  # from a copy to edit, before it retired
@@ -70,7 +71,7 @@ def read_imports(data_dir: Path) -> list[dict[str, Any]]:
         if path is None:
             continue
         try:
-            records.append(json.loads(path.read_text(encoding="utf-8")))
+            records.append(json.loads(read_when_free(path)))
         except OSError, ValueError:
             continue  # damaged: left out of the list rather than breaking it
     return records
@@ -85,7 +86,7 @@ def _record_path(data_dir: Path, import_id: str) -> Path:
 
 def read_import(data_dir: Path, import_id: str) -> dict[str, Any]:
     path = _record_path(data_dir, import_id)
-    record: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    record: dict[str, Any] = json.loads(read_when_free(path))
     return record
 
 
@@ -99,9 +100,8 @@ def report_file(data_dir: Path, import_id: str) -> Path:
 
 
 def remove_folder(folder: Path) -> None:
-    """An import folder whose import failed, before anything was kept in it."""
-    if folder.is_dir() and not any(folder.iterdir()):
-        folder.rmdir()
+    """An import folder whose import failed: made for it, so all that's in it goes too."""
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 def save_sent_import(

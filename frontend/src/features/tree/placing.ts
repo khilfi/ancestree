@@ -120,6 +120,7 @@ type Spot = { id: string; point: Point };
  *  a number, its column times 2²⁰ and its row: a tree spans far fewer cells than that. */
 class Grid {
   private readonly cells = new Map<number, Spot[]>();
+  private readonly spots: Spot[] = [];
   constructor(private readonly size: number) {}
 
   private cell(value: number): number {
@@ -127,13 +128,19 @@ class Grid {
   }
 
   add(id: string, point: Point): void {
-    append(this.cells, this.cell(point.x) * 1_048_576 + this.cell(point.y), { id, point });
+    const spot = { id, point };
+    append(this.cells, this.cell(point.x) * 1_048_576 + this.cell(point.y), spot);
+    this.spots.push(spot);
   }
 
   near(point: Point, within: number): Spot[] {
-    const found: Spot[] = [];
     const [top, bottom] = [this.cell(point.y - within), this.cell(point.y + within)];
-    for (let x = this.cell(point.x - within); x <= this.cell(point.x + within); x++) {
+    const [left, right] = [this.cell(point.x - within), this.cell(point.x + within)];
+    // Under a very big fan there are more cells than photos, a million and more: each photo.
+    if (within > this.size && (right - left + 1) * (bottom - top + 1) > this.spots.length)
+      return this.spots.filter((spot) => distance(spot.point, point) < within);
+    const found: Spot[] = [];
+    for (let x = left; x <= right; x++) {
       for (let y = top; y <= bottom; y++) {
         for (const spot of this.cells.get(x * 1_048_576 + y) ?? []) {
           if (distance(spot.point, point) < within) found.push(spot);
@@ -173,7 +180,10 @@ function search<T>(
       }
     }
   }
-  return place(steps.out, 0); // nothing fits: as far out as it went
+  // Nothing fits near, as inside a very big family: straight out, further each time, past it.
+  let out = steps.out;
+  for (let tries = 0; tries < 40 && !fits(place(out, 0)); tries++) out = Math.ceil(out * 1.1);
+  return place(out, 0);
 }
 
 // --- Discs ----------------------------------------------------------------------------------
@@ -188,6 +198,20 @@ function discs(graph: Graph, open: ReadonlySet<string>): RingLayout {
     const radii = layout.rings.filter((ring) => ring.unit === unit).map((ring) => ring.radius);
     placed.set(unit, { middle, outer: Math.max(0, ...radii) + SPACING });
   }
+  // With no ring, or none past them, the ends of the middle's row say how far it reaches.
+  const endOf = (point: Point, middle: Point) => distance(point, middle) + SPACING / 2;
+  for (const [id, point] of layout.points) {
+    const disc = placed.get(unitOf(id));
+    if (disc) disc.outer = Math.max(disc.outer, endOf(point, disc.middle));
+  }
+  // Those not linked yet, in their tray, are kept off too.
+  const { tray } = layout;
+  const offTray = (candidate: Point, outer: number) =>
+    !tray ||
+    distance(candidate, {
+      x: Math.min(Math.max(candidate.x, tray.x), tray.x + tray.width),
+      y: Math.min(Math.max(candidate.y, tray.y), tray.y + tray.height),
+    }) >= outer;
 
   for (const cluster of clustersOf(graph)) {
     if (!opens(layout, cluster, open)) continue;
@@ -195,7 +219,9 @@ function discs(graph: Graph, open: ReadonlySet<string>): RingLayout {
     const anchor = unit.anchor ?? "";
     const anchorAt = layout.points.get(anchor) ?? { x: 0, y: 0 };
     const local = unitLayout(unit, cluster.seatOf, [...cluster.members, anchor]);
-    const outer = Math.max(...local.radii) + SPACING;
+    let outer = Math.max(...local.radii) + SPACING;
+    for (const point of local.points.values())
+      outer = Math.max(outer, endOf(point, { x: 0, y: 0 }));
     const host = placed.get(unitOf(anchor)) ?? { middle: { x: 0, y: 0 }, outer: 0 };
     // First straight out from the host's middle through its person, just past the host, as
     // it was before. Then around the host and out, until it meets nothing.
@@ -205,6 +231,7 @@ function discs(graph: Graph, open: ReadonlySet<string>): RingLayout {
       { out: 400, around: 15 },
       (out, turn) => toward(host.middle, away + turn, reach + out * (SPACING / 2)),
       (candidate) =>
+        offTray(candidate, outer) &&
         [...placed.values()].every(
           (disc) => distance(disc.middle, candidate) >= disc.outer + outer,
         ),
@@ -443,21 +470,31 @@ function fans(graph: Graph, open: ReadonlySet<string>): Fanned {
         shift,
       );
 
+    // The fan that refused the last place, asked first: inside a very big family it refuses
+    // thousands in a row.
+    let inTheWay: PlacedFan | null = null;
     const fits = (fan: PlacedFan) => {
+      for (const point of inTheWay ? fan.points.values() : [])
+        if (inTheWay && inFan(inTheWay, point, SPACING / 2)) return false;
       const reach = reachOf(fan);
-      const near = placed.filter(
-        (other) => distance(other.fan.apex, fan.apex) < other.reach + reach,
-      );
-      for (const [id, point] of fan.points) {
-        if (photos.near(point, CLEAR).some((other) => other.id !== id)) return false;
-        if (!outside(point)) return false;
-        if (near.some((other) => inFan(other.fan, point, SPACING / 2))) return false;
-      }
-      // Nobody else under its arcs, and its arcs clear of the other fans'.
+      // Nobody else under its arcs: before its own people, who may be over a thousand.
       const under = photos
         .near(fan.apex, reach)
         .some((other) => !fan.points.has(other.id) && inFan(fan, other.point, SPACING / 2));
       if (under) return false;
+      const near = placed.filter(
+        (other) => distance(other.fan.apex, fan.apex) < other.reach + reach,
+      );
+      for (const [id, point] of fan.points) {
+        const over = near.find((other) => inFan(other.fan, point, SPACING / 2));
+        if (over) {
+          inTheWay = over.fan;
+          return false;
+        }
+        if (photos.near(point, CLEAR).some((other) => other.id !== id)) return false;
+        if (!outside(point)) return false;
+      }
+      // And its arcs clear of the other fans'.
       const arcs = alongFan(fan);
       return near.every(
         (other) =>
@@ -608,9 +645,19 @@ function tucked(graph: Graph, open: ReadonlySet<string>): RingLayout {
   const partnersOf = new Map<string, string[]>();
   const parentOf = new Map<string, string>();
   const depthOf = new Map<string, number>();
+  // Where someone is in the merged tree: their own place, or their partner's.
+  const placeOf = (id: string): string => {
+    const partner = seats[id]?.partner_of;
+    return partner ? placeOf(partner) : id;
+  };
   const join = (id: string, seat: Seat | undefined, parent: string, inside: Set<string>) => {
     if (seat?.partner_of && inside.has(seat.partner_of)) append(partnersOf, seat.partner_of, id);
-    else {
+    else if (seat?.partner_of) {
+      // Married to the person their family hangs from (her first husband): beside her there.
+      const beside = placeOf(seat.partner_of);
+      append(partnersOf, beside, id);
+      depthOf.set(id, depthOf.get(beside) ?? 1);
+    } else {
       append(childrenOf, parent, id);
       parentOf.set(id, parent);
     }
@@ -630,8 +677,6 @@ function tucked(graph: Graph, open: ReadonlySet<string>): RingLayout {
     for (const child of childrenOf.get(id) ?? []) measure(child, depth + 1);
   };
   for (const unit of mains) if (unit.centre[0]) measure(unit.centre[0], 0);
-  // Where someone is in the merged tree: their own place, or their partner's.
-  const placeOf = (id: string) => seats[id]?.partner_of ?? id;
 
   for (const cluster of clustersOf(graph)) {
     if (!opens(layout, cluster, open)) continue;
@@ -659,10 +704,15 @@ function tucked(graph: Graph, open: ReadonlySet<string>): RingLayout {
     for (const id of members) {
       if (id === root) continue;
       const seat = seatOf(id);
-      join(id, seat, seat?.parent && inside.has(seat.parent) ? seat.parent : root, inside);
+      // A child of the person it hangs from is among theirs, a ring further out than them.
+      const under = seat?.parent === anchor ? place : root;
+      join(id, seat, seat?.parent && inside.has(seat.parent) ? seat.parent : under, inside);
     }
     for (const id of members) childrenOf.get(id)?.sort(byOrder);
     measure(root, (depthOf.get(host) ?? 0) + 1);
+    for (const id of members) {
+      if (id !== root && parentOf.get(id) === place) measure(id, (depthOf.get(place) ?? 0) + 1);
+    }
     // Shown now, so that a family hanging off one of them opens too; placed below.
     for (const id of members) layout.points.set(id, { x: 0, y: 0 });
   }
@@ -671,7 +721,8 @@ function tucked(graph: Graph, open: ReadonlySet<string>): RingLayout {
   layout.rings = [];
   const merged = (id: string): Seat | undefined => {
     const seat = seats[id];
-    if (!seat || seat.partner_of) return seat;
+    if (seat?.partner_of) return { ...seat, partner_of: placeOf(seat.partner_of) };
+    if (!seat) return seat;
     const parent = parentOf.get(id) ?? null;
     return { ...seat, parent, order: parent ? (childrenOf.get(parent) ?? []).indexOf(id) : 0 };
   };

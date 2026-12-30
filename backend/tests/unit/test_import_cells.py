@@ -14,6 +14,7 @@ from ancestree.importing.cells import (
     read_location,
     read_mentions,
     read_place,
+    read_remove,
     read_text,
     spouse_status,
     written_date,
@@ -49,6 +50,13 @@ def test_living_is_yes_no_or_worked_out() -> None:
     assert read_living("") is None
     with pytest.raises(CellError):
         read_living("maybe")
+
+
+def test_remove_takes_someone_out_only_where_it_says_so() -> None:
+    assert [read_remove(said) for said in ("yes", "X", "Buang")] == [True] * 3
+    assert [read_remove(said) for said in ("", "no", "Tidak", "0")] == [False] * 4
+    with pytest.raises(CellError):
+        read_remove("maybe")
 
 
 def test_dates_are_read_as_the_app_reads_typed_dates() -> None:

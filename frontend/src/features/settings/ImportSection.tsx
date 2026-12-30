@@ -10,6 +10,8 @@ import {
 import { useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { toast } from "sonner";
+import { useKeepersAlone } from "@/api/familyFolder";
+import { LookAgainError } from "@/api/lookAgain";
 import {
   downloadImportReport,
   downloadTemplate,
@@ -46,7 +48,7 @@ import { count, Group, LeftOut, Question, quoted, Review, Row, SecondLook, when 
 const COLUMNS: [string, string, string][] = [
   [
     "ID",
-    "Empty, or a short tag of your own so other rows can point at this person. Someone exported from AncesTree keeps their ID, so they're recognised.",
+    "Empty, or a short tag of your own so other rows can point at this person. In a spreadsheet an older AncesTree made, keep the IDs: people are recognised by them.",
     "P1",
   ],
   ["Full name", "The only column that must be filled in.", "Ismail bin Ahmad"],
@@ -58,7 +60,7 @@ const COLUMNS: [string, string, string][] = [
     "14/3/1938 · 3/1938 · 1938 · c. 1938 · before 1900 · 1910-1915",
   ],
   [
-    "Birthplace, Death place, Lives in",
+    "Birthplace, Lives in",
     "Town and state; add the country when it isn't Malaysia.",
     "Kota Bharu, Kelantan · Jakarta, Indonesia",
   ],
@@ -234,6 +236,7 @@ function EarlierImport({
   busy: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const keepers = useKeepersAlone();
   const gone = item.people - item.people_present;
   const anything =
     item.people_present > 0 ||
@@ -290,14 +293,16 @@ function EarlierImport({
             <DownloadIcon />
             Report
           </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={busy || item.taken_back_at !== null || !anything}
-            onClick={() => onTakeBack(item)}
-          >
-            Take back…
-          </Button>
+          {!keepers && (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy || item.taken_back_at !== null || !anything}
+              onClick={() => onTakeBack(item)}
+            >
+              Take back…
+            </Button>
+          )}
         </span>
       </div>
       {open && (
@@ -470,6 +475,8 @@ export function placedWords(placed: Placed): string {
  * from there. The import is one Undo step, and Take back later undoes it all.
  */
 export function ImportSection() {
+  // On a relative's computer the engine refuses an import: said before a file is chosen.
+  const keepers = useKeepersAlone();
   const [file, setFile] = useState<File | null>(null);
   const [token, setToken] = useState(0);
   const [answers, setAnswers] = useState<Record<string, string>>({});
@@ -492,7 +499,7 @@ export function ImportSection() {
   function importNow() {
     if (!file || !shown) return;
     run.mutate(
-      { file, answers, chosen: [...tickedIds(changes, ticks)] },
+      { file, answers, shown: changes, chosen: [...tickedIds(changes, ticks)] },
       {
         onSuccess: (done) => {
           toast.success(`Imported from ${shown.file_name}: ${imported(done)}.`, {
@@ -511,7 +518,10 @@ export function ImportSection() {
           });
           reset(null);
         },
-        onError: showError,
+        onError: (error) => {
+          if (error instanceof LookAgainError) setTicks((now) => error.without(now));
+          showError(error);
+        },
       },
     );
   }
@@ -523,10 +533,16 @@ export function ImportSection() {
           <h2 className="font-semibold">Import from a spreadsheet</h2>
           <p className="max-w-2xl text-sm text-faint">
             Bring in people from a spreadsheet: a branch a cousin typed up, or corrections and
-            additions sent back on an export. You tick what should happen before anything changes,
+            additions a relative sends back. You tick what should happen before anything changes,
             and the whole import can be undone.
           </p>
           <HowDoesThisWork at="import" />
+          {keepers === "keeper" && (
+            <p className="max-w-2xl rounded-md bg-highlight-soft px-3 py-2 text-sm text-highlight-soft-foreground">
+              Only the family's keeper brings people in from a spreadsheet: send them the file. What
+              they bring in arrives here from the family folder.
+            </p>
+          )}
         </div>
 
         <div className="space-y-2">
@@ -545,7 +561,7 @@ export function ImportSection() {
           </div>
           <p className="text-sm text-faint">
             The example is the example family, every column filled in, to show what a spreadsheet
-            can hold. A spreadsheet exported from AncesTree can be edited and imported too: the
+            can hold. A spreadsheet an older AncesTree made can be edited and imported too: the
             people already here are recognised by their IDs, what was changed in the file is offered
             for you to tick, and Remove marks someone to take out. Save it from Excel as “CSV
             UTF-8”.
@@ -553,30 +569,32 @@ export function ImportSection() {
           <ColumnGuide />
         </div>
 
-        <div className="space-y-2">
-          <h3 className="text-sm font-medium">2. Choose the filled-in file</h3>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" onClick={() => input.current?.click()}>
-              <UploadIcon />
-              {file ? "Choose another file…" : "Choose a file…"}
-            </Button>
-            {file && <span className="text-sm text-muted-foreground">{file.name}</span>}
+        {!keepers && (
+          <div className="space-y-2">
+            <h3 className="text-sm font-medium">2. Choose the filled-in file</h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="outline" size="sm" onClick={() => input.current?.click()}>
+                <UploadIcon />
+                {file ? "Choose another file…" : "Choose a file…"}
+              </Button>
+              {file && <span className="text-sm text-muted-foreground">{file.name}</span>}
+            </div>
+            <input
+              ref={input}
+              type="file"
+              accept=".csv,.tsv,.txt,.xlsx,.xls,.ods,.numbers,text/csv,text/plain,text/tab-separated-values"
+              className="hidden"
+              onChange={(event) => {
+                const next = event.target.files?.[0];
+                event.target.value = "";
+                if (next) {
+                  reset(next);
+                  setToken((now) => now + 1);
+                }
+              }}
+            />
           </div>
-          <input
-            ref={input}
-            type="file"
-            accept=".csv,.tsv,.txt,text/csv,text/plain,text/tab-separated-values"
-            className="hidden"
-            onChange={(event) => {
-              const next = event.target.files?.[0];
-              event.target.value = "";
-              if (next) {
-                reset(next);
-                setToken((now) => now + 1);
-              }
-            }}
-          />
-        </div>
+        )}
 
         {file && (
           <div className="space-y-3">

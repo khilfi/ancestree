@@ -1,17 +1,16 @@
-import { useDesktopUpdate } from "@/api/desktop";
+import { useRunByHand } from "@/api/desktop";
 import { inWords } from "@/api/errors";
 import { Button } from "@/components/ui/button";
 
 /** What to do when the app can't reach its server. The desktop app's pages come from its own
  *  engine, so there it means opening the app again; in a browser, starting the server. */
 export function StartAdvice() {
-  const desktop = useDesktopUpdate().data;
-  return desktop ? (
-    <>Quit AncesTree from its icon by the clock, then open it again.</>
-  ) : (
+  return useRunByHand() ? (
     <>
       Is the backend running? Start it with <code>scripts\dev.ps1</code>.
     </>
+  ) : (
+    <>Quit AncesTree from its icon by the clock, then open it again.</>
   );
 }
 

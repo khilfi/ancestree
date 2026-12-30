@@ -150,3 +150,14 @@ describe("a couple's adopted and foster children", () => {
     ]);
   });
 });
+
+describe("a line, to a screen reader", () => {
+  it("isn't read out: React Flow would say each as an edge from one id to another", () => {
+    const edges = flow(
+      ["ali", "siti", "anak"],
+      [married("ali", "siti"), parent("ali", "anak"), parent("siti", "anak")],
+    );
+    expect(edges.length).toBe(2);
+    expect(edges.every((edge) => edge.domAttributes?.["aria-hidden"] === true)).toBe(true);
+  });
+});

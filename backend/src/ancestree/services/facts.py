@@ -9,6 +9,7 @@ import re
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date
+from itertools import combinations
 from statistics import mean
 from typing import Any
 from uuid import UUID
@@ -49,7 +50,7 @@ from ancestree.services.graph import birth_region, build_graph
 from ancestree.services.kinship import family_from_rows
 from ancestree.storage.settings import read_tree_settings
 
-EVERYONE_AT_SIZE = 600  # up to this many, the longest chain is found exactly
+EVERYONE_AT_SIZE = 600  # up to this many, the longest chain and the farthest are found exactly
 TOP = 5  # names and places listed
 
 # Words before a name that aren't the name: honorifics and titles. Hereditary names such as
@@ -231,7 +232,9 @@ def _generations(family: _Family, layout: GraphLayout) -> list[GenerationCount]:
         anchor = standing.get(str(unit.anchor))
         if anchor is None:
             continue
-        shift = anchor[1] - (unit.anchor_seat.generation if unit.anchor_seat else anchor[1])
+        # Someone with no place in it, such as a guardian: it moves as the family they're in does.
+        own = unit.anchor_seat or layout.seats[unit.anchor]
+        shift = anchor[1] - own.generation
         for person, generation in members[unit.id]:
             standing[person] = (anchor[0], generation + shift)
     counts = Counter(
@@ -318,31 +321,40 @@ def _biggest_family(family: _Family) -> Parents | None:
     )
 
 
+def _descendants(family: _Family, root: str) -> dict[str, int]:
+    """Someone and their descendants by birth, each with how many generations down."""
+    depth = {root: 0}
+    queue = deque([root])
+    while queue:
+        person = queue.popleft()
+        for child in family.children.get(person, []):
+            if child not in depth:
+                depth[child] = depth[person] + 1
+                queue.append(child)
+    return depth
+
+
 def _most_descendants(family: _Family) -> Descendants | None:
     """Someone at the top of a line has more descendants than anyone below them, so only
-    those without parents are counted."""
+    those without parents are counted, or whose parents aren't known."""
     best: tuple[int, int, str] | None = None  # (descendants, generations, person)
-    counted: dict[str, tuple[int, int]] = {}
     for root in family.real:
-        if family.parents.get(root):
+        if any(not family.placeholder(p) for p in family.parents.get(root, ()) if p in family.rows):
             continue
-        depth = {root: 0}
-        queue = deque([root])
-        while queue:
-            person = queue.popleft()
-            for child in family.children.get(person, []):
-                if child not in depth:
-                    depth[child] = depth[person] + 1
-                    queue.append(child)
-        counted[root] = (len(depth) - 1, max(depth.values()))
-        key = (counted[root][0], counted[root][1], root)
+        depth = _descendants(family, root)
+        key = (len(depth) - 1, max(depth.values()), root)
         if best is None or (key[0], key[1]) > (best[0], best[1]):
             best = key
     if best is None or best[0] == 0:
         return None
     count, generations, person = best
     # A couple at the top shares their descendants: both are named.
-    partners = [p for p in family.spouses.get(person, ()) if counted.get(p) == (count, generations)]
+    theirs = _descendants(family, person).keys() - {person}
+    partners = [
+        p
+        for p in sorted(family.spouses.get(person, ()))
+        if not family.placeholder(p) and _descendants(family, p).keys() - {p} == theirs
+    ]
     people = [person, *partners[:1]]
     return Descendants(
         people=[
@@ -407,7 +419,11 @@ def _longest_chain(family: _Family) -> tuple[str, str, int] | None:
 
 def _farthest_by_blood(family: _Family) -> tuple[str, str] | None:
     """The two blood relatives furthest apart: cousins of the highest degree, then the most
-    times removed. For each ancestor, the deepest descendants down two different children."""
+    times removed. Exact for a family your size. At 2,000, for each ancestor, the deepest
+    descendants down two different children: close, but where cousins married the two may be
+    nearer another way."""
+    if len(family.rows) <= EVERYONE_AT_SIZE:
+        return _farthest_pair(family)
     deepest: dict[str, tuple[int, str]] = {}
 
     def deep(person: str) -> tuple[int, str]:
@@ -434,6 +450,33 @@ def _farthest_by_blood(family: _Family) -> tuple[str, str] | None:
             continue
         score = (near_depth, far_depth - near_depth)
         if best is None or score > best[0]:
+            best = (score, near, far)
+    return (best[1], best[2]) if best else None
+
+
+def _farthest_pair(family: _Family) -> tuple[str, str] | None:
+    """Every two people, as near as they are by their closest ancestor."""
+    above: dict[str, dict[str, int]] = {}  # each with their ancestors, and how far up
+    for person in family.real:
+        above[person] = {person: 0}
+        queue = deque([person])
+        while queue:
+            child = queue.popleft()
+            for parent in family.parents.get(child, ()):
+                if parent not in above[person]:
+                    above[person][parent] = above[person][child] + 1
+                    queue.append(parent)
+    best: tuple[tuple[int, int], str, str] | None = None
+    for a, b in combinations(sorted(family.real), 2):
+        shared = above[a].keys() & above[b].keys()
+        if not shared:
+            continue
+        up, down = min(
+            ((above[a][x], above[b][x]) for x in shared), key=lambda way: (sum(way), max(way))
+        )
+        near, far = (a, b) if up <= down else (b, a)
+        score = (min(up, down), abs(up - down))
+        if score[0] and (best is None or score > best[0]):  # 0: one is the other's ancestor
             best = (score, near, far)
     return (best[1], best[2]) if best else None
 
@@ -503,6 +546,7 @@ def _this_month(family: _Family, today: date) -> list[Anniversary]:
             and born.month == today.month
             and born.qualifier is DateQualifier.EXACT
             and born.year
+            and born.year < today.year  # born this month: no birthday yet
         ):
             found.append(
                 Anniversary(

@@ -43,6 +43,7 @@ from pmtiles.tile import (
 from ancestree.domain.map import Lookup, PackKey
 from ancestree.domain.plain import plainly
 from ancestree.maps.online import OpenFreeMap
+from ancestree.storage.files import moved, read_when_free, write_json
 
 log = logging.getLogger(__name__)
 
@@ -228,15 +229,15 @@ def fetch(
         try:
             _fetch_rest(pack, part, progress)
         except urllib.error.HTTPError as error:
-            if error.code == 416:  # longer than the pack: start again
-                part.unlink(missing_ok=True)
-            # Only what can pass is tried again: GitHub busy, or a request that took too long.
-            lasting = 400 <= error.code < 500 and error.code not in (408, 416, 429)
-            if lasting or attempt == tries - 1:
-                why = f"the server answered {error.code} ({error.reason})"
-                raise PackError(f"{pack.title} couldn't be fetched: {why}") from error
-            pause(5 * 2**attempt)
-            continue
+            # Nothing past what's here (416): all of it came, before it could be checked.
+            if error.code != 416:
+                # Only what can pass is tried again: GitHub busy, or a request that took too long.
+                lasting = 400 <= error.code < 500 and error.code not in (408, 429)
+                if lasting or attempt == tries - 1:
+                    why = f"the server answered {error.code} ({error.reason})"
+                    raise PackError(f"{pack.title} couldn't be fetched: {why}") from error
+                pause(5 * 2**attempt)
+                continue
         except (OSError, HTTPException) as error:  # no internet, or cut off
             if attempt == tries - 1:
                 why = "no internet, or the connection broke"
@@ -244,7 +245,7 @@ def fetch(
             pause(5 * 2**attempt)
             continue
         if pack.matches(part):
-            part.replace(target)  # only a whole, checked pack ever gets its name
+            moved(part, target)  # only a whole, checked pack ever gets its name
             return target
         part.unlink(missing_ok=True)
         if afresh:
@@ -352,15 +353,13 @@ class PackStore:
 
     def _chosen(self) -> dict[str, Any]:
         try:
-            chosen = json.loads((self.folder / CHOSEN).read_text(encoding="utf-8"))
+            chosen = json.loads(read_when_free(self.folder / CHOSEN))
         except OSError, ValueError:
             return {}
         return chosen if isinstance(chosen, dict) else {}
 
     def _keep_chosen(self) -> None:
-        self.folder.mkdir(parents=True, exist_ok=True)
-        chosen = {"online": self.online, "lookup": self.lookup}
-        (self.folder / CHOSEN).write_bytes(json.dumps(chosen).encode())
+        write_json(self.folder / CHOSEN, {"online": self.online, "lookup": self.lookup})
 
     def choose_online(self, on: bool) -> None:
         """Turn the map's online extra on or off: OpenFreeMap's tiles, where the packs end."""
@@ -501,7 +500,7 @@ class PackStore:
 
     def tidy(self) -> list[str]:
         """Packs of other builds, and places of another GeoNames copy, left from before an
-        update: removed, and their names said."""
+        update: removed, and their names said. One in use goes another time."""
         every: list[Pack | PlaceFile] = [*PACKS.values(), *PLACE_FILES.values()]
         keep = {name for pack in every for name in (pack.name, pack.name + ".part")}
         found = [
@@ -511,7 +510,11 @@ class PackStore:
         removed = []
         for file in sorted(found):
             if file.name not in keep:
-                file.unlink(missing_ok=True)
+                try:
+                    file.unlink(missing_ok=True)
+                except OSError as error:
+                    log.warning("%s couldn't be removed yet: %s", file.name, error)
+                    continue
                 removed.append(file.name)
         self._changed()
         return removed

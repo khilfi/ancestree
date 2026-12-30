@@ -16,16 +16,17 @@ is carried out (services/imports.py), every link still goes through the app's ow
 - Every change can be left out: new people and links, details, and removals.
 """
 
+import datetime
 import math
 import re
 from collections import defaultdict
-from collections.abc import Callable, Collection, Container, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cached_property, partial
 from typing import Any, Literal
 from uuid import UUID
 
-from ancestree.domain.dates import format_partial_date
+from ancestree.domain.dates import MONTH_NAMES, describe_partial_date, format_partial_date
 from ancestree.domain.imports import (
     ImportChange,
     ImportDifference,
@@ -37,7 +38,7 @@ from ancestree.domain.imports import (
 )
 from ancestree.domain.person import DateQualifier, Gender, PartialDate, Person, Place
 from ancestree.domain.relationship import RelationshipKind, SpouseStatus
-from ancestree.domain.requests import PersonInput
+from ancestree.domain.requests import PersonInput, tidy_name
 from ancestree.exchange.spreadsheet import (
     VERSIONED,
     fingerprint,
@@ -49,17 +50,25 @@ from ancestree.exchange.spreadsheet import (
 from ancestree.importing.cells import (
     CellError,
     Mention,
+    apart,
     limit,
     link_kind,
+    lost,
+    of_the_link,
     read_date,
     read_gender,
     read_living,
     read_location,
+    read_mention,
     read_mentions,
     read_place,
     read_remove,
     read_text,
+    says_alive,
+    says_nothing,
+    separate,
     spouse_status,
+    unlisted,
     written_date,
 )
 from ancestree.importing.names import match_key
@@ -74,30 +83,58 @@ type Ref = tuple[Literal["tree", "new"], str]  # someone in the tree by id, or s
 
 _TITLES = frozenset(
     {"haji", "hj", "hajah", "hjh", "dato'", "dato", "datuk", "datin", "dr", "tuan", "puan"}
-    | {"encik", "en", "cik"}
+    | {"encik", "en", "cik", "tn", "pn"}
+    | (_PASSED := frozenset({"arwah", "allahyarham", "allahyarhamah", "almarhum", "almarhumah"}))
 )
 _PARTICLES = {"b": "bin", "bn": "bin", "bt": "binti", "bte": "binti", "binte": "binti"}
+_PARTICLES |= {"s/o": "a/l", "d/o": "a/p"}
+# Short for the same name, for what looks alike.
+_SHORT_FOR = dict.fromkeys(("mohd", "muhd", "mhd", "moh", "md"), "muhammad") | {"abd": "abdul"}
+_BREAKS = re.compile(r"[,()，、]")  # noqa: RUF001
 _NOT_LETTERS = re.compile(r"[^a-z]")
 _VOWELS = re.compile(r"[aeiouy]")
 _DOUBLED = re.compile(r"(.)\1+")
 
 
 def name_key(name: str) -> str:
-    """How names are compared: capitals, spaces, apostrophes, brackets, a title in front such
-    as Haji, and the spelling of bin and binti don't count."""
-    words = [_PARTICLES.get(word.rstrip("."), word.rstrip(".")) for word in match_key(name).split()]
-    while len(words) > 1 and words[0] in _TITLES:
-        words.pop(0)
+    """How names are compared: capitals, spaces, hyphens, apostrophes, brackets, a title such as
+    Haji or Arwah in front of a name or of the father's, another name after @, and the spelling
+    of bin and binti don't count."""
+    given = match_key(name).replace("-", " ").replace("@", " @ ").split()
+    given = [_PARTICLES.get(word.rstrip("."), word.rstrip(".")) for word in given]
+    words: list[str] = []
+    also_called = False
+    for at, word in enumerate(given):
+        of = word in _PARTICLES.values()
+        also_called = bool(words) and (word == "@" or (also_called and not of))
+        in_front = not words or words[-1] in _PARTICLES.values()
+        title = in_front and word in _TITLES and at + 1 < len(given)
+        if not (also_called or title):
+            words.append(word)
     return " ".join(words)
+
+
+def _has_passed(name: str) -> bool:
+    """Whether a name says so itself: "Arwah Hassan bin Ismail"."""
+    first, _, rest = match_key(name).partition(" ")
+    return bool(rest) and first.rstrip(".") in _PASSED
 
 
 def skeleton(key: str) -> str:
     """A name's consonants, doubled letters once: "hassan bin ismail" and "hasan bin ismael"
-    both give "hsnbnsml". Names that share it but not their key look alike."""
-    letters = _NOT_LETTERS.sub("", key)
+    both give "hsnbnsml", and "mohd ali" what "muhammad ali" does. Names that share it but not
+    their key look alike."""
+    letters = _NOT_LETTERS.sub("", "".join(_SHORT_FOR.get(word, word) for word in key.split(" ")))
     if not letters:
         return ""
     return _DOUBLED.sub(r"\1", letters[0] + _VOWELS.sub("", letters[1:]))
+
+
+def _parts(key: str, nickname: str | None) -> set[str]:
+    """What part of a name finds someone by: its first words, or a nickname."""
+    words = key.split(" ")
+    parts = {" ".join(words[:count]) for count in range(1, len(words))}
+    return parts | {nickname} if nickname else parts
 
 
 _SKELETON_AT_LEAST = 6  # shorter ones ("al" for Ali) would match too many people
@@ -155,19 +192,21 @@ class Tree:
     ) -> None:
         self.props = {str(p["id"]): p for p in people if not p.get("placeholder")}
         self.kinds = dict(kinds)
-        self.parent_links: set[tuple[str, str]] = set()
-        self.spouse_links: set[frozenset[str]] = set()
+        # Each link, and its kind or status; None if it isn't told.
+        self.parent_links: dict[tuple[str, str], str | None] = {}
+        self.spouse_links: dict[frozenset[str], SpouseStatus | None] = {}
         self._parents: dict[str, list[str]] = defaultdict(list)
         self._children: dict[str, list[str]] = defaultdict(list)
         self._spouses: dict[str, list[str]] = defaultdict(list)
         for link in links:
             a, b = str(link["source"]), str(link["target"])
             if link["type"] == "parent":
-                self.parent_links.add((a, b))
+                self.parent_links[(a, b)] = link.get("kind")
                 self._parents[b].append(a)
                 self._children[a].append(b)
             else:
-                self.spouse_links.add(frozenset((a, b)))
+                status = link.get("status")
+                self.spouse_links[frozenset((a, b))] = SpouseStatus(status) if status else None
                 self._spouses[a].append(b)
                 self._spouses[b].append(a)
         self.by_key: dict[str, list[str]] = defaultdict(list)
@@ -187,6 +226,15 @@ class Tree:
                 self.born[pid] = date_from_props("birth", props)
             except ValueError:
                 self.born[pid] = None
+
+    @cached_property
+    def by_part(self) -> dict[str, list[str]]:
+        """Everyone by part of their name (`_parts`)."""
+        found: dict[str, list[str]] = defaultdict(list)
+        for pid, key in self.key.items():
+            for part in _parts(key, self.nickname_key.get(pid)):
+                found[part].append(pid)
+        return found
 
     def name(self, pid: str) -> str:
         return str(self.props[pid]["full_name"])
@@ -317,7 +365,6 @@ class _Row:
     tag: str | None
     data: PersonInput
     key: str
-    mentions: dict[str, list[Mention]]
     # Values that couldn't be read: left out if the row is someone new. For someone already
     # in the tree, a detail changed to one of these stays as it is in the tree.
     unread: list[ImportLeftOut]
@@ -341,7 +388,12 @@ _PLACES = {"Birthplace": "birth_place", "Death place": "death_place", "Lives in"
 _HOUSE = (("Address", "address"), ("Postcode", "postcode"), ("District", "district"))
 _HOUSE_LONGEST = {"address": 300, "postcode": 20, "district": 100}
 _LINK_COLUMNS = ("Spouses", "Parents", "Children")
+_HIJRI = (1200, 1500)  # 1786 to 2077
 _MOST_OPTIONS = 8
+_MOST_ROWS = 12  # listed by number; the rest are counted
+_SHORT_YEAR = re.compile(r"^(?P<a>\d{1,2})[/.-](?P<b>\d{1,2})[/.-](?P<year>\d{2})$")
+_NUMBERS = re.compile(r"^(?P<a>\d{1,2})\s*[/.-]\s*(?P<b>\d{1,2})\s*[/.-]\s*\d{4}$")
+_YEAR_FIRST = re.compile(r"^\d{4}\s*[/.-]")
 _OUT = ImportOption(id="out", label="Leave this link out")
 _SPOUSE_WORDS = {
     SpouseStatus.MARRIED: "married to {}",
@@ -365,9 +417,62 @@ def _zeros_lost(written: str, held: str) -> bool:
     )
 
 
+def _shortened(written: str, held: object) -> bool:
+    """Whether that's a date the tree has, as Excel or LibreOffice shows it and so saves it in a
+    CSV: "3/1950" as "Mar-50", and "12/3/1950" as "12-Mar-50" or "12/03/50", or "03/12/50" on a
+    computer with American settings. Not a change."""
+    if not isinstance(held, PartialDate) or held.year is None or held.month is None:
+        return False
+    if held.qualifier is not DateQualifier.EXACT:
+        return False
+    shown_as = f"{MONTH_NAMES[held.month - 1][:3]}-{held.year % 100:02}"
+    if held.day is not None:
+        numbers = _SHORT_YEAR.match(written.strip())
+        if numbers and int(numbers["year"]) == held.year % 100:
+            day_and_month = (int(numbers["a"]), int(numbers["b"]))
+            return day_and_month in ((held.day, held.month), (held.month, held.day))
+        shown_as = f"{held.day}-{shown_as}"
+    return written.strip().lstrip("0").casefold() == shown_as.casefold()
+
+
+def _turned_round(written: str, held: object, read: object) -> bool:
+    """Whether that's a date the tree has with its day and month turned round, and the year
+    first: Excel, where it writes dates so, takes "1/9/2014" for 9 January, and saves
+    "2014-01-09"."""
+    if not (isinstance(held, PartialDate) and isinstance(read, PartialDate)):
+        return False
+    if not _YEAR_FIRST.match(written.strip()) or held.day is None or held.day == held.month:
+        return False
+    return (read.year, read.month, read.day) == (held.year, held.day, held.month)
+
+
+def _said(row: SheetRow, column: str) -> str:
+    """What a cell says: nothing for a dash or "tiada" in a row filled in by hand. One of an
+    export (it has a Version) is as it was in the tree."""
+    text = row[column]
+    if row["Version"] or (column == "Died" and _maybe_dead(text)):
+        return text
+    return "" if says_nothing(text) and lost(text) is None else text
+
+
+def _maybe_dead(text: str) -> bool:
+    """A "?" or "unknown" under Died: that they died is known, and when isn't."""
+    return "?" in text or "know" in text.casefold() or "tahu" in text.casefold()
+
+
 def _rows(numbers: Sequence[int]) -> str:
+    if len(numbers) > _MOST_ROWS:
+        listed = ", ".join(str(n) for n in numbers[:_MOST_ROWS])
+        return f"rows {listed} and {len(numbers) - _MOST_ROWS} more"
     listed = ", ".join(str(n) for n in numbers[:-1])
     return f"row {numbers[0]}" if len(numbers) == 1 else f"rows {listed} and {numbers[-1]}"
+
+
+def _as_written[T](who: str, found: list[T], name: Callable[[T], str]) -> list[T]:
+    """Of several whose names compare the same, the one written just so: "Ali bin Hassan" is him,
+    and not Haji Ali bin Hassan, his grandfather."""
+    same = [one for one in found if match_key(name(one)) == match_key(who)]
+    return same if len(same) == 1 else found
 
 
 class _Planner:
@@ -387,8 +492,14 @@ class _Planner:
         self._rows: list[_Row] = []
         self._by_tag: dict[str, _Row] = {}
         self._by_name: dict[str, list[_Row]] = defaultdict(list)
+        self._by_part: dict[str, list[_Row]] = defaultdict(list)  # by part of their name
+        self._by_skeleton: dict[str, list[_Row]] = defaultdict(list)
+        self._near: dict[str, Ref | None] = {}  # who a name much like another is, once answered
+        # Full names here that a list of people would be broken up at: "Tan, Ah Kow".
+        self._broken_up: set[str] = set()
         self._skipped: dict[str, _Row] = {}  # rows marked Remove that aren't anyone, by name
         self._named: dict[str, NewPerson] = {}
+        self._said_kept: set[frozenset[str]] = set()  # links the file would change, said once
         self._parents: dict[tuple[Ref, Ref], PlannedLink] = {}
         self._spouses: dict[frozenset[Ref], PlannedLink] = {}
         self._names: dict[str, str] = {}  # new people's names, by key
@@ -408,8 +519,11 @@ class _Planner:
         name: str,
         unread: list[ImportLeftOut],
     ) -> None:
-        text = row[column]
+        text = _said(row, column)
         if not text:
+            return
+        if (why := lost(text)) is not None:
+            unread.append(ImportLeftOut(row=row.number, column=column, written=text, why=why))
             return
         try:
             value = read(text)
@@ -424,7 +538,7 @@ class _Planner:
     def _location(row: SheetRow, unread: list[ImportLeftOut]) -> tuple[float, float] | None:
         """A Location cell: where they live, as a phone's map gives it; None if it's
         empty, or not a location, which is left out."""
-        text = row["Location"]
+        text = _said(row, "Location")
         if not text:
             return None
         try:
@@ -439,7 +553,10 @@ class _Planner:
     def _house_cell(row: SheetRow, column: str, part: str, unread: list[ImportLeftOut]) -> str:
         """An Address, Postcode or District cell, as one line; "" if it's empty, or longer than
         the app keeps, which is left out."""
-        text = " ".join(row[column].split())
+        text = " ".join(_said(row, column).split())
+        if (why := lost(text)) is not None:
+            unread.append(ImportLeftOut(row=row.number, column=column, written=text, why=why))
+            return ""
         most = _HOUSE_LONGEST[part]
         if len(text) > most:
             why = f"Longer than the {most} characters the app keeps."
@@ -447,10 +564,36 @@ class _Planner:
             return ""
         return text
 
+    def _unlikely(
+        self, row: int, name: str, column: str, text: str, found: PartialDate | None
+    ) -> None:
+        """A date for a second look: one in a year to come, as Excel takes a year typed as 28 for
+        2028; and one that's a year of the Islamic calendar by the look of it."""
+        year = found.year if found else None
+        if year is not None and _HIJRI[0] <= year <= _HIJRI[1]:
+            self.second_look.append(
+                ImportSecondLook(
+                    row=row,
+                    message=f"{name}: {column} {text} is over 500 years ago. If it's a year of the "
+                    f"Islamic calendar, that's about {round(year * 0.970224 + 621.57)}.",
+                )
+            )
+        if year is not None and year > datetime.date.today().year:
+            self.second_look.append(
+                ImportSecondLook(
+                    row=row,
+                    message=f"{name}: {column} {text} is still to come. Excel makes a year typed "
+                    f"as {year % 100:02} into {year}: was it {year - 100}?",
+                )
+            )
+
     def _read(self, row: SheetRow) -> _Row | None:
-        name = " ".join(row["Full name"].split())
+        name = tidy_name(row["Full name"])
         if not name:
             self._leave_out(row.number, "Full name", "", "No full name, so the row is skipped.")
+            return None
+        if (why := lost(name)) is not None:
+            self._leave_out(row.number, "Full name", name, f"{why} The row is skipped.")
             return None
         if len(name) > limit("full_name"):
             self._leave_out(
@@ -482,15 +625,26 @@ class _Planner:
                 update |= {"lat": located[0], "lon": located[1], "exact": "hand"}
             fields["residence"] = home.model_copy(update=update)
         for column, field_name in _DATES.items():
-            text = row[column]
+            text = _said(row, column)
+            if column == "Died" and says_alive(text):
+                fields.setdefault("living", True)  # said, so it needs no birth to work it out from
+                continue
             if not text:
                 continue
+            if (why := lost(text)) is not None:
+                unread.append(ImportLeftOut(row=row.number, column=column, written=text, why=why))
+                continue
             try:
-                fields[field_name] = read_date(text)
+                fields[field_name] = found = read_date(text)
+                self._unlikely(row.number, name, column, text, found)
             except CellError as error:
                 why = f"{error} Kept as written, to pick the date later."
+                if column == "Died" and fields.get("living") is None:
+                    why += " They count as having died."
                 unread.append(ImportLeftOut(row=row.number, column=column, written=text, why=why))
                 fields[field_name] = written_date(text)
+        if _has_passed(name) and not row["Version"] and "death_date" not in fields:
+            fields.setdefault("living", False)
         try:
             remove = read_remove(row["Remove"])
         except CellError as error:
@@ -502,7 +656,6 @@ class _Planner:
             tag=tag,
             data=PersonInput.model_validate(fields),
             key=name_key(name),
-            mentions={column: read_mentions(row[column]) for column in _LINK_COLUMNS},
             unread=unread,
             cells=row,
             remove=remove,
@@ -608,15 +761,60 @@ class _Planner:
             if len(group) < 2:
                 continue
             numbers = ", ".join(str(row.number) for row in group[:-1])
-            when = f", born {year}," if year else ""
+            both = "both" if len(group) == 2 else "all"
+            when = f", born {year}" if year else ""
             self.second_look.append(
                 ImportSecondLook(
                     row=group[0].number,
-                    message=f"Rows {numbers} and {group[-1].number} are all "
-                    f"{group[0].data.full_name}{when} so they're added as different people. "
-                    "If they're one person, delete the others after the import.",
+                    message=f"Rows {numbers} and {group[-1].number} are {both} "
+                    f"{group[0].data.full_name}{when}: they're added as different people. If "
+                    "they're one person, use Same person as… on one of them after the import.",
                 )
             )
+
+    def _month_first(self) -> None:
+        """Dates that may have the month first, as American settings write them, for a second
+        look: "3/15/1950" can only be March, so "3/12/1950" beside it may be March too."""
+        written = [
+            (row.number, column, " ".join(row.cells[column].split()), int(m["a"]), int(m["b"]))
+            for row in self._rows
+            if not row.cells["Version"]  # an export's are day first
+            for column in _DATES
+            if (m := _NUMBERS.match(row.cells[column].strip()))
+        ]
+        sure = next((date for date in written if date[3] <= 12 < date[4] <= 31), None)
+        either = [date for date in written if max(date[3:]) <= 12 and date[3] != date[4]]
+        if sure is None or not either:
+            return
+        row, column, text = either[0][:3]
+        read = read_date(text)
+        came = describe_partial_date(read) if read else text
+        numbers = sorted({date[0] for date in either})
+        self.second_look.append(
+            ImportSecondLook(
+                row=sure[0],
+                message=f"Row {sure[0]}'s {sure[1]} {sure[2]} has the month before the day. Dates "
+                f"are read with the day first: {text}, {column} in row {row}, is {came}. If the "
+                f"month comes first in the others too, they're wrong: look at {_rows(numbers)}.",
+            )
+        )
+
+    def _on_their_own(self, people: list[NewPerson], links: list[PlannedLink]) -> None:
+        """Those who come in linked to no one, in a file that links the others, for a second
+        look: brothers and sisters lose their parents in a merged cell, say."""
+        linked = {ref for link in links for ref in (link.a, link.b)}
+        alone = [person for person in people if ("new", person.key) not in linked]
+        if not linked or not alone:
+            return
+        rows = [person.row for person in alone if person.row is not None]
+        who = alone[0].data.full_name if len(alone) == 1 else f"{len(alone)} people"
+        self.second_look.append(
+            ImportSecondLook(
+                row=rows[0],
+                message=f"{who} ({_rows(rows)}) will be linked to no one. Where cells are merged, "
+                "a file keeps what they say in the first row alone: write it in each row.",
+            )
+        )
 
     # --- Who each name in Parents, Spouses and Children is ---
 
@@ -630,7 +828,8 @@ class _Planner:
         key = f"named:{name_key(who)}"
         person = self._named.get(key)
         if person is None:
-            person = self._named[key] = NewPerson(key, None, PersonInput(full_name=who))
+            data = PersonInput(full_name=who, living=False if _has_passed(who) else None)
+            person = self._named[key] = NewPerson(key, None, data)
             self._names[key] = who
         if row.number not in person.named_in:
             person.named_in.append(row.number)
@@ -644,9 +843,10 @@ class _Planner:
         mention: Mention,
         text: str,
         options: list[ImportOption],
+        default: str = "out",
     ) -> Ref | None:
         qid = f"who:{row.number}:{column}:{index}"
-        answer = self._answer(qid, options, "out")
+        answer = self._answer(qid, options, default)
         self.questions.append(
             ImportQuestion(
                 id=qid,
@@ -666,6 +866,10 @@ class _Planner:
             return chosen.identity
         if answer == "new":
             return self._named_only(" ".join(mention.who.split()), row, column, mention.written)
+        self._chosen_out(row, column, mention)
+        return None
+
+    def _chosen_out(self, row: _Row, column: str, mention: Mention) -> None:
         self.chosen_out.append(
             ImportLeftOut(
                 row=row.number,
@@ -674,7 +878,6 @@ class _Planner:
                 why="Not clear who this is, so the link was left out, as chosen.",
             )
         )
-        return None
 
     def _row_option(self, row: _Row) -> ImportOption:
         return ImportOption(
@@ -708,7 +911,7 @@ class _Planner:
             return ("tree", found)
         key = name_key(who)
         new_named = ImportOption(id="new", label=f"Someone new named {who}")
-        in_file = self._by_name.get(key, [])
+        in_file = _as_written(who, self._by_name.get(key, []), lambda r: r.data.full_name)
         if not in_file and (skipped := self._skipped.get(key)) is not None:
             self._not_added(skipped, row, column, mention)
             return None
@@ -724,23 +927,15 @@ class _Planner:
                 f"{len(in_file)} rows have this name.",
                 [*options, _OUT],
             )
-        in_tree = self.tree.by_key.get(key, [])
+        in_tree = _as_written(who, self.tree.by_key.get(key, []), self.tree.name)
         if len(in_tree) == 1:
             return ("tree", in_tree[0])
         if len(in_tree) > 1:
             options = [self._person_option(pid) for pid in in_tree[:_MOST_OPTIONS]]
             text = f"{len(in_tree)} people in the tree have this name."
             return self._ask(row, column, index, mention, text, [*options, new_named, _OUT])
-        rows = [
-            r
-            for r in self._rows
-            if r.key.startswith(key + " ") or name_key(r.data.nickname or "") == key
-        ]
-        people = [
-            pid
-            for pid, other in self.tree.key.items()
-            if other.startswith(key + " ") or self.tree.nickname_key.get(pid) == key
-        ]
+        rows = self._by_part.get(key, [])
+        people = self.tree.by_part.get(key, [])
         if rows or people:
             options = [self._row_option(r) for r in rows]
             options += [self._person_option(pid) for pid in people]
@@ -748,7 +943,34 @@ class _Planner:
             names = " or ".join(option.label.split(": ")[-1] for option in options[:3])
             text = f"Only part of a name: did you mean {names}?"
             return self._ask(row, column, index, mention, text, [*options, new_named, _OUT])
+        if key in self._near:
+            answered = self._near[key]
+            if answered is None:
+                self._chosen_out(row, column, mention)
+            if answered != ("new", f"named:{key}"):
+                return answered
+        elif near := self._much_like(key):
+            text = (
+                f"Written much like {near[0].label.split(': ')[-1]}. Your answer is for every "
+                "row that says so."
+            )
+            options = [*near, new_named, _OUT]
+            self._near[key] = self._ask(row, column, index, mention, text, options, "new")
+            return self._near[key]
         return self._named_only(who, row, column, mention.written)
+
+    def _much_like(self, key: str) -> list[ImportOption]:
+        """Those whose names look like one nobody here has: "Ali bin Hasan" for Ali bin Hassan,
+        or "Mohd Ali" for Muhammad Ali."""
+        bones = skeleton(key)
+        here = set(self.matched.values())  # with a row of their own, offered as that
+        near = [self._row_option(row) for row in self._by_skeleton.get(bones, [])]
+        near += [
+            self._person_option(pid)
+            for pid in self.tree.by_skeleton.get(bones, [])
+            if pid not in here
+        ]
+        return near[:_MOST_OPTIONS]
 
     # --- Links ---
 
@@ -760,9 +982,12 @@ class _Planner:
                 row.number, column, mention.written, "Someone can't be their own parent."
             )
             return
-        if parent[0] == child[0] == "tree" and (parent[1], child[1]) in self.tree.parent_links:
-            return  # already in the tree
         explicit = mention.label is not None
+        if parent[0] == child[0] == "tree" and (parent[1], child[1]) in self.tree.parent_links:
+            held = self.tree.parent_links[(parent[1], child[1])]
+            if explicit and held is not None and held != kind:
+                self._not_changed((parent[1], child[1]), row, column, mention)
+            return  # already in the tree
         link = PlannedLink(
             "parent",
             parent,
@@ -798,9 +1023,14 @@ class _Planner:
                 row.number, column, mention.written, "Someone can't be married to themselves."
             )
             return
-        if a[0] == b[0] == "tree" and frozenset((a[1], b[1])) in self.tree.spouse_links:
-            return  # already in the tree
         explicit = mention.label is not None
+        if a[0] == b[0] == "tree" and frozenset((a[1], b[1])) in self.tree.spouse_links:
+            now = self.tree.spouse_links[frozenset((a[1], b[1]))]
+            # An older export calls a widow's marriage a marriage like any other.
+            divorced = (status is SpouseStatus.DIVORCED, now is SpouseStatus.DIVORCED)
+            if explicit and now is not None and divorced[0] != divorced[1]:
+                self._not_changed(frozenset((a[1], b[1])), row, column, mention)
+            return  # already in the tree
         link = PlannedLink(
             "spouse", a, b, "", status, row.number, column, mention.written, explicit
         )
@@ -808,13 +1038,72 @@ class _Planner:
         planned = self._spouses.get(pair)
         if planned is None or (explicit and not planned.explicit):
             self._spouses[pair] = link
+        elif explicit and planned.status is not status:
+            self.second_look.append(
+                ImportSecondLook(
+                    row=row.number,
+                    message=f"Rows {planned.row} and {row.number} don't agree on whether "
+                    f"{self._name_of(a)} and {self._name_of(b)} are still married; row "
+                    f"{planned.row}'s is used.",
+                )
+            )
+
+    def _not_changed(self, pair: Collection[str], row: _Row, column: str, mention: Mention) -> None:
+        """A link in the tree already, of another kind or status than the file says: an import
+        makes links and doesn't change them. Said once, though both their rows say it."""
+        if frozenset(pair) in self._said_kept:
+            return
+        self._said_kept.add(frozenset(pair))
+        self._leave_out(
+            row.number,
+            column,
+            mention.written,
+            "They're linked already, another way, and an import doesn't change a link. Change it "
+            f"in the tree, on {self.tree.name(next(iter(pair)))}'s panel.",
+        )
+
+    def _known(self, who: str) -> bool:
+        """Whether that's an ID or a full name in the file, or a full name in the tree."""
+        key = name_key(who)
+        return " ".join(who.split()).casefold() in self._by_tag or any(
+            key in names for names in (self._by_name, self._skipped, self.tree.by_key)
+        )
+
+    def _whole(self, text: str) -> Mention | None:
+        """Someone here whose own full name has a comma or brackets in it, as the cell says it:
+        "Tan, Ah Kow (father)". An export names them so."""
+        written = " ".join(text.split())
+        if written.casefold() in self._broken_up:
+            return Mention(written)
+        mention = read_mention(written)
+        return mention if mention and mention.who.casefold() in self._broken_up else None
+
+    def _each(self, text: str) -> Iterator[Mention]:
+        """Everyone a cell names, those named together one by one; but someone here whose own
+        name has a comma, brackets or an "and" in it stays whole. A dash, or "belum kahwin", is
+        no one."""
+        for part in separate(text):
+            if (whole := self._whole(part)) is not None:
+                yield whole
+                continue
+            for mention in read_mentions(part):
+                if self._known(mention.who):
+                    yield of_the_link(mention)
+                    continue
+                for one in apart(unlisted(mention)):
+                    no_one = says_nothing(one.who, who=True) and lost(one.who) is None
+                    if self._known(one.who) or not no_one:
+                        yield of_the_link(one)
 
     def _links(self, row: _Row) -> None:
         identity = row.identity
         if identity is None:
             return
         for column in _LINK_COLUMNS:
-            for index, mention in enumerate(row.mentions[column]):
+            for index, mention in enumerate(self._each(row.cells[column])):
+                if (why := lost(mention.who)) is not None:
+                    self._leave_out(row.number, column, mention.written, why)
+                    continue
                 kind = ""
                 status = SpouseStatus.MARRIED
                 try:
@@ -867,7 +1156,9 @@ class _Planner:
             # Living as the app shows it, and the export writes it: worked out unless set.
             before = shown(is_living(person) if name == "living" else getattr(person, name))
             problem = unread.get(column)
-            if problem is not None and name not in ("birth_date", "death_date"):
+            if problem is not None and _shortened(raw, getattr(person, name)):
+                continue  # the tree's own date, as Excel shows it
+            if problem is not None and name not in row.data.model_fields_set:
                 # Nothing that can be read; worth saying only if the file changed it.
                 if then is not None:
                     changed = fingerprint(raw) != then
@@ -903,6 +1194,12 @@ class _Planner:
             if name == "living" and not after and person.living is None:
                 continue  # worked out from the dates already
             change_id = f"set:{pid}:{name}"
+            detail = problem.why if problem else None  # a date kept as written
+            if _turned_round(raw, getattr(person, name), value):
+                detail = (
+                    "Excel may have turned its day and month round: with the year first, "
+                    f"{raw.strip()} is {after}."
+                )
             data = row.data
             if isinstance(value, Place):  # in the same town, its address stays
                 data = data.model_copy(update={name: value.over(getattr(person, name))})
@@ -917,11 +1214,11 @@ class _Planner:
                     column=column,
                     before=before,
                     after=after,
-                    detail=problem.why if problem else None,  # a date kept as written
+                    detail=detail,
                     clash=clash,
                     unsure=unsure,
                     # A date kept as written would put words where a date can be used.
-                    ticked=not (clash or unsure or problem),
+                    ticked=not (clash or unsure or detail),
                 )
             )
         self._house(row, pid, person)
@@ -938,7 +1235,7 @@ class _Planner:
         for column, part in _HOUSE:
             if column not in self.sheet.columns or column in unread:
                 continue
-            after = " ".join(row.cells[column].split())
+            after = " ".join(_said(row.cells, column).split())
             before = (getattr(held, part) if held is not None else None) or ""
             if not after or _same_text(after, before):
                 continue
@@ -1099,6 +1396,15 @@ class _Planner:
             self._by_name[row.key].append(row)
         self._alike_in_file(self._rows)
         for row in self._rows:
+            if len(bones := skeleton(row.key)) >= _SKELETON_AT_LEAST:
+                self._by_skeleton[bones].append(row)
+            for part in _parts(row.key, name_key(row.data.nickname or "") or None):
+                self._by_part[part].append(row)
+        self._month_first()
+        names = [row.data.full_name for row in self._rows]
+        names += [" ".join(self.tree.name(pid).split()) for pid in self.tree.props]
+        self._broken_up = {name.casefold() for name in names if _BREAKS.search(name)}
+        for row in self._rows:
             if not row.remove:  # someone to take out gains no links: their row is passed over
                 self._links(row)
         first: dict[str, int] = {}
@@ -1107,13 +1413,16 @@ class _Planner:
                 continue
             pid = row.identity[1]
             if pid in first:
-                self.second_look.append(
-                    ImportSecondLook(
-                        row=row.number,
-                        message=f"Rows {first[pid]} and {row.number} are both "
-                        f"{self.tree.name(pid)}: only row {first[pid]}'s details are read.",
-                    )
+                message = (
+                    f"Rows {first[pid]} and {row.number} are both {self.tree.name(pid)}: only row "
+                    f"{first[pid]}'s details are read."
                 )
+                if row.tag and row.key != self.tree.key[pid]:  # a row copied, its ID with it
+                    message += (
+                        f" If {row.data.full_name} is someone else, empty the ID and Version in "
+                        "that row, and choose the file again."
+                    )
+                self.second_look.append(ImportSecondLook(row=row.number, message=message))
                 continue
             first[pid] = row.number
             if row.remove:
@@ -1125,8 +1434,9 @@ class _Planner:
             for row in self._rows
             if row.identity == ("new", f"row:{row.number}")
         ]
-        people += self._named.values()
         links = [*self._spouses.values(), *self._parents.values()]
+        self._on_their_own(people, links)
+        people += self._named.values()
         return SheetPlan(
             rows=len(self.sheet.rows),
             people=people,

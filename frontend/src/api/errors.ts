@@ -37,6 +37,8 @@ function unreached(error: unknown): boolean {
 }
 
 function cleanMessage(message: string): string {
+  const most = message.match(/^String should have at most (\d+) characters?$/)?.[1];
+  if (most) return `Too long: ${most} characters at most.`;
   return message.replace(/^Value error, /, "");
 }
 
@@ -70,6 +72,22 @@ export async function reach(input: RequestInfo | URL, init?: RequestInit): Promi
     if (error instanceof TypeError) throw new ApiError(NOT_ANSWERING, 0, "not_answering");
     throw error;
   }
+}
+
+/** An answer, or `NOT_ANSWERING` once `seconds` have gone by. For what's asked to see whether the
+ *  engine answers at all: one that's stuck takes the question and never says a word. It's let go
+ *  then, by the signal `ask` is given: a browser keeps 6 connections to the engine at most, and
+ *  looks left waiting would soon hold them all, with everything else waiting behind them. */
+export function within<T>(seconds: number, ask: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const asking = new AbortController();
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, give) => {
+    timer = setTimeout(() => {
+      give(new ApiError(NOT_ANSWERING, 0, "not_answering"));
+      asking.abort();
+    }, seconds * 1000);
+  });
+  return Promise.race([ask(asking.signal), late]).finally(() => clearTimeout(timer));
 }
 
 /** What went wrong, in words for people: an error's own sentence, or the engine not answering

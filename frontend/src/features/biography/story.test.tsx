@@ -3,7 +3,13 @@ import { MDXEditor, type MDXEditorMethods } from "@mdxeditor/editor";
 import { act, createRef } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it } from "vitest";
-import { needsPlainText, pictureUrl, STORY_MARKDOWN, storyPlugins } from "./story";
+import {
+  needsPlainText,
+  pictureUrl,
+  STORY_MARKDOWN,
+  storyPlugins,
+  withoutSpaceCodes,
+} from "./story";
 
 // act() outside a testing library needs this flag.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -37,7 +43,7 @@ async function throughTheEditor(
   // Reading it in again makes the editor write it out: what a save would send.
   await act(async () => editor.current?.setMarkdown("-"));
   await act(async () => editor.current?.setMarkdown(story));
-  const saved = editor.current?.getMarkdown() ?? "";
+  const saved = withoutSpaceCodes(editor.current?.getMarkdown() ?? "");
   await act(async () => root.unmount());
   host.remove();
   return { saved, errors };
@@ -112,6 +118,35 @@ describe("stories survive saving and reopening unchanged", () => {
       expect(saved).toBe(story);
     });
   }
+});
+
+describe("a space typed at the start or end of a line", () => {
+  it("leaves no code in the file, which is read in Notepad and in exports too", async () => {
+    for (const [typed, kept] of [
+      ["He sold fish.&#x20;\n\nBorn in Muar. &#x20;", "He sold fish.\n\nBorn in Muar."],
+      ["&#x20;  Born in Muar.", "Born in Muar."],
+      ["- Fish&#x20;\n- &#x20;Durian&#x9;\n\n> &#x20;Sabar.", "- Fish\n- Durian\n\n> Sabar."],
+      ["&#x20;", ""],
+    ] as const) {
+      expect((await throughTheEditor(typed)).saved).toBe(kept);
+      expect((await throughTheEditor(kept)).saved).toBe(kept);
+    }
+  });
+
+  it("never makes a list or a heading of what follows it", async () => {
+    for (const [typed, kept] of [
+      ["&#x20;- not a list", "\\- not a list"],
+      ["&#x20;1950. A good year", "1950\\. A good year"],
+      ["&#x20;# one", "\\# one"],
+    ] as const) {
+      expect((await throughTheEditor(typed)).saved).toBe(kept);
+      expect((await throughTheEditor(kept)).saved).toBe(kept);
+    }
+  });
+
+  it("is left as typed where the code itself was typed", async () => {
+    expect((await throughTheEditor("A space is \\&#x20;")).saved).toBe("A space is \\&#x20;");
+  });
 });
 
 describe("stories written elsewhere", () => {

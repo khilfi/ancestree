@@ -39,6 +39,14 @@ export function useGrowing(ref: React.RefObject<HTMLTextAreaElement | null>, ena
   }, [ref, enabled]);
 }
 
+/** Enter in a one-line field: the form's own button pressed, as the browser presses it for an
+ *  input, so nothing while it's greyed out, as it is while what was sent is on its way. */
+function pressSubmit(form: HTMLFormElement | null): void {
+  const button = form?.querySelector<HTMLButtonElement>('button[type="submit"]');
+  if (button) button.click();
+  else form?.requestSubmit();
+}
+
 /**
  * A one-line text field that grows with its text: long text wraps onto more lines
  * instead of scrolling sideways. Every text field in the person's form, Add a person and the
@@ -73,7 +81,7 @@ function GrowingText({
         if (event.defaultPrevented || event.key !== "Enter" || event.shiftKey) return;
         if (event.nativeEvent.isComposing) return; // a word being made, as in Chinese
         event.preventDefault();
-        event.currentTarget.form?.requestSubmit();
+        pressSubmit(event.currentTarget.form);
       }}
       className={cn(
         "block min-h-8 w-full min-w-0 self-start resize-none overflow-hidden rounded-lg border border-input bg-transparent px-2.5 py-1 text-base leading-snug break-words transition-colors outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:cursor-not-allowed disabled:bg-input/50 disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 md:text-sm dark:bg-input/30 dark:disabled:bg-input/80 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40",

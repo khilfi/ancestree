@@ -24,6 +24,7 @@ import {
 import { useEscape } from "@/lib/escape";
 import { showError } from "@/lib/notify";
 import { MALAYSIAN_STATES } from "@/lib/people";
+import { tiedRegister } from "./boxError";
 import { PlaceLocation } from "./PlaceLocation";
 import type { PersonFormValues } from "./personSchema";
 
@@ -48,7 +49,9 @@ export function suggestionWords(suggestion: PlaceSuggestion): string {
  * computer allows. In Malaysia the state is picked from the list.
  */
 export function PlaceFields({ name, label }: { name: PlaceKey; label: string }) {
-  const { register, control, watch, setValue, getValues } = useFormContext<PersonFormValues>();
+  const form = useFormContext<PersonFormValues>();
+  const { control, watch, setValue, getValues } = form;
+  const register = tiedRegister(form);
   const country = watch(`${name}.country`);
   const address = watch(`${name}.address`);
   const inMalaysia = ["", "malaysia"].includes(country.trim().toLowerCase());

@@ -123,3 +123,23 @@ async def test_biological_is_built_in_and_locked(client: httpx.AsyncClient) -> N
 
     assert renamed.json()["detail"]["code"] == "builtin_kind"
     assert deleted.json()["detail"]["code"] == "builtin_kind"
+
+
+async def test_someone_comes_back_from_the_trash_without_a_link_of_a_kind_since_removed(
+    client: httpx.AsyncClient,
+) -> None:
+    await client.post("/api/relationship-kinds", json=GUARDIAN)
+    uncle = await create_person(client, "Hassan", gender="male")
+    child = await create_person(client, "Ali", gender="male")
+    assert (await link(client, uncle["id"], child["id"], "parent", kind="guardian")).is_success
+    entry = (await client.delete(f"/api/persons/{child['id']}")).json()["entry"]
+    assert (await client.delete("/api/relationship-kinds/guardian")).status_code == 204
+
+    # Undo puts all of it back, or says it can't: from the Trash, all there's still room for.
+    undone = await client.post("/api/history/undo")
+    back = await client.post(f"/api/trash/{entry}/restore")
+
+    assert undone.json()["detail"]["code"] == "cant_undo"
+    assert back.status_code == 200, back.text
+    assert back.json()["skipped_links"] == 1
+    assert (await get_person(client, child["id"]))["parents"] == []

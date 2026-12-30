@@ -11,7 +11,7 @@ import {
   WaypointsIcon,
   XIcon,
 } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ApiError } from "@/api/errors";
 import { TREE_DEFAULTS, usePerson, useSaveTreeSettings, useTreeSettings } from "@/api/queries";
@@ -45,9 +45,11 @@ import { YouLine } from "@/features/me/YouLine";
 import { shortName } from "@/features/tree/words";
 import { ageOf } from "@/lib/dates";
 import { useEscape } from "@/lib/escape";
+import { useCatchFocus } from "@/lib/focus";
 import { openLifeStory } from "@/lib/lifeStory";
 import { showDone } from "@/lib/notify";
 import { lifeYears } from "@/lib/people";
+import { useToday } from "@/lib/today";
 import { MergeDialog } from "./MergeDialog";
 import { PersonDetails } from "./PersonDetails";
 import { PersonForm } from "./PersonForm";
@@ -78,21 +80,32 @@ export function PersonPanel({
   fromHere,
   onEscape,
 }: Props) {
+  const own = useRef<HTMLElement>(null);
   return (
-    <aside aria-label="Person" className="flex h-full flex-col bg-card">
+    <aside
+      ref={own}
+      tabIndex={-1}
+      aria-label="Person"
+      className="h-full bg-card outline-none [container-type:size]"
+    >
       <EscapeCloses onEscape={onEscape ?? onClose} />
-      {personId === null ? (
-        <NewPerson onSelect={onSelect} onClose={onClose} />
-      ) : (
-        <ExistingPerson
-          personId={personId}
-          onSelect={onSelect}
-          onClose={onClose}
-          onDelete={onDelete}
-          onFindRelationship={onFindRelationship}
-          fromHere={fromHere}
-        />
-      )}
+      {/* Too short for their heading and what's under it, it scrolls whole: the form that Edit
+          opens had no height at all. */}
+      <div className="flex h-full flex-col short:block short:overflow-y-auto short:has-[form]:scroll-pb-20">
+        {personId === null ? (
+          <NewPerson onSelect={onSelect} onClose={onClose} />
+        ) : (
+          <ExistingPerson
+            own={own}
+            personId={personId}
+            onSelect={onSelect}
+            onClose={onClose}
+            onDelete={onDelete}
+            onFindRelationship={onFindRelationship}
+            fromHere={fromHere}
+          />
+        )}
+      </div>
     </aside>
   );
 }
@@ -128,7 +141,7 @@ function CentreItem({ person }: { person: PersonDetail }) {
         disabled={save.isPending}
         onSelect={() =>
           save.mutate(
-            { ...current, centre: null },
+            { centre: null },
             { onSuccess: () => toast.success("The oldest ancestor is back at the centre.") },
           )
         }
@@ -143,7 +156,7 @@ function CentreItem({ person }: { person: PersonDetail }) {
       disabled={save.isPending || settings.isPending}
       onSelect={() =>
         save.mutate(
-          { ...current, centre: person.id },
+          { centre: person.id },
           {
             onSuccess: () =>
               toast.success(
@@ -273,19 +286,26 @@ function gone(error: Error | null): boolean {
 }
 
 function ExistingPerson({
+  own,
   personId,
   onSelect,
   onClose,
   onDelete,
   onFindRelationship,
   fromHere,
-}: Omit<Props, "personId"> & { personId: string }) {
+}: Omit<Props, "personId"> & { own: RefObject<HTMLElement | null>; personId: string }) {
   const query = usePerson(personId);
+  const today = useToday();
   const canEdit = useCanEdit();
   const [tab, setTab] = useState("details");
   const [storyOpened, setStoryOpened] = useState(false);
   if (tab === "biography" && !storyOpened) setStoryOpened(true);
   const [editing, setEditing] = useState(false);
+  useCatchFocus(own, editing);
+  // Where the panel scrolls whole, the form comes into view; elsewhere it's there already.
+  useEffect(() => {
+    if (editing) own.current?.querySelector("form")?.scrollIntoView?.({ block: "nearest" });
+  }, [editing, own]);
   const [photoOpen, setPhotoOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [merging, setMerging] = useState(false);
@@ -327,11 +347,14 @@ function ExistingPerson({
     born: person.birth_date?.value,
     died: person.death_date?.value,
   });
-  const { age } = ageOf({
-    born: person.birth_date?.value,
-    died: person.death_date?.value,
-    living: person.is_living,
-  });
+  const { age } = ageOf(
+    {
+      born: person.birth_date?.value,
+      died: person.death_date?.value,
+      living: person.is_living,
+    },
+    today,
+  );
   const relatives =
     person.parents.length +
     person.spouses.length +
@@ -340,8 +363,10 @@ function ExistingPerson({
 
   return (
     <>
-      <header className="border-b border-border p-4">
-        <div className="flex gap-4">
+      <header className="@container border-b border-border p-4">
+        {/* With words twice as big, or zoomed so on a phone, their name goes under the photo:
+            beside it, it had a letter a line. */}
+        <div className="flex gap-4 @max-[16rem]:flex-wrap">
           {canEdit ? (
             <button
               type="button"
@@ -357,7 +382,7 @@ function ExistingPerson({
           ) : (
             <PersonAvatar person={person} size="lg" />
           )}
-          <div className="min-w-0 flex-1 space-y-1 pt-1">
+          <div className="min-w-0 flex-1 space-y-1 pt-1 @max-[16rem]:order-last @max-[16rem]:basis-full">
             <h2 className="text-lg leading-tight font-semibold break-words">
               {person.title ? `${person.title} ${person.full_name}` : person.full_name}
             </h2>
@@ -369,14 +394,17 @@ function ExistingPerson({
             )}
             <YouLine personId={person.id} />
           </div>
-          <div className="-mt-1 -mr-2">
+          <div className="-mt-1 -mr-2 ml-auto">
             <CloseButton onClose={onClose} />
           </div>
         </div>
         {!editing && (
           <Actions
             person={person}
-            onEdit={() => setEditing(true)}
+            onEdit={() => {
+              setTab("details"); // where the form is, whichever tab was open
+              setEditing(true);
+            }}
             onFindRelationship={onFindRelationship}
             fromHere={fromHere}
             onMerge={() => setMerging(true)}

@@ -1,6 +1,7 @@
 import { type ReactNode, useCallback } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useGraph, useSampleGraph } from "@/api/queries";
+import { NoOneYet } from "@/app/NoOneYet";
 import { CouldNotLoad } from "@/app/StartAdvice";
 import { LoadingView } from "@/components/Loading";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
@@ -63,8 +64,7 @@ export function TimelinePage() {
   } else if (graph.data.people.length === 0) {
     content = (
       <Message>
-        <p className="font-medium text-foreground">No one here yet.</p>
-        <p className="text-sm">Add people on the tree; anyone with a birth year appears here.</p>
+        <NoOneYet begin="Add people on the tree; anyone with a birth year appears here." />
       </Message>
     );
   } else {

@@ -52,8 +52,13 @@ const DASH = { blood: null, care: "7 5", loose: "2 5" } as const;
 const NAME_FONT = `500 12px ${FAMILY}`;
 const YEARS_FONT = `400 12px ${FAMILY}`;
 
+// Marks no XML may hold, as a name copied from a PDF can have: one makes the file one that
+// nothing opens.
+const NOT_XML = /(?![\t\n\r])[\p{Cc}\p{Cs}\uFFFE\uFFFF]/gu;
+
 function xml(text: string): string {
   return text
+    .replaceAll(NOT_XML, "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -68,11 +73,26 @@ function arcPoint(ring: Pick<RingLayout["rings"][number], "x" | "y" | "radius">,
   return { x: ring.x + x, y: ring.y + y };
 }
 
+/** A word in pieces that each fit `width`: one, unless it's longer than that by itself. */
+function pieces(word: string, width: number, measure: Measure): string[] {
+  const all: string[] = [];
+  let piece = "";
+  for (const letter of word) {
+    if (piece && measure(piece + letter, NAME_FONT) > width) {
+      all.push(piece);
+      piece = "";
+    }
+    piece += letter;
+  }
+  return [...all, piece];
+}
+
 /** A name on at most two lines of `width`, like the canvas's line clamp: "…" if longer. */
 export function wrapName(name: string, width: number, measure: Measure): string[] {
   const lines: string[] = [];
   let line = "";
-  for (const word of name.split(/\s+/).filter(Boolean)) {
+  const words = name.split(/\s+/).filter(Boolean);
+  for (const word of words.flatMap((whole) => pieces(whole, width, measure))) {
     const candidate = line ? `${line} ${word}` : word;
     if (!line || measure(candidate, NAME_FONT) <= width) {
       line = candidate;
@@ -393,9 +413,19 @@ export async function treePicture(snapshot: TreeSnapshot): Promise<Picture> {
 // Browsers draw canvases up to about 16,000 pixels a side; keep well inside that.
 const MAX_SIDE = 12_000;
 
-/** The picture as PNG, at `scale` times its size (2: sharp enough to print), if it fits. */
-export async function asPng(picture: Picture, scale = 2): Promise<Blob> {
-  const fit = Math.min(scale, MAX_SIDE / picture.width, MAX_SIDE / picture.height);
+/** How many times its size a PNG of the picture is: 2, sharp enough to print, if that fits. */
+function pngScale({ width, height }: Pick<Picture, "width" | "height">): number {
+  return Math.min(2, MAX_SIDE / width, MAX_SIDE / height);
+}
+
+/** Whether a PNG has to be so small that its names, 12 pixels tall, can't be read well. */
+export function tooSmallAsPng(picture: Pick<Picture, "width" | "height">): boolean {
+  return pngScale(picture) < 0.75;
+}
+
+/** The picture as PNG. */
+export async function asPng(picture: Picture): Promise<Blob> {
+  const fit = pngScale(picture);
   const url = URL.createObjectURL(new Blob([picture.svg], { type: "image/svg+xml" }));
   try {
     const image = new Image();

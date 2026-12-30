@@ -4,8 +4,11 @@ import csv
 import io
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from typing import Literal
+from uuid import uuid4
 
-from ancestree.domain.person import DateQualifier, PartialDate, Place
+from ancestree.domain.person import DateQualifier, Gender, PartialDate, Person, Place
+from ancestree.domain.relationship import SpouseStatus
 from ancestree.exchange.family import FamilyData
 from ancestree.exchange.spreadsheet import ENCODING, write_people_csv
 from ancestree.importing.matching import (
@@ -32,8 +35,14 @@ def tree_of(family: FamilyData, since: Mapping[str, Mapping[str, object]] | None
         person_to_props(member.person.model_copy(update=since.get(member.id, {})))
         for member in family.members.values()
     ]
-    links = [{"type": "parent", "source": r.parent, "target": r.child} for r in family.parents]
-    links += [{"type": "spouse", "source": s.a, "target": s.b} for s in family.spouses]
+    links = [
+        {"type": "parent", "source": r.parent, "target": r.child, "kind": r.kind}
+        for r in family.parents
+    ]
+    links += [
+        {"type": "spouse", "source": s.a, "target": s.b, "status": s.status.value}
+        for s in family.spouses
+    ]
     return Tree(people, links, KINDS)
 
 
@@ -202,6 +211,89 @@ def test_the_same_person_is_the_default_only_for_the_same_name_and_year() -> Non
     assert other_year.questions == []
 
 
+def namesakes(*born: int | None) -> tuple[Tree, list[str]]:
+    """Men called Karim bin Ali in the tree, born in these years, or with no birth recorded."""
+    people = [
+        Person(
+            id=uuid4(),
+            full_name="Karim bin Ali",
+            gender=Gender.MALE,
+            birth_date=PartialDate(year=year) if year else None,
+        )
+        for year in born
+    ]
+    return Tree([person_to_props(p) for p in people], [], KINDS), [str(p.id) for p in people]
+
+
+def test_which_of_two_namesakes_a_row_is_is_never_decided_for_you() -> None:
+    """Cousins of one name, born in one year: taken for the first, one's details would be put
+    on the other. Nor is a name alone enough, with no birth on either side."""
+    tree, ids = namesakes(1940, 1940)
+    asked = plan(",Karim bin Ali,Male,1940,,,,", tree=tree)
+    [question] = asked.questions
+    assert [o.id for o in question.options] == [*(f"person:{pid}" for pid in ids), "new"]
+    assert question.answer == "new"
+    assert (asked.matched, [p.key for p in asked.people]) == ({}, ["row:2"])
+
+    undated, _ = namesakes(None)
+    assert plan(",Karim bin Ali,Male,,,,,", tree=undated).questions[0].answer == "new"
+
+
+def test_an_answer_that_isnt_offered_counts_for_nothing() -> None:
+    """Answers are given to the file as it was previewed: the tree changed since, or another
+    file chosen, one may name someone who isn't among those it could be."""
+    tree, ids = sample_tree()
+    row = ",Hasan bin Ismail,Male,1938,,,,"
+    for answer in (f"person:{ids['Siti']}", "person:nobody", "out"):
+        result = plan(row, tree=tree, answers={"same:2": answer})
+        assert (result.questions[0].answer, result.matched) == ("new", {}), answer
+
+
+def test_a_name_two_people_in_the_tree_share_is_a_question() -> None:
+    tree, ids = namesakes(1940, 1960)
+    row = ",Faizal bin Karim,Male,1985,Karim bin Ali,,,"
+    asked = plan(row, tree=tree)
+    [question] = asked.questions
+    assert [o.id for o in question.options] == [*(f"person:{pid}" for pid in ids), "new", "out"]
+    assert (question.answer, asked.links) == ("out", [])  # nobody's father by a guess
+    assert [p.data.full_name for p in asked.people] == ["Faizal bin Karim"]
+
+    answered = plan(row, tree=tree, answers={question.id: f"person:{ids[1]}"})
+    assert [ends(link) for link in answered.links] == [("parent", ids[1], "row:2")]
+
+
+def test_a_name_in_the_file_is_the_one_in_the_file() -> None:
+    """Someone new with the name of someone in the tree: his children in the file are his."""
+    tree, _ = namesakes(1900)
+    result = plan(
+        ",Karim bin Ali,Male,1960,,,,",
+        ",Faizal bin Karim,Male,1985,Karim bin Ali,,,",
+        tree=tree,
+    )
+    assert result.questions == []
+    assert [ends(link) for link in result.links] == [("parent", "row:2", "row:3")]
+
+
+def test_an_unknown_parent_in_the_tree_is_nobody_a_file_names() -> None:
+    """They stand for someone nobody knows: a child given one by that name would become a brother
+    of whoever's they are."""
+    tree, _ = namesakes(1940)
+    unknown = {**next(iter(tree.props.values())), "full_name": "Unknown parent"}
+    held = Tree([{**unknown, "placeholder": True}], [], KINDS)
+
+    result = plan(",Zul,Male,1970,Unknown parent,,,", tree=held)
+
+    assert [ends(link) for link in result.links] == [("parent", "named:unknown parent", "row:2")]
+
+
+def test_an_id_of_no_one_here_is_said_and_adds_someone_new() -> None:
+    """Another family's file, or someone removed since: said, as its row comes in all the same."""
+    result = plan(f"{uuid4()},Karim bin Ali,Male,1940,,,,")
+    assert [person.data.full_name for person in result.people] == ["Karim bin Ali"]
+    [look] = result.second_look
+    assert "isn't anyone in the tree now" in look.message
+
+
 def test_a_name_several_rows_share_is_a_question() -> None:
     rows = (
         "P1,Karim bin Ali,Male,1940,,,,",
@@ -257,10 +349,25 @@ def test_a_link_given_twice_is_made_once_and_a_kind_in_brackets_wins() -> None:
     assert (link.a[1], link.b[1], link.kind) == ("row:2", "row:3", "adoptive")
 
 
+def test_a_divorce_one_of_a_couples_rows_says_wins() -> None:
+    """Hers says "(former)", his only names her: they come in divorced, whichever is first."""
+    his = "P1,Ahmad bin Ali,Male,1950,,P2,,"
+    hers = "P2,Zainab binti Omar,Female,1952,,P1 (former),,"
+    for rows in ((his, hers), (hers, his)):
+        result = plan(*rows)
+        assert [link.status for link in result.links] == [SpouseStatus.DIVORCED]
+        assert result.second_look == []
+
+
 def test_someone_as_their_own_parent_is_left_out() -> None:
     result = plan("P1,Ahmad bin Ali,Male,1950,P1,,,")
     assert result.links == []
     assert result.left_out[0].why == "Someone can't be their own parent."
+    married = plan("P1,Ahmad bin Ali,Male,1950,,P1,,")
+    assert (married.links, married.left_out[0].why) == (
+        [],
+        "Someone can't be married to themselves.",
+    )
 
 
 def test_an_id_used_twice_is_found_only_the_first_time() -> None:
@@ -401,6 +508,19 @@ def test_what_excel_rewrites_is_the_same_value() -> None:
     assert planned(family, data).changes == []
 
 
+def test_what_excel_rewrites_never_takes_the_place_of_whats_newer_in_the_tree() -> None:
+    """His birth was put right in the tree since the export; the file's, with the zero Excel
+    put in it, is the old one still: the tree's stays, with nothing to tick."""
+    family, ids = sample_family()
+    data = edited(family, {("Hassan bin Ismail", "Born"): "12/03/1938"})
+
+    result = planned(family, data, {ids["Hassan"]: {"birth_date": PartialDate(year=1937)}})
+
+    assert result.changes == []
+    [newer] = result.differences
+    assert (newer.column, newer.written, newer.in_tree) == ("Born", "12/3/1938", "1937")
+
+
 def test_a_detail_that_cant_be_read_stays_as_it_is() -> None:
     family, _ = sample_family()
     data = edited(family, {("Hassan bin Ismail", "Gender"): "x"})
@@ -460,6 +580,68 @@ def test_remove_marks_someone_to_take_out_and_only_your_tick_does() -> None:
     assert result.carried_out(everything) == {added.id, removal.id}
     assert result.carried_out(None) == {added.id, link.id}
     assert result.reached({added.id, link.id}) == {latif}
+
+
+def test_no_link_is_made_to_or_for_someone_taken_out() -> None:
+    """Whichever end of it they are; and the row of someone marked Remove is passed over: a wife
+    it names isn't added."""
+    family, ids = sample_family()
+    latif = ids["Latif"]
+    data = edited(
+        family,
+        {("Latif bin Omar", "Remove"): "yes", ("Latif bin Omar", "Spouses"): "Kamariah"},
+        more=(
+            {"Full name": "Aishah binti Latif", "Parents": latif},
+            {"Full name": "Omar bin Yusof", "Children": latif},
+            {"Full name": "Zaleha binti Musa", "Spouses": latif},
+        ),
+    )
+
+    result = planned(family, data)
+
+    assert [change.name for change in result.changes if change.kind == "add_person"] == [
+        "Aishah binti Latif",
+        "Omar bin Yusof",
+        "Zaleha binti Musa",
+    ]
+    links = {change.id for change in result.changes if change.kind == "add_link"}
+    assert len(links) == 3
+    assert not result.carried_out([change.id for change in result.changes]) & links
+    assert links <= result.carried_out(None)  # not taken out, they're made
+
+
+def test_everyone_an_import_changes_is_reached() -> None:
+    """Whom Undo looks at before and after, and whose folder is written again: those whose
+    details change, and both ends of each link."""
+    family, ids = sample_family()
+    data = edited(
+        family,
+        {
+            ("Hassan bin Ismail", "Occupation"): "Teacher",
+            ("Latif bin Omar", "Parents"): "Siti binti Ali",
+        },
+    )
+
+    result = planned(family, data)
+
+    detail, link = result.changes
+    assert result.reached({detail.id}) == {ids["Hassan"]}
+    assert result.reached({link.id}) == {ids["Siti"], ids["Latif"]}
+
+
+def test_of_two_rows_of_one_person_only_the_firsts_details_are_read() -> None:
+    family, ids = sample_family()
+    data = edited(
+        family,
+        {("Hassan bin Ismail", "Occupation"): "Teacher"},
+        more=({"ID": ids["Hassan"], "Full name": "Hassan bin Ismail", "Occupation": "Clerk"},),
+    )
+
+    result = planned(family, data)
+
+    assert [change.after for change in result.changes] == ["Teacher"]
+    [look] = result.second_look
+    assert "only row" in look.message
 
 
 def test_remove_on_someone_new_skips_the_row_and_its_links() -> None:
@@ -528,9 +710,10 @@ def test_a_postcode_excel_took_the_leading_zero_from_is_no_change() -> None:
     hassan["Postcode"] = "1000"
     assert planned(family, with_houses(rows)).changes == []
 
-    hassan["Postcode"] = "02000"  # a postcode changed is still a change
-    [change] = planned(family, with_houses(rows)).changes
-    assert (change.column, change.before, change.after) == ("Postcode", "01000", "02000")
+    for other in ("02000", "2000"):  # a postcode changed is still a change
+        hassan["Postcode"] = other
+        [change] = planned(family, with_houses(rows)).changes
+        assert (change.column, change.before, change.after) == ("Postcode", "01000", other)
 
 
 def test_a_location_puts_someone_new_on_the_map_by_hand() -> None:
@@ -594,3 +777,104 @@ def test_a_location_for_someone_in_the_tree_waits_for_a_tick() -> None:
     assert sets[f"set:{ids['Hassan']}:residence_address"] == {
         "residence_address": "No. 14, Jalan Melati 3"
     }  # its location isn't cleared: the Location puts it there
+
+
+def at_home(exact: Literal["hand", "town"]) -> tuple[FamilyData, str, list[dict[str, str]]]:
+    """Hassan's house on the map, by hand or at his town, and the export with addresses."""
+    family, ids = sample_family()
+    home = Place(
+        town="Kajang",
+        address="No. 12, Jalan Melati 3",
+        postcode="43000",
+        lat=2.9927,
+        lon=101.7909,
+        exact=exact,
+    )
+    member = family.members[ids["Hassan"]]
+    family.members[ids["Hassan"]] = replace(
+        member, person=member.person.model_copy(update={"residence": home})
+    )
+    rows = list(csv.DictReader(io.StringIO(write_people_csv(family, addresses=True))))
+    return family, ids["Hassan"], rows
+
+
+def test_a_house_as_the_export_has_it_changes_nothing() -> None:
+    """Nor does an address emptied: an empty cell says nothing of where they live."""
+    for exact in ("hand", "town"):
+        family, _, rows = at_home(exact)
+        assert planned(family, with_houses(rows)).changes == [], exact
+        hassan = next(row for row in rows if row["Full name"] == "Hassan bin Ismail")
+        assert (hassan["Location"] != "") == (exact == "hand")
+        hassan |= {"Address": "", "Postcode": "", "Location": ""}
+        assert planned(family, with_houses(rows)).changes == [], exact
+
+
+def test_an_address_written_otherwise_waits_and_a_pin_put_by_hand_stays() -> None:
+    """No Version says which side changed an address, so it's never ticked to begin with. Taken,
+    it's looked for on the map again, but for a pin put there by hand."""
+    again = {"residence_lat": None, "residence_lon": None, "residence_exact": None}
+    looked_for: list[tuple[Literal["hand", "town"], dict[str, None]]] = [
+        ("hand", {}),
+        ("town", again),
+    ]
+    for exact, pin in looked_for:
+        family, pid, rows = at_home(exact)
+        hassan = next(row for row in rows if row["Full name"] == "Hassan bin Ismail")
+        hassan |= {"Address": "No. 14, Jalan Melati 3", "Location": ""}
+
+        result = planned(family, with_houses(rows))
+
+        [change] = result.changes
+        assert (change.id, change.unsure, change.ticked) == (
+            f"set:{pid}:residence_address",
+            True,
+            False,
+        )
+        [change_to] = result.sets
+        assert change_to.props == {"residence_address": "No. 14, Jalan Melati 3", **pin}, exact
+
+
+def test_an_address_longer_than_the_app_keeps_is_never_offered() -> None:
+    family, _, rows = at_home("town")
+    hassan = next(row for row in rows if row["Full name"] == "Hassan bin Ismail")
+    hassan["Address"] = "No. 14, " + "Jalan Melati " * 30
+
+    result = planned(family, with_houses(rows))
+
+    assert result.changes == []
+
+
+def test_two_people_joined_by_and_are_two() -> None:
+    """As anyone writes a couple: never someone new called "Ali & Siti"."""
+    for joined in (
+        "Hassan bin Ismail & Aminah binti Yusof",
+        "Hassan bin Ismail and Aminah binti Yusof",
+        "Hassan bin Ismail dan Aminah binti Yusof",
+        "Hassan bin Ismail / Aminah binti Yusof",
+        "Hassan bin Ismail&Aminah binti Yusof",
+    ):
+        result = plan(f",Zaid bin Hassan,Male,1975,{joined},,,")
+        assert [person.data.full_name for person in result.people] == [
+            "Zaid bin Hassan",
+            "Hassan bin Ismail",
+            "Aminah binti Yusof",
+        ], joined
+    # A word in brackets after them is both's.
+    adopted = plan(",Zaid,Male,1975,Hassan bin Ismail & Aminah binti Yusof (adoptive),,,")
+    assert [link.kind for link in adopted.links] == ["adoptive", "adoptive"]
+    # "a/l" and "s/o" are parts of a name; and someone whose name has the word stays whole.
+    assert [p.data.full_name for p in plan(",Kumar,Male,1975,Raju a/l Muthu,,,").people] == [
+        "Kumar",
+        "Raju a/l Muthu",
+    ]
+    whole = plan(",Dan and Co,,,,,,", ",Zaid,Male,1975,Dan and Co,,,")
+    assert [person.data.full_name for person in whole.people] == ["Dan and Co", "Zaid"]
+
+
+def test_a_date_still_to_come_is_for_a_second_look() -> None:
+    """Excel makes a typed 12/3/28 into 12/3/2028: a grandfather born a century late."""
+    result = plan(",Awang bin Ali,Male,12/3/2098,,,,", ",Yam binti Ali,Female,12/3/1928,,,,")
+    [look] = result.second_look
+    assert look.row == 2
+    assert "12/3/2098 is still to come" in look.message
+    assert "1998" in look.message

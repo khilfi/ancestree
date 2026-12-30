@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "AncesTree",
-    "version": "0.9.3"
+    "version": "0.9.4"
   },
   "paths": {
     "/api/health": {
@@ -5518,6 +5518,12 @@
             "maxLength": 2000,
             "title": "Note",
             "default": ""
+          },
+          "sending": {
+            "type": "string",
+            "maxLength": 64,
+            "title": "Sending",
+            "default": ""
           }
         },
         "type": "object",
@@ -5596,6 +5602,11 @@
             },
             "type": "array",
             "title": "Second Look"
+          },
+          "sending": {
+            "type": "string",
+            "title": "Sending",
+            "default": ""
           }
         },
         "type": "object",
@@ -6675,6 +6686,18 @@
           },
           "trouble": {
             "type": "string",
+            "enum": [
+              "",
+              "offline",
+              "certificate",
+              "signed_out",
+              "project",
+              "lost",
+              "foreign",
+              "problem",
+              "files",
+              "behind"
+            ],
             "title": "Trouble",
             "default": ""
           },
@@ -6755,12 +6778,29 @@
               }
             ]
           },
+          "coming_back": {
+            "type": "boolean",
+            "title": "Coming Back",
+            "default": false
+          },
           "helped": {
             "items": {
               "$ref": "#/components/schemas/Helped"
             },
             "type": "array",
             "title": "Helped"
+          },
+          "came_in": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Came In"
           }
         },
         "type": "object",
@@ -7761,6 +7801,11 @@
               }
             ],
             "title": "After"
+          },
+          "whole": {
+            "type": "string",
+            "title": "Whole",
+            "default": ""
           },
           "detail": {
             "anyOf": [
@@ -12117,6 +12162,16 @@
           "link_count": {
             "type": "integer",
             "title": "Link Count"
+          },
+          "damaged": {
+            "type": "boolean",
+            "title": "Damaged",
+            "default": false
+          },
+          "in_tree": {
+            "type": "boolean",
+            "title": "In Tree",
+            "default": false
           }
         },
         "type": "object",

@@ -23,7 +23,6 @@ AncesTree's folder to the Bin (`to_bin`), from where it can be put back whole.
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import sys
@@ -34,6 +33,7 @@ from pathlib import Path, PureWindowsPath
 
 from ancestree.desktop.downloads import free_name
 from ancestree.desktop.families import FILE, Families, FamiliesError, Family
+from ancestree.storage.files import atomic_write, read_when_free, written_whole
 from ancestree.storage.system_bin import folder_to_bin
 
 NOTE = "uninstall.ini"  # in AncesTree's own folder, for Windows' uninstaller
@@ -129,7 +129,7 @@ class Here:
 
 def _read(path: Path) -> dict[str, object]:
     try:
-        found = json.loads(path.read_text(encoding="utf-8"))
+        found = json.loads(read_when_free(path))
     except OSError, ValueError:
         return {}
     return found if isinstance(found, dict) else {}
@@ -213,9 +213,7 @@ def write_note(families: Families) -> bool:
             return False
     except OSError:
         pass
-    partial = path.with_name(f"{NOTE}.part")
-    partial.write_bytes(data)
-    os.replace(partial, path)
+    atomic_write(path, data)
     return True
 
 
@@ -246,7 +244,9 @@ def save_backups(families: Families, place: Path) -> Saved:
     target = place / KEPT
     counted = copied = with_backups = 0
     for each in families_here(families):
-        backups = sorted(each.backups.glob(BACKUPS)) if each.backups.is_dir() else []
+        # Not `glob`, which finds none in a folder it can't read: they'd be said to be saved.
+        listed = each.backups.iterdir() if each.backups.is_dir() else []
+        backups = sorted(path for path in listed if path.match(BACKUPS))
         if backups:
             with_backups += 1
         for backup in backups:
@@ -257,12 +257,8 @@ def save_backups(families: Families, place: Path) -> Saved:
                 continue
             folder.mkdir(parents=True, exist_ok=True)
             final = free_name(folder, backup.name)
-            partial = final.with_name(f"{final.name}.partial")
-            try:
+            with written_whole(final) as partial:
                 shutil.copyfile(backup, partial)
-                os.replace(partial, final)
-            finally:
-                partial.unlink(missing_ok=True)
             copied += 1
     return Saved(target, with_backups, counted, copied)
 

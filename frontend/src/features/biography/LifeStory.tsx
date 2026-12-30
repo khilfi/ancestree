@@ -1,5 +1,5 @@
 import { BookOpenIcon, PencilIcon, PrinterIcon } from "lucide-react";
-import { lazy, type ReactNode, Suspense, useCallback, useState } from "react";
+import { lazy, type ReactNode, Suspense, useCallback, useMemo, useRef, useState } from "react";
 import { displayPhotoAddress } from "@/api/addresses";
 import { useBiography, useKinds, usePerson } from "@/api/queries";
 import type { Biography, KindView, PersonDetail, PersonSummary, Relative } from "@/api/types";
@@ -14,9 +14,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useDialogDiscard } from "@/features/person/useDiscardGuard";
+import { focusNow, giveFocusBack } from "@/lib/focus";
 import { closeLifeStory, openLifeStory, type StoryMode, useLifeStoryAsked } from "@/lib/lifeStory";
 import { formatPlace } from "@/lib/people";
+import { printPage } from "@/lib/print";
 import { cn } from "@/lib/utils";
+import { type Leaving, LeavingContext, useLeaving } from "./leaving";
 import { filled, hasStory, listItems, type PartInfo, sayingsOf } from "./parts";
 import { StoryWrite, useOpenedStory } from "./StoryWrite";
 import { WhatPeopleSay } from "./WhatPeopleSay";
@@ -29,16 +33,40 @@ const StoryEditor = lazy(() =>
 /** Where a life story opens: once in the app and in a view-only copy, over everything. */
 export function LifeStoryHost() {
   const asked = useLifeStoryAsked();
-  if (!asked) return null;
-  return <LifeStoryWindow key={asked.person} personId={asked.person} mode={asked.mode} />;
+  return asked ? <LifeStories asked={asked} /> : null;
+}
+
+/** From one story to a relative's, until it's closed: the focus then goes back to what opened the
+ *  first, as what opened the others went with the story it was in. */
+function LifeStories({ asked }: { asked: NonNullable<ReturnType<typeof useLifeStoryAsked>> }) {
+  const [opener] = useState(focusNow);
+  return (
+    <LifeStoryWindow
+      key={asked.person}
+      personId={asked.person}
+      mode={asked.mode}
+      onCloseAutoFocus={(event) => {
+        if (giveFocusBack(opener)) event.preventDefault();
+      }}
+    />
+  );
 }
 
 /**
  * A life story's window: large and centred over everything,
  * with **Read**, the page laid out on its own, and **Write**, the story and its parts. It opens
- * on Read where there's a story, and on Write where there isn't one yet. Esc closes it.
+ * on Read where there's a story, and on Write where there isn't one yet. Esc closes it. Write saves
+ * by itself; words about them being written on Read don't, so leaving those asks first.
  */
-function LifeStoryWindow({ personId, mode }: { personId: string; mode: StoryMode | null }) {
+function LifeStoryWindow({
+  personId,
+  mode,
+  onCloseAutoFocus,
+}: {
+  personId: string;
+  mode: StoryMode | null;
+  onCloseAutoFocus: (event: Event) => void;
+}) {
   const person = usePerson(personId);
   const opened = useOpenedStory(personId);
   const live = useBiography(personId).data;
@@ -52,11 +80,35 @@ function LifeStoryWindow({ personId, mode }: { personId: string; mode: StoryMode
       ? "read"
       : (chosen ?? (story && !hasStory(story) ? "write" : "read"));
   const name = person.data?.full_name ?? "";
+  const unsaved = useRef(0); // read at once: an Esc may come before the page is drawn again
+  const [, setUnsaved] = useState(0); // and drawn again, to ask when the browser's window closes
+  const going = useRef(closeLifeStory); // where to, once nothing typed would be lost
+  const { cancel, question } = useDialogDiscard(
+    () => unsaved.current > 0,
+    () => going.current(),
+  );
+  const asks = useRef(cancel);
+  asks.current = cancel;
+  const leaving = useMemo<Leaving>(
+    () => ({
+      leave: (go) => {
+        going.current = go;
+        asks.current();
+      },
+      unsaved: (more) => {
+        unsaved.current += more;
+        setUnsaved(unsaved.current);
+      },
+    }),
+    [],
+  );
+  const { leave } = leaving;
   return (
-    <Dialog open onOpenChange={(open) => !open && closeLifeStory()}>
+    <Dialog open onOpenChange={(open) => !open && leave(closeLifeStory)}>
       <DialogContent
         className="life-story-print flex h-[92vh] max-h-[92vh] flex-col gap-0 p-0 sm:max-w-5xl"
         aria-describedby="life-story-about"
+        onCloseAutoFocus={onCloseAutoFocus}
       >
         <DialogHeader className="life-story-chrome flex-row items-center gap-3 border-b border-border py-3 pr-14 pl-5">
           <DialogTitle className="truncate">
@@ -72,7 +124,7 @@ function LifeStoryWindow({ personId, mode }: { personId: string; mode: StoryMode
                 <BookOpenIcon />
                 Read
               </ModeButton>
-              <ModeButton active={view === "write"} onClick={() => setChosen("write")}>
+              <ModeButton active={view === "write"} onClick={() => leave(() => setChosen("write"))}>
                 <PencilIcon />
                 Write
               </ModeButton>
@@ -83,7 +135,7 @@ function LifeStoryWindow({ personId, mode }: { personId: string; mode: StoryMode
               variant="ghost"
               size="sm"
               className={cn(!canEdit && "ml-auto")}
-              onClick={() => window.print()}
+              onClick={() => printPage()}
             >
               <PrinterIcon />
               Print
@@ -102,7 +154,9 @@ function LifeStoryWindow({ personId, mode }: { personId: string; mode: StoryMode
               <Skeleton className="h-4 w-2/3" />
             </div>
           ) : view === "read" ? (
-            <StoryPage person={person.data} story={shown ?? story} />
+            <LeavingContext value={leaving}>
+              <StoryPage person={person.data} story={shown ?? story} />
+            </LeavingContext>
           ) : (
             <div className="mx-auto max-w-3xl px-6 py-5">
               <Writing person={person.data} />
@@ -110,6 +164,7 @@ function LifeStoryWindow({ personId, mode }: { personId: string; mode: StoryMode
           )}
         </div>
       </DialogContent>
+      {question}
     </Dialog>
   );
 }
@@ -204,6 +259,18 @@ export function lifeLine(person: PersonDetail, kinds?: KindView[]): Moment[] {
   return [...born, ...married, ...had, ...died];
 }
 
+/** Each with a key of its own, two that say the same as well: with one key between them, React
+ *  kept the first on the page after both were taken out. */
+function keyed<Item>(items: Item[], says: (item: Item) => string): [string, Item][] {
+  const seen = new Map<string, number>();
+  return items.map((item) => {
+    const said = says(item);
+    const count = (seen.get(said) ?? 0) + 1;
+    seen.set(said, count);
+    return [`${count}|${said}`, item];
+  });
+}
+
 /**
  * Read: a page laid out on its own. The photo, large, with their name, dates and
  * places; the line of their life beside; their story, then each part filled in as a card, the
@@ -265,8 +332,8 @@ export function StoryPage({ person, story }: { person: PersonDetail; story: Biog
               className="mt-3 space-y-1 border-l-2 border-story-accent pl-4 text-sm"
               aria-label="Their life"
             >
-              {line.map((moment) => (
-                <li key={moment.text}>{moment.text}</li>
+              {keyed(line, (moment) => moment.text).map(([key, moment]) => (
+                <li key={key}>{moment.text}</li>
               ))}
             </ol>
           )}
@@ -280,7 +347,7 @@ export function StoryPage({ person, story }: { person: PersonDetail; story: Biog
       )}
 
       {story.story.trim() && (
-        <section aria-label="Their story" className="life-story-card">
+        <section aria-label="Their story" className="life-story-text">
           {plain ? (
             <pre className="font-sans text-base whitespace-pre-wrap">{story.story}</pre>
           ) : (
@@ -336,8 +403,8 @@ export function StoryPage({ person, story }: { person: PersonDetail; story: Biog
             Sources
           </h2>
           <ul className="list-disc space-y-0.5 pl-5 text-sm text-foreground">
-            {sources.map((source) => (
-              <li key={source}>{source}</li>
+            {keyed(sources, String).map(([key, source]) => (
+              <li key={key}>{source}</li>
             ))}
           </ul>
         </section>
@@ -371,17 +438,14 @@ function PartCard({
       <h2 className="font-serif text-xl font-semibold">{part.title}</h2>
       {part.kind === "list" ? (
         <ul className="list-disc space-y-1 pl-5">
-          {listItems(markdown).map((item) => (
-            <li key={item}>{item}</li>
+          {keyed(listItems(markdown), String).map(([key, item]) => (
+            <li key={key}>{item}</li>
           ))}
         </ul>
       ) : part.kind === "sayings" ? (
         <div className="space-y-4">
-          {sayingsOf(markdown).map((saying) => (
-            <figure
-              key={`${saying.text}|${saying.note}`}
-              className="border-l-4 border-story-accent pl-4"
-            >
+          {keyed(sayingsOf(markdown), JSON.stringify).map(([key, saying]) => (
+            <figure key={key} className="border-l-4 border-story-accent pl-4">
               <blockquote className="font-serif text-2xl leading-snug text-foreground">
                 “{saying.text}”
               </blockquote>
@@ -408,10 +472,11 @@ function PartCard({
 
 /** A relative on the page: a click opens their life story. */
 function FamilyChip({ relative }: { relative: PersonSummary & { label: string } }) {
+  const { leave } = useLeaving();
   return (
     <button
       type="button"
-      onClick={() => openLifeStory(relative.id)}
+      onClick={() => leave(() => openLifeStory(relative.id))}
       className="flex items-center gap-2 rounded-full bg-muted py-1 pr-3 pl-1 text-left text-sm hover:bg-border"
     >
       <PersonAvatar person={relative} size="sm" />

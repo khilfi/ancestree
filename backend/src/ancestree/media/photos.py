@@ -4,6 +4,7 @@ An upload is trusted only after Pillow has decoded it. Everything the app serves
 re-encoded as WebP without EXIF data, so camera details and GPS never travel on.
 """
 
+import struct
 from dataclasses import dataclass
 from io import BytesIO
 
@@ -11,10 +12,11 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from pillow_heif import register_heif_opener
 from pydantic import BaseModel, Field
 
+from ancestree.media.limits import MAX_PIXELS, MAX_SIDE, asks_too_much
+
 register_heif_opener()  # iPhone photos (HEIC)
 # Refuse "decompression bombs": Pillow itself only warns up to twice this, so _decode checks
 # the size first, before any pixels are read.
-MAX_PIXELS = 80_000_000
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -31,6 +33,22 @@ _EXTENSIONS = {
     "BMP": "bmp",
     "TIFF": "tif",
 }
+EXTENSIONS = frozenset(_EXTENSIONS.values())  # of a photo as it's kept: original.jpg
+# What Pillow may try to read a photo as: no other of its forty formats sees the file. "MPO" is a
+# JPEG that holds more than one picture, and is found as one.
+_FORMATS = [name for name in _EXTENSIONS if name != "MPO"]
+
+
+# What Pillow raises for a picture cut short or changed, depending on where.
+_UNREADABLE = (
+    OSError,
+    EOFError,
+    KeyError,
+    SyntaxError,
+    TypeError,
+    ValueError,
+    struct.error,
+)
 
 
 class PhotoError(ValueError):
@@ -87,16 +105,27 @@ def _decode(data: bytes) -> tuple[str, Image.Image]:
     """An upload as an upright image, once Pillow has read it; its format too."""
     if len(data) > MAX_UPLOAD_BYTES:
         raise PhotoError("That file is larger than 20 MB.")
+    if asks_too_much(data):
+        raise PhotoError("That file isn't a photo AncesTree can read.")
     try:
-        with Image.open(BytesIO(data)) as image:
+        with Image.open(BytesIO(data), formats=_FORMATS) as image:
             image_format = image.format or ""
-            if image_format not in _EXTENSIONS:
-                raise PhotoError("Use a JPEG, PNG, WebP, HEIC, GIF, BMP or TIFF photo.")
-            if image.width * image.height > MAX_PIXELS:
+            if image.width * image.height > MAX_PIXELS or max(image.size) > MAX_SIDE:
                 raise PhotoError("That photo is too large: use one under 80 megapixels.")
             upright = ImageOps.exif_transpose(image)  # also loads the pixels
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as error:
+    except PhotoError:
+        raise
+    except UnidentifiedImageError as error:
+        raise PhotoError(
+            "That file isn't a photo AncesTree can read. "
+            "Use a JPEG, PNG, WebP, HEIC, GIF, BMP or TIFF photo."
+        ) from error
+    except (*_UNREADABLE, Image.DecompressionBombError) as error:
         raise PhotoError("That file isn't a photo AncesTree can read.") from error
+    if upright.mode.startswith("I"):
+        # An old photo scanned in 16 bits of grey: converted as it is, all of it past the darkest
+        # 256th would be white.
+        upright = upright.convert("I").point(lambda grey: grey / 256).convert("L")
     return image_format, upright.convert("RGBA" if _has_alpha(upright) else "RGB")
 
 
@@ -108,6 +137,11 @@ def centred_square(width: int, height: int) -> Crop:
         width=side / width * 100,
         height=side / height * 100,
     )
+
+
+def middle(data: bytes) -> Crop:
+    """The square in the middle of a photo, for one whose own crop can't be read."""
+    return centred_square(*_decode(data)[1].size)
 
 
 def crop_box(size: tuple[int, int], crop: Crop) -> tuple[int, int, int, int]:

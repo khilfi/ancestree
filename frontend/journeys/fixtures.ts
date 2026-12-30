@@ -12,6 +12,7 @@ import {
   expect,
   type Locator,
   type Page,
+  type Request,
 } from "@playwright/test";
 import { refused } from "./rules";
 
@@ -97,18 +98,21 @@ async function slowDown(page: Page, times: number): Promise<void> {
 
 /** Requests on their way, so a picture waits until none is. */
 function watchRequests(page: Page): () => Promise<void> {
-  let open = 0;
-  page.on("request", () => {
-    open += 1;
+  const open = new Set<Request>();
+  page.on("request", (request) => {
+    // A page loaded again lets go of what the one before waited for; and of a request held at
+    // the context's `route` just then, no end is ever told: it was waited for till time ran out.
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) open.clear();
+    open.add(request);
   });
-  const done = () => {
-    open = Math.max(0, open - 1);
+  const done = (request: Request) => {
+    open.delete(request);
   };
   page.on("requestfinished", done);
   page.on("requestfailed", done);
   return async () => {
     for (let quiet = 0; quiet < 3; ) {
-      quiet = open === 0 ? quiet + 1 : 0;
+      quiet = open.size === 0 ? quiet + 1 : 0;
       await page.waitForTimeout(100);
     }
   };

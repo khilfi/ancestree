@@ -1,14 +1,18 @@
 """Full backup archive: every person, link and file."""
 
 import asyncio
+import contextlib
 import hashlib
 import json
+import os
 import re
+import time
+from collections.abc import Container
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 from neo4j import AsyncDriver
 
@@ -16,6 +20,7 @@ from ancestree import __version__
 from ancestree.config import WhichFamily
 from ancestree.repo.export import export_graph
 from ancestree.repo.mapping import place_props
+from ancestree.storage.files import files_under, moved, not_the_familys, unused_path
 
 ARCHIVE_FORMAT = 1
 
@@ -27,12 +32,24 @@ AncesTree backup archive
 ========================
 
 graph.json     every person, relationship and relationship kind
-people/        one folder per person, named by ID: photos, biography.md, documents
+people/        one folder per person, named by ID (below)
 settings/      app settings
 trash/         deleted people that can still be restored
 manifest.json  when and by which version this was made, counts, and a SHA-256 per file
 
-Everything inside is plain JSON, Markdown and images: readable without AncesTree.
+Everything inside is plain JSON, Markdown and images: readable without AncesTree, with any
+text editor, web browser or picture viewer. In graph.json, a PARENT_OF link goes from the
+parent (source) to the child (target), and a SPOUSE_OF link joins a couple.
+
+In a person's folder:
+
+person.json    who they are, in words too: their names, dates, places, parents, spouses and
+               children. To find someone's folder, search these files for their name
+biography.md   their life story, their sources, and what relatives have said about them
+profile/       their photo: "original" is the one given, at its full size, and the others are
+               smaller copies of it. Photos they had before are in previous/
+media/         the pictures in their life story
+
 To restore it: in AncesTree, Settings > Backups; or `uv run ancestree restore <this file>`.
 """
 
@@ -93,15 +110,58 @@ def write_archive(
     graph_json = json.dumps(graph, ensure_ascii=False, indent=2, default=_json_value).encode()
     created = datetime.now().astimezone()
     dest_dir.mkdir(parents=True, exist_ok=True)
+    _clear_partials(dest_dir)
     kind = AUTOMATIC if automatic else ""
     final = unused_path(dest_dir / f"ancestree-backup-{created:%Y-%m-%dT%H-%M-%S}{kind}.zip")
     partial = final.with_name(final.name + ".partial")
+    try:
+        for more in range(_TRIES - 1, -1, -1):
+            try:
+                counts = _write(partial, graph, graph_json, created, data_dir, family, unplaced)
+                break
+            except _GoneError:
+                # Someone moved to the Trash meanwhile, say: from the start again, with their
+                # files where they are now.
+                if not more:
+                    raise
+        moved(partial, final)  # only a complete archive ever gets the .zip name
+    finally:
+        partial.unlink(missing_ok=True)
+    return BackupResult(final, **counts)
 
+
+_TRIES = 5
+
+
+class _GoneError(OSError):
+    """A file moved or went between being listed and being read."""
+
+
+def _clear_partials(folder: Path) -> None:
+    """Backups cut short by a crash or a power cut: never whole, and as big as one."""
+    old = time.time() - 24 * 60 * 60
+    for path in folder.glob("ancestree-backup-*.zip.partial"):
+        with contextlib.suppress(OSError):
+            if path.stat().st_mtime < old:
+                path.unlink()
+
+
+def _write(
+    partial: Path,
+    graph: dict[str, Any],
+    graph_json: bytes,
+    created: datetime,
+    data_dir: Path,
+    family: WhichFamily | None,
+    unplaced: bool,
+) -> dict[str, int]:
+    """The archive, whole, at `partial`, and safely on the disk; what it holds, counted."""
     checksums = {"graph.json": hashlib.sha256(graph_json).hexdigest()}
-    with ZipFile(partial, "w", compression=ZIP_DEFLATED) as archive:
+    # Not strict: a file of the family's own dated before 1980 is dated 1980, not refused.
+    with ZipFile(partial, "w", compression=ZIP_DEFLATED, strict_timestamps=False) as archive:
         archive.writestr("graph.json", graph_json)
         for path in _data_files(data_dir):
-            name = path.relative_to(data_dir).as_posix()
+            name = kept_as(path.relative_to(data_dir), checksums)
             if unplaced and path.suffix == ".json":
                 # A person.json or a Trash tombstone holds it too. One that can't be read
                 # is left out, rather than sent as it is.
@@ -113,9 +173,7 @@ def write_archive(
                 archive.writestr(name, data)
                 checksums[name] = hashlib.sha256(data).hexdigest()
                 continue
-            archive.write(path, name)
-            with path.open("rb") as file:
-                checksums[name] = hashlib.file_digest(file, "sha256").hexdigest()
+            checksums[name] = _add(archive, path, name)
         unknown = sum(1 for person in graph["people"] if person.get("placeholder"))
         counts = {
             "people": len(graph["people"]) - unknown,  # as the app counts them
@@ -135,8 +193,57 @@ def write_archive(
             manifest["family"] = {"id": family.id, "name": family.name}
         archive.writestr("manifest.json", json.dumps(manifest, indent=2))
         archive.writestr("README.txt", _README)
-    partial.replace(final)  # only a complete archive ever gets the .zip name
-    return BackupResult(final, **counts)
+    with partial.open("rb+") as whole:
+        os.fsync(whole.fileno())
+    return counts
+
+
+# What a name can't hold, or be, on every system: as a restore checks (restore.py).
+_NOT_IN_NAMES = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_DEVICES = re.compile(r"(?:CON|PRN|AUX|NUL|COM\d|LPT\d)(?:\..*)?", re.IGNORECASE)
+
+
+def plain_name(name: str) -> str:
+    """A file's or folder's name as every system can keep it: a document of the family's own on a
+    Mac, "Birth: Siti.pdf", would otherwise make a backup no computer can restore."""
+    name = _NOT_IN_NAMES.sub("_", name).rstrip(". ") or "_"
+    return f"_{name}" if _DEVICES.fullmatch(name) else name
+
+
+def kept_as(path: PurePath, taken: Container[str]) -> str:
+    """Where a file goes in an archive, or in the family folder: where it is in the data folder,
+    plainly named, and never as one that's `taken`."""
+    name = "/".join(plain_name(part) for part in path.parts)
+    if name not in taken:
+        return name
+    where, dot, kind = name.rpartition(".")
+    stem, suffix = (where, f".{kind}") if dot and "/" not in kind else (name, "")
+    number = 2
+    while f"{stem}-{number}{suffix}" in taken:
+        number += 1
+    return f"{stem}-{number}{suffix}"
+
+
+# Photos, packed already: packing them again takes most of the time a backup does, for nothing.
+_PACKED = frozenset({".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"})
+
+
+def _add(archive: ZipFile, path: Path, name: str) -> str:
+    """Put a file in the archive; the SHA-256 of just what went in, as it's read once: read
+    again for it, a file saved in between would never match, and the backup be refused."""
+    digest = hashlib.sha256()
+    try:
+        info = ZipInfo.from_file(path, name, strict_timestamps=False)
+        source = path.open("rb")
+    except FileNotFoundError as error:
+        raise _GoneError(error.errno, error.strerror, str(path)) from error
+    with source:
+        info.compress_type = ZIP_STORED if path.suffix.lower() in _PACKED else ZIP_DEFLATED
+        with archive.open(info, "w") as out:
+            while chunk := source.read(1 << 20):
+                digest.update(chunk)
+                out.write(chunk)
+    return digest.hexdigest()
 
 
 # What holds a place of death: a person.json's, or the database's properties.
@@ -153,21 +260,10 @@ def _unplaced(value: Any) -> Any:
 
 
 def _data_files(data_dir: Path) -> list[Path]:
-    files: list[Path] = []
-    for folder in DATA_FOLDERS:
-        root = data_dir / folder
-        if root.is_dir():
-            files.extend(path for path in root.rglob("*") if path.is_file())
-    return sorted(files)
-
-
-def unused_path(path: Path) -> Path:
-    """`path`, or with -2, -3... added if a file of that name is already there."""
-    candidate, number = path, 2
-    while candidate.exists():
-        candidate = path.with_name(f"{path.stem}-{number}{path.suffix}")
-        number += 1
-    return candidate
+    """Every file a backup holds. OSError for a folder that can't be read: the backup would be
+    without what's in it, and be listed as good."""
+    files = (Path(file.path) for name in DATA_FOLDERS for file in files_under(data_dir / name))
+    return sorted(path for path in files if not not_the_familys(path))
 
 
 def _json_value(value: object) -> str:

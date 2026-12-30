@@ -5,6 +5,7 @@ fictional family's names; each case built in a few lines."""
 import base64
 import io
 from dataclasses import replace
+from time import process_time
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -366,6 +367,16 @@ def test_someone_new_is_offered_and_their_links_need_them() -> None:
     )
     assert plan.carried_out([linked.id]) == set()  # not without her
     assert plan.carried_out(None) == {added.id, linked.id}
+
+
+def test_someone_new_with_a_name_nobody_can_see_is_left_out_and_said() -> None:
+    """They were offered as “”, ticked."""
+    nobody = person("Siti binti Zulkifli", birth_year=1992) | {"full_name": "\u200b\u2060"}
+
+    plan = plan_returned(base(), came_back([*PEOPLE, nobody]), tree(), {})
+
+    assert plan.changes == []
+    assert "Their name can't be read, so they're left out." in [each.why for each in plan.left_out]
 
 
 def test_someone_new_who_looks_like_someone_in_the_tree_is_asked_about() -> None:
@@ -739,3 +750,86 @@ def test_a_record_out_of_shape_is_refused_whole() -> None:
     with pytest.raises(DamagedError):
         sent_family(["not", "a", "family"], SENDER)
     assert sent_family(sent(), SENDER).people  # the good one stays good
+
+
+# --- A computer whose owner changed the app ----------------------------------------------------
+
+
+def test_nobody_is_called_by_someone_elses_name() -> None:
+    """Aminah sent as an unknown parent named Zulkifli: her change of name was never shown, and
+    every other line about her said it was about him."""
+    sent = [HASSAN, FATIMAH, AMINAH | {"placeholder": True, "full_name": ZUL["full_name"]}, ZUL]
+    daughter = person("Siti binti Ali", gender="female", birth_year=1990)
+    link = parent("aminah>siti", "Aminah binti Hassan", "Siti binti Ali")
+    story = {pid("Aminah binti Hassan"): {"story": "She was unkind.", "sources": []}}
+    plan = plan_returned(
+        base(), came_back([*sent, daughter], [*LINKS, link], story), tree(), {}, None
+    )
+    lines = {change.kind: change for change in plan.changes}
+    assert (lines["add_link"].name, lines["story"].name) == ("Aminah binti Hassan",) * 2
+    renamed = lines["set"]
+    assert (renamed.name, renamed.after) == ("Aminah binti Hassan", "Zulkifli bin Hassan")
+
+
+def test_a_link_to_nobody_never_stops_the_review() -> None:
+    """The review, and turning it all down, both ended in an error."""
+    unknown = person("Unknown parent", placeholder=True)
+    started = [*LINKS, parent("unknown>zul", "Unknown parent", "Zulkifli bin Hassan")]
+    link = parent("nobody>zul", "Nobody", "Zulkifli bin Hassan")
+    plan = plan_returned(
+        base([*PEOPLE, unknown], started),
+        came_back([*PEOPLE[:3], ZUL | {"birth_order": 1}], [*LINKS, link]),
+        tree([*PEOPLE, unknown], started),
+        {},
+        None,
+    )
+    assert [(out.column, out.why) for out in plan.left_out] == [
+        ("Zulkifli bin Hassan", "Linked to someone who wasn't sent.")
+    ]
+
+
+def test_a_small_sending_never_keeps_the_keepers_computer_comparing_for_minutes() -> None:
+    """Each family put in a new order was looked for among everyone's links, person by person:
+    300 families of two, some 80 KB as they're sent, took half a minute, and 3,000 hours."""
+    people, links = [*PEOPLE], [*LINKS]
+    for i in range(300):
+        people += [person(f"F{i}"), person(f"A{i}", birth_order=2), person(f"B{i}", birth_order=1)]
+        links += [parent(f"a{i}", f"F{i}", f"A{i}"), parent(f"b{i}", f"F{i}", f"B{i}")]
+    sent = came_back(people, links)
+    before = process_time()
+    plan = plan_returned(base(), sent, tree(), {}, None)
+    assert sum(change.kind == "order" for change in plan.changes) == 300
+    assert process_time() - before < 5
+
+
+def test_everything_someone_new_comes_in_with_is_shown() -> None:
+    """The line said when and where they were born: a note, or a day of death, came in unseen."""
+    siti = person(
+        "Siti binti Ali", birth_year=1990, birth_town="Muar", occupation="Nurse", death_year=2019
+    ) | {"notes": "Never paid it back."}
+    plan = plan_returned(base(), came_back([*PEOPLE, siti]), tree(), {}, None)
+    [added] = plan.changes
+    assert added.detail == (
+        "b. 1990 · Muar · Died: 2019 · Occupation: Nurse · Notes: Never paid it back."
+    )
+
+
+def test_a_story_changed_further_on_shows_where_and_all_of_it() -> None:
+    """The review showed how a story starts, before and after: the same words twice."""
+    hassan = pid("Hassan bin Ismail")
+    start = "He was born in Kota Bharu, went to school there, and " + "worked, " * 30
+    then = {hassan: {"story": f"{start}and was kind.", "sources": []}}
+    now = {hassan: {"story": f"{start}and was a thief.", "sources": []}}
+    in_tree: dict[str, str | None] = {hassan: f"{start}and was kind.\n"}
+    plan = plan_returned(base(stories=then), came_back(stories=now), tree(stories=in_tree), {})
+    [change] = plan.changes
+    assert (change.before or "").endswith("worked, and was kind.")
+    assert (change.after or "").endswith("worked, and was a thief.")
+    assert change.whole == f"{start}and was a thief."
+
+    # Its Sources alone.
+    now = {hassan: {"story": f"{start}and was kind.", "sources": ["He told me he stole it"]}}
+    plan = plan_returned(base(stories=then), came_back(stories=now), tree(stories=in_tree), {})
+    [change] = plan.changes
+    assert (change.after or "").endswith("He told me he stole it")
+    assert change.after != change.before

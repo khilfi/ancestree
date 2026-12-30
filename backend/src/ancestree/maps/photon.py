@@ -59,16 +59,16 @@ class _Unredirected(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_Unredirected)
-
-
 def look_up(url: str, line: str, country: str) -> list[Found]:
     """Ask Photon at `url` for this address, once: the places it finds, best first."""
     asked = urllib.parse.urlencode({"q": query(line, country), "limit": MOST, "lang": "en"})
     headers = {"User-Agent": f"AncesTree/{__version__}", "Accept": "application/json"}
     request = urllib.request.Request(f"{url}?{asked}", headers=headers)  # noqa: S310
+    # Made as it's asked, not as the app is read: it keeps the way of checking certificates it was
+    # made with, and the engine sets the computer's own as it starts.
+    opener = urllib.request.build_opener(_Unredirected)
     try:
-        with _OPENER.open(request, timeout=15) as response:
+        with opener.open(request, timeout=15) as response:
             body: bytes = response.read(MOST_BYTES + 1)
     except urllib.error.HTTPError as error:
         raise PhotonError(f"Photon answered {error.code} ({error.reason})") from error

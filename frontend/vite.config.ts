@@ -6,9 +6,17 @@ import react from "@vitejs/plugin-react";
 import type { Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 
+/** The licences of the packages in the pages, each of which asks to go along with its code: a
+ *  file beside the pages in the app, and inside the page of a view-only copy. */
+const LICENCES = "licences.md";
+/** Where a copy's page takes the family (backend/src/ancestree/exchange/copies.py, MARKER). */
+const FAMILY = "<!--ANCESTREE-COPY-->";
+
 /**
  * A view-only copy's app is one HTML file: pages opened straight from
- * the disk can't load scripts or styles beside them, so both go inside the page.
+ * the disk can't load scripts or styles beside them, so both go inside the page. The app goes
+ * after the words the page opens with, which then show while a phone reads 3 MB of it; and before
+ * the family, so a file that didn't arrive whole still has the app, to say so.
  */
 function oneFile(): Plugin {
   return {
@@ -31,10 +39,12 @@ function oneFile(): Plugin {
             const code = item.code
               .replaceAll("</script", "<\\/script")
               .replaceAll("<!--", "<\\!--");
-            html = html.replace(
-              new RegExp(`<script type="module"[^>]*src="[^"]*${file}"[^>]*></script>`),
-              () => `<script type="module">${code}</script>`,
-            );
+            html = html
+              .replace(
+                new RegExp(`<script type="module"[^>]*src="[^"]*${file}"[^>]*></script>`),
+                "",
+              )
+              .replace(FAMILY, () => `<script type="module">${code}</script>\n    ${FAMILY}`);
             delete bundle[name];
           } else if (name.endsWith(".css")) {
             const css = String(item.source).replaceAll("</style", "<\\/style");
@@ -43,10 +53,21 @@ function oneFile(): Plugin {
               () => `<style>${css}</style>`,
             );
             delete bundle[name];
+          } else if (name === LICENCES) {
+            // Words for whoever opens the file's source: a script of this kind is never run.
+            const words = String(item.source).replaceAll("</script", "<\\/script");
+            html = html.replace(
+              "</body>",
+              () => `<script type="text/plain" id="licences">\n${words}</script>\n  </body>`,
+            );
+            delete bundle[name];
           }
         }
         if (html.includes("__VITE_PRELOAD__")) {
           this.error("The copy's app still has Vite's preload placeholders in it");
+        }
+        if (html.indexOf('<script type="module">') < html.indexOf('<div id="root">')) {
+          this.error("The copy's app isn't after the words its page opens with");
         }
         page.source = html;
       },
@@ -93,6 +114,7 @@ export default defineConfig(({ mode }) => {
           cssCodeSplit: false,
           modulePreload: false,
           chunkSizeWarningLimit: 4000,
+          license: { fileName: LICENCES },
           rolldownOptions: {
             input: fileURLToPath(new URL("./viewer.html", import.meta.url)),
             output: { codeSplitting: false },
@@ -101,7 +123,7 @@ export default defineConfig(({ mode }) => {
       : // The story editor (MDXEditor, ~590 kB) is its own chunk, loaded when a story is first
         // opened; so is MapLibre, about 1 MB, when the map is first drawn from its packs;
         // and Mermaid, in its own chunks, when the guide first shows a diagram.
-        { chunkSizeWarningLimit: 1100 },
+        { chunkSizeWarningLimit: 1100, license: { fileName: LICENCES } },
     test: {
       environment: "node",
       // With the journeys' own, such as what their pages may reach.

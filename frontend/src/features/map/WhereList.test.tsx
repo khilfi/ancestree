@@ -21,6 +21,8 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
+const KAMPUNG = { town: "Kampung Contoh", state: "Kelantan", country: "Malaysia" };
+
 const people = new Map(
   [...EXAMPLE_NAMES].map(([id, full_name]) => [
     id,
@@ -28,7 +30,7 @@ const people = new Map(
   ]),
 );
 
-function show(spots: Spot[] = EXAMPLE_SPOTS): HTMLElement {
+function show(spots: Spot[] = EXAMPLE_SPOTS, pinsHere = true): HTMLElement {
   const container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -39,12 +41,13 @@ function show(spots: Spot[] = EXAMPLE_SPOTS): HTMLElement {
         field="residence"
         spots={spots}
         people={people}
-        rough={[]}
+        rough={[{ person: { id: "r", full_name: "Razak" } as GraphPerson, place: KAMPUNG }]}
         missing={[]}
         unfound={[]}
         atParents={new Map()}
-        pins={[]}
+        pins={[{ ...KAMPUNG, lat: 5.9, lon: 102.2 }]}
         editable
+        pinsHere={pinsHere}
         onShow={nothing}
         onSelect={nothing}
         onPlace={nothing}
@@ -61,6 +64,17 @@ const section = (container: HTMLElement, country: string) =>
   ) as HTMLElement;
 
 describe("the place list", () => {
+  // On a relative's computer both were offered, and refused once used: they're the keeper's.
+  it("puts places on the map by hand only where they can be put", () => {
+    expect(show().textContent).toContain("Put it on the map");
+    expect(document.querySelector('[aria-label="Take Kampung Contoh off the map"]')).not.toBeNull();
+    act(() => root?.unmount());
+    const relatives = show(EXAMPLE_SPOTS, false).textContent;
+    expect(relatives).toContain("Kampung Contoh"); // still said to be about there
+    expect(relatives).not.toContain("Put it on the map");
+    expect(relatives).not.toContain("Put on the map by hand");
+  });
+
   it("lists a country's towns where it has no states, as Singapore", () => {
     const singapore = section(show(), "Singapore");
     // Before, a single "State not known" held all seven.

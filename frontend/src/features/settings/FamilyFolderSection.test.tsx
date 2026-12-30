@@ -9,6 +9,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { createMemoryRouter, RouterProvider } from "react-router";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FamilyFolderStatus } from "@/api/types";
 import { CanEdit } from "@/app/copy";
@@ -38,7 +39,7 @@ const SIGNED_OUT: FamilyFolderStatus = {
   members: [],
   asking: [],
   last_sync: null,
-  received: null,
+  received: "2026-10-01T09:00:00+00:00", // where the family hasn't arrived yet, a test says so
   problem: "",
   recovery_code: null,
   pending: 0,
@@ -57,6 +58,7 @@ const SIGNED_OUT: FamilyFolderStatus = {
   moving: false,
   old_folder_left: false,
   trouble: "",
+  coming_back: false,
 };
 const SIGNED_IN = { ...SIGNED_OUT, email: "keeper@example.com" };
 const KEEPER: FamilyFolderStatus = {
@@ -127,17 +129,19 @@ const HELPING: FamilyFolderStatus = {
 let root: Root | undefined;
 let asked: { method: string; path: string; body: unknown }[] = [];
 
+type Answered = object | Response;
+
 function answer(
   status: FamilyFolderStatus,
   shared: object[] = [],
   after?: FamilyFolderStatus,
   // What other addresses answer, by their ends: or, given what was sent, what to answer.
-  other: Record<string, object | Response | ((body: unknown) => object | Response)> = {},
+  other: Record<string, object | Response | ((body: unknown) => Answered | Promise<Answered>)> = {},
 ) {
   asked = [];
   let now = status; // after a change, the app answers with what it became
-  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
-    const request = input as Request;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = typeof input === "string" ? new Request(input, init) : (input as Request);
     const path = new URL(request.url).pathname;
     const body =
       request.method === "POST"
@@ -151,7 +155,7 @@ function answer(
     const ending = Object.keys(other).find((end) => path.endsWith(end));
     if (ending) {
       const given = other[ending];
-      const found = typeof given === "function" ? given(body) : given;
+      const found = await (typeof given === "function" ? given(body) : given);
       return found instanceof Response ? found.clone() : Response.json(found);
     }
     if (request.method === "POST" && after) now = after;
@@ -222,6 +226,16 @@ describe("Settings → Family folder", () => {
       path: "/api/family-folder/invitation",
       body: { invitation: "ATI1-abc-123456", confirm: false },
     });
+  });
+
+  // An invitation pasted while looking around was refused only then.
+  it("says at the start that the example family has no family folder", async () => {
+    const example = { id: "e", name: "Keluarga Contoh", open: true, example: true };
+    answer({ ...SIGNED_OUT, available: false, project: "" }, [], undefined, {
+      "/api/desktop/families": { open: "e", families: [example], removed: [] },
+    });
+    await show(<FamilyFolderSection />, "first open a family of your own");
+    expect(document.body.textContent).not.toContain("Your keeper's invitation");
   });
 
   it("asks before a signed invitation moves this computer to another project", async () => {
@@ -539,6 +553,20 @@ describe("Settings → Family folder", () => {
     });
   });
 
+  it("says a viewer still adds their own words about people, wherever the role is chosen", async () => {
+    answer({ ...KEEPER, asking: [] });
+    await show(<FamilyFolderSection />, "Hand the family to someone else?");
+    const said = (id: string) =>
+      document.querySelector<HTMLLabelElement>(`label[for="${id}"]`)?.textContent ?? "";
+    act(() => button("Change role…").click());
+    await until("Change what Mak Long's laptop may do");
+    expect(said("new-role-viewer")).toMatch(/^Viewer: .*their words about people/);
+    act(() => button("Cancel").click());
+    act(() => button("Hand the family to someone else…").click());
+    await until("This computer afterwards");
+    expect(said("after-viewer")).toMatch(/^Viewer: .*your words about people/);
+  });
+
   it("holds a role change while that computer's changes wait for review", async () => {
     const sent_at = new Date().toISOString();
     const waiting = { device: "d2", name: "Mak Long's laptop", email: "r@example.com" };
@@ -644,6 +672,71 @@ describe("Settings → Family folder", () => {
     await askedFor("/api/family-folder/role-seen");
   });
 
+  it("tells a trusted computer that what it changes comes in by itself", async () => {
+    answer({ ...SIGNED_IN, setup: "member", role: "trusted", family: "Keluarga Contoh" });
+    await show(<FamilyFolderSection />, "comes in by itself unless it clashes with theirs");
+    expect(document.body.textContent).not.toContain("who looks at it first");
+  });
+
+  it("tells a computer that was removed what it can do now, and never that it's in step", async () => {
+    const last_sync = new Date().toISOString();
+    answer({ ...SIGNED_IN, setup: "member", role: "removed", may_leave: true, last_sync });
+    await show(<FamilyFolderSection />, "This computer was removed from the family");
+    expect(document.body.textContent).toContain(
+      "To change it as your own, leave the family folder",
+    );
+    expect(button("Leave the family folder…")).toBeDefined();
+    expect(document.body.textContent).not.toContain("In step");
+  });
+
+  // The sentence above said the family is kept in step, and the one below that it isn't.
+  it("never says what's changed goes out while the family folder is gone", async () => {
+    const problem = "The family folder can't be found.";
+    answer({ ...KEEPER, lost: true, trouble: "lost", problem });
+    await show(<FamilyFolderSection />, "once the family folder is rebuilt, or found again.");
+    expect(document.body.textContent).toContain(problem);
+    expect(document.body.textContent).not.toContain("What you change reaches every computer");
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    answer({ ...HELPING, role: "contributor", helping: null, trouble: "behind", problem });
+    await show(<FamilyFolderSection />, "but nothing new reaches this computer now.");
+    expect(document.body.textContent).not.toContain("is kept in step");
+    expect(document.body.textContent).not.toContain("What you change here goes to the keeper");
+  });
+
+  // Signed in to the account it moves to, where the old folder isn't: a round finds none there.
+  it("says a family folder that's moving is moving, not that it's gone", async () => {
+    const problem = "The family folder can't be found.";
+    answer({ ...KEEPER, moving: true, lost: true, trouble: "lost", problem });
+    await show(<FamilyFolderSection />, "Moving the family folder");
+    expect(button("Rebuild it here")).toBeDefined();
+    expect(document.body.textContent).not.toContain(problem);
+    expect(document.body.textContent).not.toContain("gone from Google Drive");
+  });
+
+  it("says once that the sign-in to Google has ended", async () => {
+    const problem = "The sign-in to Google has ended: sign in again.";
+    answer({ ...KEEPER, email: null, trouble: "signed_out", problem });
+    await show(<FamilyFolderSection />, problem);
+    expect(button("Sign in with Google")).toBeDefined();
+    expect(document.body.textContent?.split(problem)).toHaveLength(2);
+  });
+
+  // The bar at the top says to change nothing, or that nothing can be changed yet: here it said
+  // that what's changed reaches everyone, or goes to the keeper.
+  it("says the family is on its way, as the bar at the top does, until it has arrived", async () => {
+    answer({ ...KEEPER, coming_back: true });
+    await show(<FamilyFolderSection />, "change nothing until it has arrived");
+    expect(document.body.textContent).not.toContain("What you change reaches every computer");
+    expect(document.body.textContent).not.toContain("In step ·");
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    answer({ ...HELPING, role: "contributor", helping: null, received: null });
+    await show(<FamilyFolderSection />, "is on its way here, from its keeper, Home PC.");
+    expect(document.body.textContent).toContain("It can be changed here then.");
+    expect(document.body.textContent).not.toContain("What you change here goes to the keeper");
+  });
+
   it("turns away a computer the keeper doesn't know", async () => {
     answer(KEEPER);
     await show(<FamilyFolderSection />, "Asking to join (1)");
@@ -657,9 +750,12 @@ describe("Settings → Family folder", () => {
   });
 
   it("gives a waiting relative the code to read to the keeper", async () => {
-    answer({ ...SIGNED_IN, setup: "member", role: "waiting", code: "WXYZ-2345" });
+    const last_sync = new Date().toISOString();
+    answer({ ...SIGNED_IN, setup: "member", role: "waiting", code: "WXYZ-2345", last_sync });
     await show(<FamilyFolderSection />, "Waiting to be let in");
     expect(document.body.textContent).toContain("WXYZ-2345");
+    // Its rounds go through, but it's in no family to be in step with.
+    expect(document.body.textContent).not.toContain("In step");
   });
 
   it("shows the recovery code once, until it's kept safe", async () => {
@@ -669,6 +765,17 @@ describe("Settings → Family folder", () => {
     act(() => button("I've kept it safe").click());
     await askedFor("/api/family-folder/recovery-seen");
     expect(asked.map((ask) => ask.path)).toContain("/api/family-folder/recovery-seen");
+  });
+
+  it("says on the sheet whose code it is, and all that being the keeper again needs", async () => {
+    answer({ ...KEEPER, asking: [], recovery_code: "ABCD EFGH IJKL MNOP QRST UVWX YZ" });
+    await show(<FamilyFolderSection />, "Your recovery code");
+    const sheet = document.querySelector(".recovery-sheet")?.textContent ?? "";
+    expect(sheet).toContain("Keluarga Contoh");
+    expect(sheet).toContain("keeper@example.com");
+    expect(sheet).toContain("keluarga-contoh"); // its Google project
+    expect(sheet).toContain("client's file"); // without it, the code and the account aren't enough
+    expect(sheet).toContain(String(new Date().getFullYear())); // which of two sheets is the newest
   });
 
   it("changes nothing on the keeper's computer while its offer stands", async () => {
@@ -709,6 +816,26 @@ describe("Settings → Family folder", () => {
     expect(document.body.textContent).not.toContain("Add person");
   });
 
+  it("says that what a computer sent goes unseen, before it's removed", async () => {
+    const changes = [
+      {
+        device: "d2",
+        name: "Mak Long's laptop",
+        email: "r@example.com",
+        role: "contributor" as const,
+        proposal: 4,
+        sent_at: new Date().toISOString(),
+        changed: 2,
+        words_only: false,
+      },
+    ];
+    answer({ ...KEEPER, asking: [], changes });
+    await show(<FamilyFolderSection />, "Changes waiting (1)");
+    act(() => button("Remove").click());
+    await until("Remove Mak Long's laptop?");
+    expect(document.body.textContent).toContain("goes unseen if you remove it now");
+  });
+
   it("shows the keeper the changes waiting, and brings in what's ticked, with a note", async () => {
     const sent = new Date().toISOString();
     const waiting: FamilyFolderStatus = {
@@ -747,9 +874,24 @@ describe("Settings → Family folder", () => {
       ],
       left_out: [],
       second_look: [],
+      sending: "f1n9e2",
     };
     const done = { id: "i1", label: "", people: 0, links: 0, changed: 1, left_out: 1, backup: "b" };
-    answer(waiting, [], { ...waiting, changes: [] }, { "/review": preview, "/bring-in": done });
+    const told = vi.spyOn(toast, "success");
+    // Brought in, nothing waits any more: that's read before the review is, once more.
+    const bringIn = () => {
+      after = { ...waiting, changes: [] };
+      return done;
+    };
+    let after = waiting;
+    answer(waiting, [], undefined, {
+      "/review": async () => {
+        if (after !== waiting) await new Promise((then) => setTimeout(then, 50));
+        return preview;
+      },
+      "/bring-in": bringIn,
+      "/api/family-folder": () => after,
+    });
     await show(<FamilyFolderSection />, "Changes waiting (1)");
     expect(document.body.textContent).toContain("Mak Long's laptop");
     act(() => button("Review").click());
@@ -764,6 +906,9 @@ describe("Settings → Family folder", () => {
     });
     act(() => button("Bring in 1 change").click());
     await askedFor("/api/family-folder/changes/d2/bring-in");
+    for (let tries = 0; tries < 30; tries++) {
+      await act(async () => new Promise((then) => setTimeout(then, 10)));
+    }
     expect(asked).toContainEqual({
       method: "POST",
       path: "/api/family-folder/changes/d2/bring-in",
@@ -772,8 +917,147 @@ describe("Settings → Family folder", () => {
         answers: {},
         chosen: ["set:p1:nickname"],
         note: "Which school, please?",
+        sending: "f1n9e2", // that one, not another written under its number since
       },
     });
+    // Told, though the review goes with the waiting changes as they're read again.
+    expect(told).toHaveBeenCalledWith(
+      "Brought in from Mak Long's laptop: 1 change to details and links.",
+      expect.anything(),
+    );
+  });
+
+  it("keeps a review closed half way, to go on with", async () => {
+    const sent = {
+      device: "d7",
+      name: "Mak Long's laptop",
+      email: "r@example.com",
+      role: "contributor" as const,
+      proposal: 4,
+      sent_at: new Date().toISOString(),
+      changed: 1,
+      words_only: false,
+    };
+    const change = {
+      kind: "set" as const,
+      row: null,
+      person: "p1",
+      name: "Hassan bin Ismail",
+      before: "",
+      clash: false,
+      unsure: false,
+      removes: false,
+      needs: [],
+      blocked_by: [],
+      ticked: true,
+    };
+    const yours = { ...change, before: "1938", clash: true, ticked: false };
+    const preview = {
+      questions: [],
+      changes: [
+        { ...change, id: "set:p1:nickname", column: "Nickname", after: "Pak Hassan" },
+        { ...change, id: "set:p1:occupation", column: "Occupation", after: "Guru" },
+        { ...yours, id: "set:p1:birth_date", column: "Born", after: "1939" },
+      ],
+      left_out: [],
+      second_look: [],
+    };
+    const waiting: FamilyFolderStatus = { ...KEEPER, asking: [], changes: [sent] };
+    answer(waiting, [], waiting, { "/review": preview });
+    const tick = (id: string) =>
+      document.querySelector<HTMLButtonElement>(`[id="change-set:p1:${id}"]`);
+    const note = () => document.querySelector<HTMLTextAreaElement>("#note-d7");
+    const reviewed = async () => {
+      act(() => button("Review").click());
+      await until("Pak Hassan");
+      return [tick("nickname"), tick("occupation"), tick("birth_date")].map(
+        (each) => each?.getAttribute("aria-checked") === "true",
+      );
+    };
+    await show(<FamilyFolderSection />, "Changes waiting (1)");
+    expect(await reviewed()).toEqual([true, true, false]);
+    act(() => tick("occupation")?.click());
+    act(() => tick("birth_date")?.click());
+    act(() => {
+      const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      set?.call(note(), "Which school, please?");
+      note()?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => button("Not now").click()); // to look him up in the tree
+    expect(note()).toBeNull();
+    expect(await reviewed()).toEqual([true, false, true]);
+    expect(note()?.value).toBe("Which school, please?");
+    act(() => button("Not now").click());
+
+    // They've sent more since: what was left out stays so, and what takes the place of yours,
+    // ticked for what they had sent, waits for its tick again.
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    const more: FamilyFolderStatus = { ...waiting, changes: [{ ...sent, proposal: 5 }] };
+    answer(more, [], more, { "/review": preview });
+    await show(<FamilyFolderSection />, "Changes waiting (1)");
+    expect(await reviewed()).toEqual([true, false, false]);
+    expect(note()?.value).toBe("Which school, please?");
+  });
+
+  it("asks again before bringing in over what has changed here since the review was shown", async () => {
+    const waiting: FamilyFolderStatus = {
+      ...KEEPER,
+      asking: [],
+      changes: [
+        {
+          device: "d2",
+          name: "Mak Long's laptop",
+          email: "r@example.com",
+          role: "contributor",
+          proposal: 4,
+          sent_at: new Date().toISOString(),
+          changed: 1,
+          words_only: false,
+        },
+      ],
+    };
+    const change = {
+      kind: "set" as const,
+      row: null,
+      person: "p1",
+      name: "Hassan bin Ismail",
+      clash: false,
+      unsure: false,
+      removes: false,
+      needs: [],
+      blocked_by: [],
+      ticked: true,
+    };
+    const occupation = { ...change, id: "set:p1:occupation", column: "Occupation", after: "Guru" };
+    const nickname = { ...change, id: "set:p1:nickname", column: "Nickname", after: "Pak Hassan" };
+    const rest = { questions: [], left_out: [], second_look: [] };
+    // A trusted relative's computer gives him a nickname while the keeper is reading.
+    let since = false;
+    const review = () => ({
+      ...rest,
+      changes: [
+        { ...occupation, before: "" },
+        since
+          ? { ...nickname, before: "Tok Hassan", clash: true, ticked: false }
+          : { ...nickname, before: "" },
+      ],
+    });
+    const done = { id: "i1", label: "", people: 0, links: 0, changed: 1, left_out: 1, backup: "b" };
+    answer(waiting, [], waiting, { "/review": review, "/bring-in": done });
+    await show(<FamilyFolderSection />, "Changes waiting (1)");
+    act(() => button("Review").click());
+    await until("Pak Hassan");
+    act(() => button("Tick all").click());
+    since = true;
+    act(() => button("Bring in 2 changes").click());
+    await until("Tok Hassan"); // shown as it is now, theirs no longer ticked
+    expect(asked.filter((ask) => ask.path.endsWith("/bring-in"))).toEqual([]);
+    expect(document.body.textContent).toContain("Unticked, yours stays");
+    await act(async () => button("Bring in 1 change").click());
+    await askedFor("/api/family-folder/changes/d2/bring-in");
+    const brought = asked.find((ask) => ask.path.endsWith("/bring-in"));
+    expect(brought?.body).toMatchObject({ chosen: ["set:p1:occupation"] });
   });
 
   it("shows a viewer's words for review, theirs alone", async () => {

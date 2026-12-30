@@ -31,6 +31,18 @@ export const STORY_MARKDOWN: MDXEditorProps["toMarkdownOptions"] = {
   rule: "-",
 };
 
+/**
+ * The story as the editor writes it, less the codes it puts for a space, or a tab, typed at the
+ * start or end of a line: "He sold fish.&#x20;". Such a space shows nothing, while the code would
+ * be read in Notepad and in an export. What follows one is never then read as a list or a heading:
+ * the editor puts a backslash before a mark that was typed, and before the code itself.
+ */
+export function withoutSpaceCodes(markdown: string): string {
+  return markdown
+    .replace(/[ \t]*(?<!\\)&#x(?:20|9);$/gm, "")
+    .replace(/^([ \t]*(?:(?:>|[-*+]|\d+[.)]|#{1,6})[ \t]+)*)&#x(?:20|9);[ \t]*/gm, "$1");
+}
+
 type MdastNode = Parameters<Exclude<MdastImportVisitor<never>["testNode"], string>>[0];
 type HtmlNode = Extract<MdastNode, { type: "html" }>;
 type Visit = Parameters<MdastImportVisitor<HtmlNode>["visitNode"]>[0];

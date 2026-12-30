@@ -9,7 +9,7 @@ can't overlap the other; and a manual order stays when a child is added, the new
 its place among them by its date, or last.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -109,26 +109,16 @@ def order_siblings(siblings: Sequence[Sibling]) -> tuple[list[Sibling], bool]:
     """Eldest first, and whether every step of that order is actually known."""
     if siblings and all(s.birth_order is not None for s in siblings):
         # A complete manual order wins: it is also how wrong-looking dates get overruled.
-        ordered = sorted(siblings, key=lambda s: (s.birth_order or 0, s.tiebreak))
+        ordered = _by_their_numbers(siblings)
         return ordered, all(_by_manual_order(a, b) is not None for a, b in pairwise(ordered))
-
-    def compare(a: Sibling, b: Sibling) -> int:
-        decided = compare_births(a.birth_date, b.birth_date) or _by_manual_order(a, b)
-        if decided:
-            return decided
-        dated_a = a.birth_date is not None and a.birth_date.year is not None
-        dated_b = b.birth_date is not None and b.birth_date.year is not None
-        if dated_a != dated_b:
-            return -1 if dated_a else 1
-        return (a.tiebreak > b.tiebreak) - (a.tiebreak < b.tiebreak)
 
     by_hand = [s for s in siblings if s.birth_order is not None]
     if by_hand:
         # A manual order, then a child added: those placed by hand keep their order, and
         # each of the others, eldest first, goes in after the last one not born after it: by
         # its date, or last if it has none.
-        ordered = sorted(by_hand, key=lambda s: (s.birth_order or 0, s.tiebreak))
-        for sibling in _insertion_sorted([s for s in siblings if s.birth_order is None], compare):
+        ordered = _by_their_numbers(by_hand)
+        for sibling in _by_their_dates([s for s in siblings if s.birth_order is None]):
             index = len(ordered)
             while (
                 index > 0
@@ -138,27 +128,32 @@ def order_siblings(siblings: Sequence[Sibling]) -> tuple[list[Sibling], bool]:
             ordered.insert(index, sibling)
         return ordered, all(_known(a, b) for a, b in pairwise(ordered))
 
-    ordered = _insertion_sorted(siblings, compare)
-    decided = all(
-        (compare_births(a.birth_date, b.birth_date) or _by_manual_order(a, b) or 0) < 0
-        for a, b in pairwise(ordered)
+    ordered = _by_their_dates(siblings)
+    return ordered, all(_known(a, b) for a, b in pairwise(ordered))
+
+
+def _by_their_numbers(siblings: Sequence[Sibling]) -> list[Sibling]:
+    """Those placed by hand, in that order."""
+    return sorted(siblings, key=lambda s: (s.birth_order or 0, s.tiebreak, s.id))
+
+
+def _by_their_dates(siblings: Sequence[Sibling]) -> list[Sibling]:
+    """Those not placed by hand, in one order whatever order they came in: next, each time,
+    among those nobody left is known to be older than, the first by the tiebreak; those with
+    no date last. So everyone known to be older comes first. Comparing two at a time, as a
+    library sorts, can't do it: a year alone is before one full date of that year and after
+    another by the tiebreak alone, whichever of the two is older. The copy's kinship engine
+    orders siblings the same way."""
+    left = sorted(
+        ((birth_span(s.birth_date), s) for s in siblings),
+        key=lambda each: (each[0] is None, each[1].tiebreak, each[1].id),
     )
-    return ordered, decided
-
-
-def _insertion_sorted(
-    siblings: Sequence[Sibling], compare: Callable[[Sibling, Sibling], int]
-) -> list[Sibling]:
-    """Sorted and stable, by a rule simple enough to follow exactly elsewhere: the copy's
-    kinship engine orders siblings the same way. Dates of mixed
-    precision can make `compare` disagree with itself (a year alone against two full dates),
-    and then a library sort's answer depends on how that library sorts."""
-    ordered: list[Sibling] = []
-    for sibling in siblings:
-        index = len(ordered)
-        while index > 0 and compare(ordered[index - 1], sibling) > 0:
-            index -= 1
-        ordered.insert(index, sibling)
+    ordered = []
+    while left:
+        # Someone left is known to be older than those born after this day, and only those.
+        last_day = min((span[1] for span, _ in left if span), default=_LATEST)
+        at = next(n for n, (span, _) in enumerate(left) if span is None or span[0] <= last_day)
+        ordered.append(left.pop(at)[1])
     return ordered
 
 

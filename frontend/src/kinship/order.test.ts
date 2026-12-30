@@ -39,4 +39,45 @@ describe("birth order in a copy's kinship engine", () => {
     expect(compareSiblings(added, second, ordered)).toBeGreaterThan(0);
     expect(compareSiblings(added, third, ordered)).toBeLessThan(0);
   });
+
+  it("says who's the elder only where the dates agree with the place given by hand", () => {
+    // Placed by hand against their dates: the youngest first.
+    const placed = [sib("1970", year(1970), 1), sib("1960", year(1960), 2)] as const;
+    const added = sib("new", year(1965));
+    const family = [...placed, added];
+    expect(ids(orderSiblings(family)[0])).toEqual(["1970", "1960", "new"]);
+    expect(compareSiblings(added, placed[0], family)).toBeNull();
+    expect(compareSiblings(added, placed[1], family)).toBeGreaterThan(0);
+  });
+
+  it("knows no order of two given the same place by hand", () => {
+    expect(orderSiblings([sib("a", year(1960), 1), sib("b", year(1965), 1)])[1]).toBe(false);
+    expect(orderSiblings([sib("a", year(1960), 1), sib("b", year(1965), 2)])[1]).toBe(true);
+  });
+
+  it("puts those with no date last, whatever their names", () => {
+    expect(ids(orderSiblings([sib("a"), sib("b", year(1960))])[0])).toEqual(["b", "a"]);
+  });
+
+  it("never puts the younger of two first, whatever order they come in", () => {
+    // The year alone comes after June and before January by the tiebreak, whatever's known.
+    const june = sib("a", { ...year(1950), month: 6 });
+    const alone = sib("b", year(1950));
+    const january = sib("c", { ...year(1950), month: 1 });
+    for (const family of [
+      [june, alone, january],
+      [june, january, alone],
+      [alone, june, january],
+      [alone, january, june],
+      [january, june, alone],
+      [january, alone, june],
+    ]) {
+      const [ordered, decided] = orderSiblings(family);
+      expect(ids(ordered)).toEqual(["b", "c", "a"]);
+      expect(decided).toBe(false);
+    }
+    // Added at the same moment, as an import adds them: by their ids.
+    const twins = ["2", "3", "1"].map((id) => ({ ...sib(id), tiebreak: "same" }));
+    expect(ids(orderSiblings(twins)[0])).toEqual(["1", "2", "3"]);
+  });
 });

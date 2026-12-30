@@ -22,6 +22,8 @@ describe("a pack, in words", () => {
     expect(megabytes(337_704_723)).toBe("338 MB");
     expect(megabytes(0)).toBe("0 MB");
     expect(sizeOf(337_704_723)).toBe("338 MB");
+    expect(sizeOf(410_000)).toBe("under 1 MB"); // a small island's, never "0 MB"
+    expect(sizeOf(0)).toBe("0 MB"); // nothing of it fetched yet
     expect(sizeOf(999_400_000)).toBe("999 MB");
     expect(sizeOf(1_300_000_000)).toBe("1.3 GB");
     expect(sizeOf(8_213_000_000)).toBe("8.2 GB");

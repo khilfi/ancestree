@@ -1,7 +1,6 @@
 import { SearchIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router";
-import { useSearchPeople } from "@/api/queries";
 import { Hint } from "@/components/Hint";
 import { PersonAvatar } from "@/components/PersonAvatar";
 import { Button } from "@/components/ui/button";
@@ -15,13 +14,13 @@ import {
 } from "@/components/ui/command";
 import { withView } from "@/features/tree/filters";
 import { lifeYears } from "@/lib/people";
-import { useDebounced } from "@/lib/useDebounced";
+import { useFindPeople } from "@/lib/useFindPeople";
 
 /** Find someone by name or nickname and fly to them in the tree. Ctrl+K opens it. */
 export function PeopleSearch() {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState("");
-  const results = useSearchPeople(useDebounced(text.trim(), 150));
+  const { people, results, list } = useFindPeople(text);
   const navigate = useNavigate();
   // While finding a relationship, whoever is found is the second person. On the
   // timeline, search stays on the timeline.
@@ -36,9 +35,6 @@ export function PeopleSearch() {
       navigate(`/timeline?${withView(params, { person: id, focus: "1" })}`);
     } else navigate(`/tree?${withView(params, { person: id, focus: "1" })}`);
   };
-  // Results arrive after typing, so point at the first one ourselves: Enter then picks it.
-  const [highlighted, setHighlighted] = useState("");
-  useEffect(() => setHighlighted(results.data?.[0]?.id ?? ""), [results.data]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -76,11 +72,11 @@ export function PeopleSearch() {
         title="Search people"
         description="Find someone by name or nickname"
       >
-        <Command shouldFilter={false} value={highlighted} onValueChange={setHighlighted}>
+        <Command shouldFilter={false} {...list}>
           <CommandInput placeholder="Name or nickname…" value={text} onValueChange={setText} />
           <CommandList>
             <CommandEmpty>{results.isFetching ? "Searching…" : "No one found."}</CommandEmpty>
-            {(results.data ?? []).map((person) => (
+            {people.map((person) => (
               <CommandItem
                 key={person.id}
                 value={person.id}

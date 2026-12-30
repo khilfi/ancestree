@@ -61,15 +61,7 @@ export function relate(
   if (found.length) {
     // What a closer tie hides: a cousin who is also a sister-in-law, a grandmother who adopted
     // you. Only relations with a name, either way round; chains would just be noise.
-    const hidden = routesBetween(a, b, (x, y) => shortRoutes(family, x, y, SHORT_ROUTE)).filter(
-      (route) => named(family, a, route),
-    );
-    const order = (route: readonly Step[]): Key => [
-      route.length,
-      marriageEnds(route),
-      ...stable(family, route),
-    ];
-    for (const route of sortedBy(hidden, order))
+    for (const route of namedRoutes(family, a, b))
       found.push(routeRelation(family, a, route, english, books));
   } else {
     const routes = routesBetween(a, b, (x, y) => shortestRoutes(family, x, y));
@@ -82,7 +74,15 @@ export function relate(
     const tied = scored
       .filter(({ score }) => best != null && compareKeys(score, best) === 0)
       .map(({ route }) => route);
-    for (const route of sortedBy(tied, (route) => [marriageEnds(route), ...stable(family, route)]))
+    const shown = sortedBy(tied, (route) => [marriageEnds(route), ...stable(family, route)]);
+    // And what a shorter link hides: an adopted daughter who married their son is their
+    // daughter-in-law too.
+    const shortest = shown[0]?.length;
+    const hidden =
+      shortest === undefined
+        ? []
+        : namedRoutes(family, a, b).filter((route) => route.length > shortest);
+    for (const route of [...shown, ...hidden])
       found.push(routeRelation(family, a, route, english, books));
   }
   const unique = new Map<string, Relation>();
@@ -100,6 +100,15 @@ export function relate(
 function routesBetween(a: string, b: string, find: (x: string, y: string) => Step[][]): Step[][] {
   if (compareText(a, b) < 0) return find(a, b);
   return find(b, a).map((route) => reversed(b, route));
+}
+
+/** The short routes from A to B that are relations with a name, shortest first. */
+function namedRoutes(family: Family, a: string, b: string): Step[][] {
+  const routes = routesBetween(a, b, (x, y) => shortRoutes(family, x, y, SHORT_ROUTE));
+  return sortedBy(
+    routes.filter((route) => named(family, a, route)),
+    (route) => [route.length, marriageEnds(route), ...stable(family, route)],
+  );
 }
 
 /** Whether a route is a relation with a name, from either end. */

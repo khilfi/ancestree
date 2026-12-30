@@ -8,7 +8,11 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src data: blob:; media-src data: blob:; base-uri 'none'; form-action 'none'"
     />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- The page gives way to a phone's keyboard, so what's found by typing isn't under it. -->
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content"
+    />
     <meta name="referrer" content="no-referrer" />
     <link
       rel="icon"
@@ -19,6 +23,11 @@
   <body>
     <!-- Where a phone only previews the file, with scripts off: how to open it instead. -->
     <noscript>
+      <style>
+        #opening {
+          display: none;
+        }
+      </style>
       <div
         style="max-width: 32rem; margin: 3rem auto; padding: 0 1.25rem; font-family: system-ui, sans-serif; line-height: 1.5; color: #292524"
       >
@@ -39,7 +48,22 @@
         </p>
       </div>
     </noscript>
-    <div id="root"></div>
+    <!-- While the copy opens: some seconds on a phone. It stays where the app can't run, or where
+         the file was cut short before the app's end. -->
+    <div id="root">
+      <div
+        id="opening"
+        style="max-width: 24rem; margin: 6rem auto; padding: 0 1.25rem; font-family: system-ui, sans-serif; line-height: 1.5; text-align: center; color: #57534e"
+      >
+        <p style="margin: 0 0 0.5rem; font-size: 1.125rem; font-weight: 600; color: #292524">
+          Opening the family tree…
+        </p>
+        <p style="margin: 0">
+          On a phone this can take a little while. If it stays like this, open the file with Chrome,
+          or ask for it again: it may not have arrived whole.
+        </p>
+      </div>
+    </div>
     <!--ANCESTREE-COPY-->
     <script type="module" src="/src/viewer/main.tsx"></script>
   </body>

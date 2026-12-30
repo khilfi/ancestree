@@ -160,6 +160,15 @@ describe("the guide's words", () => {
     expect([...new Set(words.filter((each) => !said(each, app)))]).toEqual([]);
   });
 
+  it("finds what to do when the engine stops on the screen that says so, as the guide does", () => {
+    // The guide in the app can't be opened from that screen: it's drawn before the app is.
+    const page = readFileSync(join(ROOT, "desktop/loading/index.html"), "utf-8");
+    const [, line] = page.match(/exited: \(\) =>\s*([\s\S]*?),\n {6}\};/) ?? [];
+    expect(line).toContain("Nothing is lost");
+    expect(line).toContain("Quit AncesTree");
+    expect(line).toContain("open it again");
+  });
+
   it("knows the app's words when it sees them, and not others", () => {
     expect(said("Settings → Family folder", app)).toBe(true);
     expect(said("Bring in … changes", app)).toBe(true);

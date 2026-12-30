@@ -221,6 +221,64 @@ async def test_a_countrys_places_coming_place_its_addresses_more_exactly(
         assert (await client.get("/api/history")).json()["undo"]["label"] == "Add Hassan bin Ismail"
 
 
+async def test_undo_and_redo_go_all_the_way_though_an_address_was_placed_since(
+    driver: object, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Aina's pin moved by hand and back, before her postcode's place came in the background:
+    each of the steps that put her at her town finds her where she is now."""
+    home = {**HOUSE, "postcode": "15050"}
+
+    async def pinned() -> Any:
+        return (await get_person(client, aina["id"]))["residence"]["exact"]
+
+    async def go(way: str, *exact: str) -> None:
+        for there in exact:
+            done = await client.post(f"/api/history/{way}")
+            assert done.status_code == 200, (way, there, done.text)
+            assert await pinned() == there
+
+    async with engine(settings) as (client, app):
+        aina = await create_person(client, "Aina binti Hassan", residence=home)
+        await edit(client, aina, residence={**home, **BY_HAND})
+        await edit(client, aina, residence=home)
+        assert await pinned() == "town"
+        monkeypatch.setattr(placing, "gazetteer", lambda: DOWNLOADED)  # Malaysia's, come
+
+        app.state.map_packs.places_changed("my", True)
+        await wait_for(client, aina, "postcode")
+
+        await go("undo", "hand", "town")
+        assert (await client.post("/api/history/undo")).status_code == 200  # adding her
+        assert (await client.get(f"/api/persons/{aina['id']}")).status_code == 404
+        await go("redo", "town", "hand", "postcode")
+
+
+async def test_redo_goes_on_though_an_address_was_placed_since(
+    driver: object, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Undone as far as her town, and then her postcode's place came: the next to redo starts
+    from there, not the one after it."""
+    home = {**HOUSE, "postcode": "15050"}
+    async with engine(settings) as (client, app):
+        aina = await create_person(client, "Aina binti Hassan", residence=home)
+        await edit(client, aina, residence={**home, **BY_HAND})
+        await edit(client, aina, residence={**home, **BY_HAND, "lat": 6.1405})
+        for _ in range(2):
+            assert (await client.post("/api/history/undo")).status_code == 200
+        monkeypatch.setattr(placing, "gazetteer", lambda: DOWNLOADED)
+
+        app.state.map_packs.places_changed("my", True)
+        await wait_for(client, aina, "postcode")
+
+        for lat in (6.1301, 6.1405):
+            done = await client.post("/api/history/redo")
+            assert done.status_code == 200, done.text
+            assert (await get_person(client, aina["id"]))["residence"]["lat"] == lat
+        for lat in (6.1301, 6.1188):  # and back, to where it was placed meanwhile
+            assert (await client.post("/api/history/undo")).status_code == 200
+            assert (await get_person(client, aina["id"]))["residence"]["lat"] == lat
+
+
 async def test_a_relatives_computer_leaves_its_pins_to_the_keepers(
     driver: object, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:

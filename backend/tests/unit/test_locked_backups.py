@@ -70,12 +70,48 @@ def test_a_locked_backup_cut_short_or_changed_is_refused(tmp_path: Path) -> None
             unlock(locked_copy, tmp_path / "opened.zip", key)
 
 
+def test_no_two_locked_backups_are_locked_the_same_way(tmp_path: Path) -> None:
+    """Every day's copy is locked with the one key this computer keeps: locked alike, two of
+    them together would give the family away without the password."""
+    key = Key.from_password("a made-up password", rounds=FEW)
+    backup = made(tmp_path, 100)
+
+    def says(name: str) -> dict[str, object]:
+        kept = lock(backup, tmp_path / name, key).read_bytes()
+        found: dict[str, object] = json.loads(kept[len(MAGIC) :].split(b"\n", 1)[0])
+        return found
+
+    monday, tuesday = says("monday.locked"), says("tuesday.locked")
+    assert monday["nonce"] != tuesday["nonce"]
+    assert monday["salt"] == tuesday["salt"]
+    assert Key.from_password("a made-up password", rounds=FEW).salt != key.salt
+    assert Key(b"k" * 32, b"s" * 16).rounds >= 600_000  # slow to guess, unless it's a test
+
+
 def test_a_file_asking_too_much_or_not_locked_is_refused(tmp_path: Path) -> None:
     greedy = tmp_path / "greedy.locked"
     header = {"kdf": "pbkdf2-sha256", "rounds": 10**9, "salt": "AA==", "nonce": "AA==", "piece": 1}
     greedy.write_bytes(MAGIC + json.dumps(header).encode() + b"\n")
     with pytest.raises(LockedError, match="asks for more"):
         key_for(greedy, "anything")
+    header |= {"rounds": FEW, "piece": 10**12}  # as much memory as that
+    greedy.write_bytes(MAGIC + json.dumps(header).encode() + b"\n")
+    with pytest.raises(LockedError, match="asks for more"):
+        key_for(greedy, "anything")
     plain = made(tmp_path, 100)
     with pytest.raises(LockedError, match="isn't a locked"):
         key_for(plain, "anything")
+
+
+@pytest.mark.parametrize("rounds", ["Infinity", "NaN", "1e999"])
+def test_a_locked_backups_rounds_that_are_no_number_are_refused(
+    tmp_path: Path, rounds: str
+) -> None:
+    locked = tmp_path / "odd.ancestree-backup"
+    header = (
+        f'{{"kdf":"pbkdf2-sha256","rounds":{rounds},"salt":"AAAA","nonce":"AAAA",'
+        '"piece":1048576,"check":""}'
+    )
+    locked.write_bytes(MAGIC + header.encode() + b"\n")
+    with pytest.raises(LockedError, match="damaged"):
+        key_for(locked, "a password")

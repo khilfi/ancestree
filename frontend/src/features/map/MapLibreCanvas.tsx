@@ -381,10 +381,11 @@ export default function MapLibreCanvas({
       {placing && <PlacingHint placing={placing} />}
 
       <MapButtons onZoomBy={zoomBy} onShowEveryone={showEveryone} />
-      {/* OpenStreetMap's first, and always shown, as its licence asks. */}
+      {/* OpenStreetMap's first, and always shown, as its licence asks. Never over the
+          buttons in the other corner: on a narrow map they wrap beside them. */}
       <div
         ref={creditsBox}
-        className="absolute right-0 bottom-0 max-w-full rounded-tl bg-card/70 px-1.5 text-right text-xs text-muted-foreground"
+        className="absolute right-0 bottom-0 max-w-[calc(100%-3rem)] rounded-tl bg-card/70 px-1.5 text-right text-xs text-muted-foreground"
       >
         © <Credit href="https://www.openstreetmap.org/copyright">OpenStreetMap</Credit> ·{" "}
         <Credit href="https://protomaps.com/">Protomaps</Credit> · Places ©{" "}

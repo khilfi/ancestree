@@ -8,6 +8,7 @@ one, which it refuses to touch."""
 import asyncio
 import os
 import re
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
@@ -23,6 +24,7 @@ from ancestree.domain.kinship import KinshipSettings
 from ancestree.domain.person import DateQualifier, Gender, LivesWith, PartialDate, Person, Place
 from ancestree.domain.relationship import ParentLink, SpouseLink
 from ancestree.media.photos import ProcessedPhoto, process_photo, process_picture
+from ancestree.repo.imports import people_present
 from ancestree.repo.people import (
     add_parent_links,
     add_spouse_links,
@@ -31,11 +33,16 @@ from ancestree.repo.people import (
 )
 from ancestree.seed.drawing import Headwear, Look, portrait, scene
 from ancestree.seed.family import SeedFamilyUnit, SeedMarriage
-from ancestree.services.context import Context
+from ancestree.services.context import Context, read
 from ancestree.services.snapshots import refresh_snapshots
 from ancestree.storage import biography as stories
 from ancestree.storage import files
-from ancestree.storage.settings import write_kinship_settings, write_me, write_tree_settings
+from ancestree.storage.settings import (
+    read_me,
+    write_kinship_settings,
+    write_me,
+    write_tree_settings,
+)
 
 NAME = "Keluarga Contoh"
 _NAMESPACE = uuid5(NAMESPACE_URL, "https://ancestree.app/example-family")
@@ -262,16 +269,29 @@ def _stories(data_dir: Path, family: ExampleFamily) -> int:
     return len(told)
 
 
+async def _left_half_filled(ctx: Context, ids: set[str]) -> int:
+    """How many of the example's people a filling that was stopped left here; none once Me is
+    chosen, its last step: they may have been changed since."""
+    if (await asyncio.to_thread(read_me, ctx.data_dir)).person is not None:
+        return 0
+    return len(await read(ctx, lambda tx: people_present(tx, ids)))
+
+
 async def write_example(ctx: Context) -> ExampleResult:
     """Fill this family with the example family: its people and links, their portraits and
-    stories, and its settings. Refused where anyone is here already."""
-    counts = await count_people_by_source(ctx.driver, ctx.database)
-    if sum(counts.values()):
-        raise ExampleRefusedError(
-            "The example family goes in a family of its own: this one has people already."
-        )
+    stories, and its settings. Refused where anyone is here already, but for its own people, left
+    by a filling that was stopped before its end: it's filled again, whole."""
     family = load_example_family()
     people = family.people_as_domain()
+    counts = await count_people_by_source(ctx.driver, ctx.database)
+    if here := sum(counts.values()):
+        ids = {str(person.id) for person in people}
+        if here > await _left_half_filled(ctx, ids):
+            raise ExampleRefusedError(
+                "The example family goes in a family of its own: this one has people already."
+            )
+        for pid in ids:
+            shutil.rmtree(files.person_dir(ctx.data_dir, pid), ignore_errors=True)
     parents, spouses = family.parent_links(), family.spouse_links()
     await upsert_people(ctx.driver, ctx.database, people)
     written = await add_parent_links(ctx.driver, ctx.database, parents)
@@ -281,7 +301,6 @@ async def write_example(ctx: Context) -> ExampleResult:
     today = date.today()
     photos = await asyncio.to_thread(_photos, ctx.data_dir, family, today)
     told = await asyncio.to_thread(_stories, ctx.data_dir, family)
-    await asyncio.to_thread(write_me, ctx.data_dir, MeSettings(person=family.person_id(family.me)))
     await asyncio.to_thread(
         write_kinship_settings,
         ctx.data_dir,
@@ -289,4 +308,6 @@ async def write_example(ctx: Context) -> ExampleResult:
     )
     await asyncio.to_thread(write_tree_settings, ctx.data_dir, TreeSettings())
     await refresh_snapshots(ctx, [str(person.id) for person in people])
+    # Last: from here on it's filled (`_left_half_filled`).
+    await asyncio.to_thread(write_me, ctx.data_dir, MeSettings(person=family.person_id(family.me)))
     return ExampleResult(len(people), written, photos, told)

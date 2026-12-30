@@ -23,12 +23,10 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from functools import partial
 from pathlib import Path
 from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from neo4j import AsyncManagedTransaction as Tx
 from pydantic import BaseModel
 
 from ancestree import __version__
@@ -50,7 +48,7 @@ from ancestree.services import kinship as kinship_service
 from ancestree.services import places as places_service
 from ancestree.services.biography import biography_from, on_computers
 from ancestree.services.context import Context, RuleError, read
-from ancestree.services.detail import districted, is_living, load_detail
+from ancestree.services.detail import Everyone, districted, is_living
 from ancestree.services.facts import facts_from_rows
 from ancestree.services.graph import build_graph, centre_layouts, with_story_marks
 from ancestree.storage import biography as stories
@@ -163,6 +161,33 @@ def hidden_detail(detail: PersonDetail) -> PersonDetail:
     )
 
 
+def _named[Named: PersonSummary](person: Named, living: set[str]) -> Named:
+    if str(person.id) not in living:
+        return person
+    return person.model_copy(update={"born": year_only(person.born)})
+
+
+def relatives_hidden(detail: PersonDetail, living: set[str]) -> PersonDetail:
+    """Everyone named in someone's panel, their parents, husbands and wives, brothers, sisters
+    and children, as in their own: a living one's birth no closer than its year."""
+    return detail.model_copy(
+        update={
+            "parents": [_named(each, living) for each in detail.parents],
+            "spouses": [_named(each, living) for each in detail.spouses],
+            "siblings": [_named(each, living) for each in detail.siblings],
+            "child_groups": [
+                group.model_copy(
+                    update={
+                        "other_parents": [_named(each, living) for each in group.other_parents],
+                        "children": [_named(each, living) for each in group.children],
+                    }
+                )
+                for group in detail.child_groups
+            ],
+        }
+    )
+
+
 def to_the_town(place: Place | None) -> Place | None:
     return None if place is None else place.to_the_town()
 
@@ -213,13 +238,12 @@ def living_people(data: FamilyData, today: date) -> set[str]:
 # --- The answers -----------------------------------------------------------------------------
 
 
-async def _details(tx: Tx, ids: Sequence[str], language: str) -> dict[str, PersonDetail]:
-    return {pid: await load_detail(tx, pid, language) for pid in ids}
-
-
-def _districted(details: Mapping[str, PersonDetail]) -> dict[str, PersonDetail]:
-    """Where each lives, to the district, as the app says it."""
-    return {pid: districted(detail) for pid, detail in details.items()}
+def _details(
+    everyone: Everyone, under: Mapping[str, str], ids: Sequence[str], language: str
+) -> dict[str, PersonDetail]:
+    """Each person's, with where they live to the district, as the app says it."""
+    made = {pid: everyone.detail(pid, under, language) for pid in ids}
+    return {pid: districted(detail) for pid, detail in made.items() if detail is not None}
 
 
 def _pictures(
@@ -344,14 +368,15 @@ async def family_snapshot(
 
     ids = [str(row["id"]) for row in rows]
     persons: dict[str, dict[str, Any]] = {pid: {} for pid in ids}
+    everyone, under = await read(ctx, Everyone.read)
     for language in LANGUAGES:
-        details = await read(ctx, partial(_details, ids=ids, language=language))
-        for pid, placed in (await asyncio.to_thread(_districted, details)).items():
+        details = await asyncio.to_thread(_details, everyone, under, ids, language)
+        for pid, placed in details.items():
             if pid in living:
                 placed = hidden_detail(placed)
             elif options.hide_living:
                 placed = towns_only(placed)
-            persons[pid][language] = _json(placed)
+            persons[pid][language] = _json(relatives_hidden(placed, living))
 
     # Its Export: the tree's picture, made in the copy, and the import template;
     # the spreadsheet, GEDCOM and the full archive only as the app's Export offers them.

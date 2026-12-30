@@ -7,15 +7,19 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import itertools
 import json
 import logging
 import os
 import re
+import shutil
 import sys
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 from zipfile import ZipFile
 
 import pytest
@@ -35,28 +39,47 @@ from ancestree.domain.familyfolder import (
     StartFamily,
     TurnDown,
 )
+from ancestree.domain.graph import MeSettings, TreeSettings
+from ancestree.domain.kinship import KinshipSettings
+from ancestree.domain.map import MapPins, Pin
+from ancestree.exchange.restore import RESTORING, ChangedMeanwhileError
 from ancestree.familyfolder import google
-from ancestree.familyfolder.computers import SMALL, Keeper, Member
+from ancestree.familyfolder.computers import SMALL, Computer, Keeper, Member
 from ancestree.familyfolder.drive import DriveError
+from ancestree.familyfolder.entries import build_archive
 from ancestree.familyfolder.google import CERTIFICATE, Client, SignedOutError, Tokens
 from ancestree.familyfolder.invitations import Invitation
 from ancestree.familyfolder.mirror import Mirror
-from ancestree.familyfolder.models import FamilyFile, Instruction
+from ancestree.familyfolder.models import FamilyFile, Instruction, JoinRequest, TookOver
 from ancestree.familyfolder.protect import read_secret
 from ancestree.familyfolder.seals import Kind, seal, seal_for
 from ancestree.services import familyfolder as familyfolder_service
-from ancestree.services.context import Context, NotFoundError, RuleError
+from ancestree.services.context import Context, NotFoundError, RuleError, folder_lock
 from ancestree.services.familyfolder import (
     FOLDER_NAME,
     FOREIGN,
+    LEFT_BEHIND,
     LOST,
     LOST_RELATIVE,
+    NEEDED,
     NOT_THIS_PROJECTS,
     OWN_FOLDER,
     REPLACED,
     UNREADABLE,
     FamilyFolder,
+    Setup,
     keep_in_step,
+)
+from ancestree.storage import files
+from ancestree.storage.settings import (
+    read_kinship_settings,
+    read_me,
+    read_pins,
+    read_tree_settings,
+    write_kinship_settings,
+    write_me,
+    write_pins,
+    write_tree_settings,
 )
 from tests.fake_drive import UNCHECKED, Cloud
 
@@ -66,6 +89,7 @@ KEEPER = "keeper@example.com"
 RELATIVE = "relative@example.com"
 HASSAN = "00000000-0000-4000-8000-000000000001"
 SITI = "00000000-0000-4000-8000-000000000002"
+ALI = "00000000-0000-4000-8000-000000000003"
 
 
 def made_up_graph() -> dict[str, Any]:
@@ -103,9 +127,16 @@ class Family:
     async def export(self) -> dict[str, Any]:
         return copy.deepcopy(self.graph)
 
-    async def restore(self, archive: Path, backup_first: bool) -> None:
+    async def restore(
+        self,
+        archive: Path,
+        backup_first: bool,
+        still: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
         """As a restore would: the archive's graph and its people's, settings' and Trash's
-        files."""
+        files; nothing, if what's here has changed since the archive was made from it."""
+        if still is not None and not await still():
+            raise ChangedMeanwhileError("Something here changed meanwhile")
         with ZipFile(archive) as opened:
             graph = json.loads(opened.read("graph.json"))
             files = {
@@ -270,6 +301,66 @@ async def test_what_the_keeper_changes_reaches_the_relative(tmp_path: Path, clou
     assert len(theirs.restores) == 2  # nothing changed since: nothing restored again
 
 
+async def test_nothing_goes_out_while_a_backup_is_being_restored(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """The folders change places before the tree does. A round just then sent every relative one
+    family's tree with another's photos and stories; the last before AncesTree closed, for as
+    long as it stayed closed."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    story = ours.data_dir / "people" / HASSAN / "biography.md"
+    story.parent.mkdir(parents=True)
+    story.write_text("# Hassan\n\nA made-up story.\n", encoding="utf-8")
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+    arrived = len(theirs.restores)
+
+    marker = ours.data_dir / RESTORING
+    marker.write_text("{}", encoding="utf-8")
+    aside = story.rename(ours.data_dir / "aside.md")
+    await keeper.sync()
+    await relative.sync()
+    assert len(theirs.restores) == arrived
+    assert (await keeper.status()).problem.startswith("A backup is being restored")
+
+    aside.rename(story)
+    marker.unlink()
+    await keeper.sync()
+    assert (await keeper.status()).problem == ""
+    await relative.sync()
+    assert len(theirs.restores) == arrived
+
+
+async def test_nothing_goes_out_if_a_restore_begins_as_the_family_is_read(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tree was read before it, and the stories after: one family's, and another's."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    story = ours.data_dir / "people" / HASSAN / "biography.md"
+    story.parent.mkdir(parents=True)
+    story.write_text("# Hassan\n\nA made-up story.\n", encoding="utf-8")
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+    arrived = len(theirs.restores)
+    read = keeper._graph
+
+    async def begins() -> dict[str, Any]:
+        graph = await read()
+        (ours.data_dir / RESTORING).write_text("{}", encoding="utf-8")
+        story.write_text("# Someone else\n\nOf another family.\n", encoding="utf-8")
+        return graph
+
+    monkeypatch.setattr(keeper, "_graph", begins)
+    await keeper.sync()
+    await relative.sync()
+    assert (await keeper.status()).problem.startswith("A backup is being restored")
+    assert len(theirs.restores) == arrived
+
+
 async def test_a_relatives_folder_gone_since_drive_last_looked_is_passed_over(
     tmp_path: Path, cloud: Cloud
 ) -> None:
@@ -282,6 +373,724 @@ async def test_a_relatives_folder_gone_since_drive_last_looked_is_passed_over(
     keeper.mirror.drive.shared_folders = lambda name="": listed  # type: ignore[method-assign]
     await keeper.sync()
     assert (await keeper.status()).problem == ""
+
+
+async def test_an_earlier_version_put_back_opens_this_computers_part(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """0.9.3 takes no name in setup.json that it doesn't know: put back after an update, it said
+    the keys were another Windows user's, and to leave the family folder."""
+    keeper, _, relative, _, _ = await two_computers(tmp_path, cloud)
+    await keeper.sync()
+    since = {"withdrawn"}  # names added since 0.9.3
+    for folder in (keeper, relative):
+        kept = json.loads((folder.dir / "setup.json").read_text(encoding="utf-8"))
+        assert not since & kept.keys()
+        assert {"role", "folder", "family", "computer", "account"} <= kept.keys()
+        folder._load()
+        assert not folder.broken
+
+
+def test_setup_json_holds_only_what_holds_something() -> None:
+    """Wherever it's written, a handover's too; and all else is empty at first, so it's whole."""
+    setup = Setup("member", "folder", "family", "Laptop", "")
+    assert json.loads(setup.kept()).keys() == set(NEEDED)
+    assert Setup(**json.loads(setup.kept())) == setup
+    setup.moved_from = "before"
+    assert Setup(**json.loads(setup.kept())) == setup
+
+
+@pytest.mark.parametrize("started_again", [True, False])
+@pytest.mark.parametrize("held", [b"", bytes(40), b'{"places": {"pi', b"[]"])
+async def test_damaged_settings_never_take_the_titles_and_places_from_everyone(
+    tmp_path: Path, cloud: Cloud, held: bytes, started_again: bool
+) -> None:
+    """A file damaged by a power cut was read as one with nothing in it: the family's titles and
+    the places put on the map by hand went out as taken away, from every computer."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    pins = MapPins(pins=[Pin(country="Malaysia", town="Kuala A", lat=3.1, lon=101.6)])
+    write_pins(ours.data_dir, pins)
+    write_kinship_settings(ours.data_dir, KinshipSettings(titles=["long", "ngah", "andak"]))
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await keeper.sync()
+    await relative.sync()
+    assert read_pins(theirs.data_dir) == pins
+
+    for folder, family in ((keeper, ours), (relative, theirs)):
+        settings = family.data_dir / "settings" / "app.json"
+        settings.write_bytes(held)
+        if started_again:
+            folder._load()
+            write_me(family.data_dir, MeSettings(person=UUID(SITI)))  # saved before any round
+        await folder.sync()
+        assert (settings.parent / "app.damaged.json").read_bytes() == held
+    for _ in range(2):
+        await keeper.sync()
+        await relative.sync()
+    assert (await keeper.status()).changes == []
+    for family in (ours, theirs):
+        assert read_pins(family.data_dir) == pins
+        assert read_kinship_settings(family.data_dir).titles == ["long", "ngah", "andak"]
+        if started_again:
+            assert read_me(family.data_dir).person == UUID(SITI)
+
+
+async def test_settings_a_restore_is_moving_are_left_to_it(tmp_path: Path, cloud: Cloud) -> None:
+    """The app ended with a restore under way: at the next start it's settled first. The settings
+    it has moved aside aren't gone, and none are made in their place."""
+    keeper, ours, _, _, _ = await two_computers(tmp_path, cloud)
+    write_kinship_settings(ours.data_dir, KinshipSettings(titles=["long", "ngah", "andak"]))
+    await keeper.sync()
+    settings, marker = ours.data_dir / "settings" / "app.json", ours.data_dir / RESTORING
+    aside = settings.rename(ours.data_dir / "app.aside.json")
+    marker.write_text("{}", encoding="utf-8")
+    keeper._load()
+    await keeper.sync()
+    assert not settings.exists()
+
+    marker.unlink()  # settled, by leaving them gone
+    keeper._load()
+    assert read_kinship_settings(ours.data_dir).titles == ["long", "ngah", "andak"]
+    assert aside.exists()
+
+
+def with_photos(family: Family) -> None:
+    """Everyone with a photo and a story, as AncesTree keeps them."""
+    for person in family.graph["people"]:
+        person |= {"has_photo": True, "photo_version": 1}
+        for name, held in {
+            "profile/original.jpg": "\xff\xd8 the photo of ",
+            "profile/display.webp": "as it's shown: ",
+            "profile/crop.json": "the square of ",
+            "biography.md": "![At home](media/2026-09-27-4f3a9c.webp)\n\n# The life of ",
+            "media/2026-09-27-4f3a9c.webp": "the picture in the story of ",
+            "person.json": "who this is: ",
+        }.items():
+            path = family.data_dir / "people" / person["id"] / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(held + person["full_name"], encoding="latin-1")
+
+
+def files_of(family: Family) -> dict[str, bytes]:
+    folder = family.data_dir / "people"
+    files = (path for path in folder.rglob("*") if path.is_file())
+    return {path.relative_to(folder).as_posix(): path.read_bytes() for path in files}
+
+
+@pytest.mark.parametrize("whose", ["keeper", "contributor"])
+@pytest.mark.parametrize(
+    "lost",
+    [
+        "everyone's",
+        "someone's",
+        "photo",
+        "shown",
+        "photo of nothing",
+        "photo zeroed",
+        "zeroed",
+        "picture",
+    ],
+)
+async def test_photos_and_stories_a_computer_lost_come_back_and_go_from_nobody(
+    tmp_path: Path, cloud: Cloud, lost: str, whose: str
+) -> None:
+    """A people folder moved or cleaned up, a photo taken by a virus scanner, a story left as
+    zeroes by a power cut: each went out as if someone had taken it out, of everyone's."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    with_photos(ours)
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+    whole = files_of(ours)
+    assert files_of(theirs) == whole
+    arrived = len(theirs.restores)
+
+    people = (ours if whose == "keeper" else theirs).data_dir / "people"
+    hassan = people / HASSAN
+    if lost == "everyone's":
+        shutil.rmtree(people)
+        people.mkdir()  # as each start makes it
+    elif lost == "someone's":
+        shutil.rmtree(hassan)
+    elif lost == "photo":
+        (hassan / "profile" / "original.jpg").unlink()
+    elif lost == "shown":
+        (hassan / "profile" / "display.webp").unlink()
+    elif lost == "photo of nothing":
+        (hassan / "profile" / "original.jpg").write_bytes(b"")
+    elif lost == "picture":
+        (hassan / "media" / "2026-09-27-4f3a9c.webp").unlink()
+    else:
+        damaged = hassan / ("profile/original.jpg" if lost == "photo zeroed" else "biography.md")
+        damaged.write_bytes(bytes(damaged.stat().st_size))
+    for _ in range(2):
+        await keeper.sync()
+        await relative.sync()
+        await keeper.sync()
+    assert files_of(ours) == whole
+    assert files_of(theirs) == whole
+    assert (await keeper.status()).changes == []
+    assert len(theirs.restores) == arrived
+
+
+async def test_a_photo_that_cant_be_put_back_never_keeps_the_family_from_arriving(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gone from a relative's computer, its copy too, and then taken off by the keeper."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    with_photos(ours)
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+    shown = f"file/people/{HASSAN}/profile/display.webp"
+    assert isinstance(relative.computer, Member)
+    blob, fetch = relative.computer.state["people"][shown]["blob"], relative._fetch
+    monkeypatch.setattr(relative, "_fetch", lambda name: None if name == blob else fetch(name))
+    (theirs.data_dir / "people" / HASSAN / "profile" / "display.webp").unlink()
+    await relative.sync()
+    status = await relative.status()
+    assert status.trouble == "files"
+    assert "backup" not in status.problem  # restoring one is the keeper's alone
+
+    files.remove_photo(ours.data_dir, HASSAN)
+    ours.graph["people"][0] |= {"has_photo": False, "photo_version": 2}
+    ours.graph["people"][1]["nickname"] = "Mak Long"
+    await keeper.sync()
+    await relative.sync()
+    status = await relative.status()
+    assert (status.trouble, status.problem) == ("", "")
+    assert theirs.graph["people"][1]["nickname"] == "Mak Long"
+
+
+@pytest.mark.parametrize("whose", ["keeper", "contributor"])
+async def test_a_story_lost_with_its_folder_comes_back_though_someone_was_changed_since(
+    tmp_path: Path, cloud: Cloud, whose: str
+) -> None:
+    """Changed before the next round, with no internet say, their person.json made the folder
+    again: with the story alone missing from it, it seemed deleted on purpose."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    with_photos(ours)
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+
+    lost = ours if whose == "keeper" else theirs
+    hassan = lost.data_dir / "people" / HASSAN
+    story = (hassan / "biography.md").read_bytes()
+    shutil.rmtree(hassan)
+    hassan.mkdir()
+    (hassan / "person.json").write_text("who this is now", encoding="utf-8")
+    lost.graph["people"][0]["nickname"] = "Tok Hassan"
+    for _ in range(2):
+        await relative.sync()
+        await keeper.sync()
+    for family in (ours, theirs):
+        assert (family.data_dir / "people" / HASSAN / "biography.md").read_bytes() == story
+    assert (hassan / "person.json").read_text(encoding="utf-8") == "who this is now"
+    waiting = (await keeper.status()).changes
+    assert [changes.changed for changes in waiting] == ([] if whose == "keeper" else [1])
+
+
+@pytest.mark.parametrize("anew", [False, True])
+async def test_what_a_relative_lost_comes_back_as_it_was_sent_not_as_the_keeper_has_it(
+    tmp_path: Path, cloud: Cloud, anew: bool
+) -> None:
+    """A story and a photo waiting for the keeper, which can be for weeks: with the folder gone,
+    the keeper's came back in their place, and what was waiting was taken back unasked."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    with_photos(ours)
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+
+    hassan = theirs.data_dir / "people" / HASSAN
+    (hassan / "biography.md").write_text("Told better by a relative.\n", encoding="utf-8")
+    (hassan / "profile" / "original.jpg").write_bytes(b"\xff\xd8 a better photo")
+    (hassan / "profile" / "display.webp").write_bytes(b"as that's shown")
+    theirs.graph["people"][0]["photo_version"] = 2
+    await relative.sync()
+    await keeper.sync()
+    waiting = (await keeper.status()).changes
+    assert [changes.proposal for changes in waiting] == [1]
+    if anew:  # something came from the keeper since
+        ours.graph["people"][1]["nickname"] = "Mak Long"
+        await keeper.sync()
+        await relative.sync()
+    here = files_of(theirs)
+
+    shutil.rmtree(hassan)
+    await relative.sync()
+    assert files_of(theirs) == here
+    assert (await relative.status()).pending == 1
+    await keeper.sync()
+    assert [changes.proposal for changes in (await keeper.status()).changes] == [1]
+
+
+async def test_photos_and_stories_taken_out_on_purpose_still_go(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """A photo taken off, as AncesTree does; a story deleted, here or in Obsidian; someone
+    moved to the Trash with their folder: none is taken for something lost."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    with_photos(ours)
+    ours.graph["people"].append({"id": ALI, "full_name": "Ali bin Hassan"})
+    alis = ours.data_dir / "people" / ALI / "biography.md"
+    alis.parent.mkdir(parents=True)
+    alis.write_text("# The life of Ali", encoding="utf-8")
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+
+    people = ours.data_dir / "people"
+    files.remove_photo(ours.data_dir, HASSAN)
+    ours.graph["people"][0] |= {"has_photo": False, "photo_version": 2}
+    (people / SITI / "biography.md").unlink()
+    (people / SITI / "media" / "2026-09-27-4f3a9c.webp").unlink()  # shown in no story now
+    alis.unlink()  # all his folder held: it's still there, empty
+    await keeper.sync()
+    await relative.sync()
+    came = set(theirs.restores[-1]["files"])
+    assert not any(name.startswith(f"people/{ALI}/") for name in came)
+    assert f"people/{SITI}/biography.md" not in came
+    assert f"people/{SITI}/profile/original.jpg" in came
+    assert f"people/{SITI}/media/2026-09-27-4f3a9c.webp" not in came
+    assert f"people/{HASSAN}/profile/display.webp" not in came
+    assert not (people / HASSAN / "profile" / "display.webp").exists()
+
+    entry = files.move_to_trash(ours.data_dir, SITI, {"person": {"id": SITI}})
+    ours.graph["people"].pop(1)
+    ours.graph["links"].clear()
+    files.end_move(ours.data_dir, entry)
+    await keeper.sync()
+    await relative.sync()
+    assert not any(SITI in name for name in theirs.restores[-1]["files"])
+    assert not (people / SITI).exists()
+
+
+async def test_the_place_of_a_photo_being_taken_off_isnt_filled_again(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """A round between the photo leaving its folder and the tree saying so waits for both."""
+    keeper, ours, _, _, _ = await two_computers(tmp_path, cloud)
+    with_photos(ours)
+    await keeper.sync()
+    shown = ours.data_dir / "people" / HASSAN / "profile" / "display.webp"
+    async with folder_lock(HASSAN):
+        files.remove_photo(ours.data_dir, HASSAN)
+        round_now = asyncio.create_task(keeper.sync())
+        await asyncio.sleep(1)
+        assert not round_now.done()
+        ours.graph["people"][0] |= {"has_photo": False, "photo_version": 2}
+    await round_now
+    assert not shown.exists()
+    assert isinstance(keeper.computer, Keeper)
+    assert f"file/people/{HASSAN}/profile/display.webp" not in keeper.computer.state["people"]
+
+
+@pytest.mark.parametrize("whose", ["keeper", "contributor"])
+@pytest.mark.parametrize("typed", [False, True])
+async def test_a_database_lost_and_made_anew_never_takes_the_family_from_everyone(
+    tmp_path: Path, cloud: Cloud, whose: str, typed: bool
+) -> None:
+    """The database's folder moved or deleted: Neo4j makes a new one, with nobody in it, and
+    everyone went out as taken out, of every computer. `typed`: someone began again meanwhile."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    with_photos(ours)
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+    theirs.graph["people"][1]["nickname"] = "Mak Long"  # sent, and waiting for the keeper
+    await relative.sync()
+    await keeper.sync()
+    [waiting] = (await keeper.status()).changes
+    family, whole = copy.deepcopy(ours.graph), files_of(ours)
+
+    lost = ours if whose == "keeper" else theirs
+    lost.graph = {**made_up_graph(), "people": [], "links": []}
+    if typed:
+        lost.graph["people"] = [{"id": ALI, "full_name": "Ali, begun again"}]
+    trashed = lost.data_dir / "trash" / "kept.txt"
+    trashed.parent.mkdir(exist_ok=True)
+    trashed.write_text("the Trash stays", encoding="utf-8")
+    again = started(cloud, lost, KEEPER if whose == "keeper" else RELATIVE)
+
+    async def made() -> datetime:
+        return datetime.now(UTC) + timedelta(
+            seconds=1
+        )  # as AncesTree started, after its last round
+
+    again._made = made
+    if whose == "keeper":
+        keeper = again
+    else:
+        relative = again
+    for _ in range(2):
+        await again.sync()
+        await keeper.sync()
+        await relative.sync()
+    assert ours.graph == family
+    assert files_of(ours) == whole
+    assert [person["id"] for person in theirs.graph["people"]] == [HASSAN, SITI]
+    assert theirs.graph["people"][1]["nickname"] == "Mak Long"
+    assert (await keeper.status()).changes == [waiting]
+    assert "was brought back from the family folder" in (await again.status()).problem
+    assert trashed.name in {Path(name).name for name in lost.restores[-1]["files"]}
+    assert len(list((lost.data_dir / "exports").glob("ancestree-backup-*.zip"))) == 1
+
+
+@pytest.mark.parametrize("told_first", [True, False])
+async def test_what_the_keeper_changed_too_is_still_said_once_a_database_was_lost(
+    tmp_path: Path, cloud: Cloud, told_first: bool
+) -> None:
+    """What a relative's computer had sent goes back on top of the family as it's brought back;
+    but no longer said to be what the keeper had changed too, what a trusted one sent next took
+    the place of the keeper's own, unasked."""
+    keeper, ours, relative, theirs, _ = await admitted(tmp_path, cloud)
+    someone(theirs.graph, HASSAN)["nickname"] = "Pak Hassan"
+    await relative.sync()  # sent, and waiting
+    someone(ours.graph, HASSAN)["nickname"] = "Pak San"
+    await keeper.sync()
+    if told_first:
+        await relative.sync()
+        assert relative._clashes() == {f"{HASSAN}:nickname"}
+    theirs.graph = {**made_up_graph(), "people": [], "links": []}
+    again = started(cloud, theirs, RELATIVE)
+
+    async def made() -> datetime:
+        return datetime.now(UTC) + timedelta(seconds=1)
+
+    again._made = made
+    await again.sync()
+    assert someone(theirs.graph, HASSAN)["nickname"] == "Pak Hassan"
+    assert again._clashes() == {f"{HASSAN}:nickname"}
+
+
+async def test_what_was_sent_about_someone_taken_out_since_is_said_after_a_lost_database_too(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    keeper, ours, relative, theirs, _ = await admitted(tmp_path, cloud)
+    someone(theirs.graph, SITI)["nickname"] = "Mak Long"
+    await relative.sync()  # sent, and waiting
+    ours.graph["people"].pop(1)
+    ours.graph["links"].clear()
+    await keeper.sync()
+    theirs.graph = {**made_up_graph(), "people": [], "links": []}
+    again = started(cloud, theirs, RELATIVE)
+
+    async def made() -> datetime:
+        return datetime.now(UTC) + timedelta(seconds=1)
+
+    again._made = made
+    await again.sync()
+    assert [person["id"] for person in theirs.graph["people"]] == [HASSAN]
+    assert "Your keeper has taken out Siti binti Hassan" in (await again.status()).problem
+
+
+async def test_a_database_lost_takes_no_one_out_though_something_goes_out_before_the_first_round(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """Someone let into the family, or a role changed, as AncesTree has just opened."""
+    _, ours, _, _, _ = await admitted(tmp_path, cloud)
+    ours.graph = {**made_up_graph(), "people": [], "links": []}
+    again = started(cloud, ours, KEEPER)
+
+    async def made() -> datetime:
+        return datetime.now(UTC) + timedelta(seconds=1)
+
+    again._made = made
+    with pytest.raises(RuleError) as waits:
+        await again._publish()
+    assert waits.value.code == "recovering"
+    assert isinstance(again.computer, Keeper)
+    assert f"person/{SITI}" in again.computer.state["people"]
+
+
+async def test_a_relative_whose_database_was_lost_takes_over_the_whole_family(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """The family accepted as AncesTree opened, before its first round: with nobody in the new
+    database, and nobody missed, the new keeper's computer took everyone out for everyone."""
+    keeper, ours, relative, theirs, device = await admitted(tmp_path, cloud)
+    await keeper.sync()
+    await keeper.offer(OfferFamily(device=device, after="contributor"))
+    await relative.sync()
+    theirs.graph = {**made_up_graph(), "people": [], "links": []}
+    again = started(cloud, theirs, RELATIVE)
+
+    async def made() -> datetime:
+        return datetime.now(UTC) + timedelta(seconds=1)
+
+    again._made = made
+    await again.accept()
+    assert again.editing
+    assert theirs.graph == ours.graph
+    assert isinstance(again.computer, Keeper)
+    assert f"person/{SITI}" in again.computer.state["people"]
+
+
+async def test_a_database_the_family_was_in_all_along_is_never_taken_for_a_new_one(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """Everyone taken out on purpose, one after another, is taken out for everyone."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+
+    async def made() -> datetime:
+        return datetime(2026, 1, 1, tzinfo=UTC)
+
+    again = started(cloud, ours, KEEPER)
+    again._made = made
+    ours.graph["people"].clear()
+    ours.graph["links"].clear()
+    await again.sync()
+    await relative.sync()
+    assert theirs.graph["people"] == []
+
+
+async def test_a_backup_restored_into_a_new_database_is_the_family_the_keeper_chose(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The keeper needn't wait for the family to come back, if a copy of a file isn't there."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    with_photos(ours)
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+
+    chosen = copy.deepcopy(ours.graph)
+    chosen["people"][0]["nickname"] = "as the backup has it"
+    ours.graph = {**made_up_graph(), "people": [], "links": []}
+    again = started(cloud, ours, KEEPER)
+    new: datetime | None = datetime.now(UTC) + timedelta(seconds=1)
+
+    async def made() -> datetime | None:
+        return new  # none once a backup is restored into it
+
+    again._made = made
+    fetch = again._fetch
+    monkeypatch.setattr(again, "_fetch", lambda _: None)
+    await again.sync()
+    status = await again.status()
+    assert (status.coming_back, status.problem) == (True, familyfolder_service.ARRIVING)
+    assert ours.graph["people"] == []
+    await relative.sync()
+    assert len(theirs.graph["people"]) == 2  # nothing went out meanwhile
+
+    ours.graph, new = chosen, None
+    monkeypatch.setattr(again, "_fetch", fetch)
+    await again.sync()
+    await relative.sync()
+    assert ours.graph["people"][0]["nickname"] == "as the backup has it"
+    assert theirs.graph["people"][0]["nickname"] == "as the backup has it"
+
+
+async def test_a_relatives_old_backup_in_a_new_database_takes_no_one_out(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the keeper chooses the family. A relative who restores an old backup while the
+    family is still coming back gets the family: whoever that backup hasn't isn't sent to the
+    keeper as taken out."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    with_photos(ours)
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+
+    theirs.graph = {**made_up_graph(), "people": [], "links": []}
+    again = started(cloud, theirs, RELATIVE)
+    new: datetime | None = datetime.now(UTC) + timedelta(seconds=1)
+
+    async def made() -> datetime | None:
+        return new  # none once a backup is restored into it
+
+    again._made = made
+    fetch = again._fetch
+    monkeypatch.setattr(again, "_fetch", lambda _: None)
+    await again.sync()
+    assert ((await again.status()).problem, theirs.graph["people"]) == (
+        familyfolder_service.ARRIVING,
+        [],
+    )
+
+    theirs.graph, new = made_up_graph(), None
+    theirs.graph["people"].pop()  # before Siti was added
+    theirs.graph["links"].clear()
+    monkeypatch.setattr(again, "_fetch", fetch)
+    for _ in range(2):
+        await again.sync()
+        await keeper.sync()
+    assert (await keeper.status()).changes == []
+    assert theirs.graph["people"] == ours.graph["people"]
+    assert [person["id"] for person in ours.graph["people"]] == [HASSAN, SITI]
+    assert theirs.restores[-1]["backup_first"]  # what was here meanwhile is kept
+
+
+async def test_a_computer_new_to_the_family_is_never_taken_for_one_that_lost_it(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """Back as the keeper with the recovery code, on a computer whose database is new too."""
+    ours = Family(tmp_path / "keeper-data", made_up_graph())
+    keeper = computer(tmp_path, cloud, KEEPER, ours)
+    code = await keeper.start(StartFamily(family="Keluarga Contoh", computer="Pak Hassan's PC"))
+    new_one = Family(tmp_path / "new-computer")
+    again = computer(tmp_path, cloud, KEEPER, new_one)
+    started_at = datetime.now(UTC)
+
+    async def made() -> datetime:
+        return started_at
+
+    again._made = made
+    await again.recover(Recover(code=code))
+    new_one.graph["people"].pop(1)
+    new_one.graph["links"].clear()
+    await again.sync()
+    assert (await again.status()).problem == ""
+    assert len(new_one.restores) == 1
+    assert isinstance(again.computer, Keeper)
+    assert f"person/{SITI}" not in again.computer.state["people"]  # taken out there on purpose
+
+
+async def test_a_clock_put_right_never_makes_the_family_seem_lost(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """Made while the computer's clock was years ahead: the family's in it all the same."""
+    keeper, ours, _, _, _ = await two_computers(tmp_path, cloud)
+    await keeper.sync()
+
+    async def made() -> datetime:
+        return datetime.now(UTC) + timedelta(days=1000)
+
+    again = started(cloud, ours, KEEPER)
+    again._made = made
+    ours.graph["people"][0]["nickname"] = "Tok Hassan"  # changed since, and not sent yet
+    await again.sync()
+    assert ours.restores == []
+    assert (await again.status()).problem == ""
+    assert isinstance(again.computer, Keeper)
+    assert again.computer.state["people"][f"person/{HASSAN}"]["nickname"] == "Tok Hassan"
+
+
+async def test_photos_that_cant_be_put_back_are_said_and_kept_for_everyone_else(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never "in step" while some are missing here, and never for good: a backup restored, the
+    folder put back, or the photo taken off ends it, and the rest goes out meanwhile."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    with_photos(ours)
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+    whole = files_of(ours)
+    hassan = ours.data_dir / "people" / HASSAN
+    hassan.rename(tmp_path / "moved")
+    fetch = keeper._fetch
+    monkeypatch.setattr(keeper, "_fetch", lambda _: None)
+    ours.graph["people"][1]["nickname"] = "Mak Long"
+    await keeper.sync()
+    await relative.sync()
+    status = await keeper.status()
+    assert (status.trouble, status.through) == ("files", True)
+    assert status.problem == familyfolder_service.FILES_MISSING_KEEPER
+    assert files_of(theirs) == whole
+    assert theirs.graph["people"][1]["nickname"] == "Mak Long"
+
+    (tmp_path / "moved").rename(hassan)
+    await keeper.sync()
+    status = await keeper.status()
+    assert (status.trouble, status.problem) == ("", "")
+
+    shutil.rmtree(hassan)
+    monkeypatch.setattr(keeper, "_fetch", fetch)
+    await keeper.sync()
+    status = await keeper.status()
+    assert (status.trouble, status.problem) == ("", familyfolder_service.FILES_BACK)
+    assert keeper.problem == ""  # news alone, never in the way of handing the family over
+    assert files_of(ours) == whole
+
+
+@pytest.mark.parametrize("started_again", [True, False])
+async def test_settings_gone_never_take_the_titles_and_places_from_everyone(
+    tmp_path: Path, cloud: Cloud, started_again: bool
+) -> None:
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    pins = MapPins(pins=[Pin(country="Malaysia", town="Kuala A", lat=3.1, lon=101.6)])
+    write_pins(ours.data_dir, pins)
+    write_kinship_settings(ours.data_dir, KinshipSettings(titles=["long", "ngah", "andak"]))
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+
+    for folder, family in ((keeper, ours), (relative, theirs)):
+        shutil.rmtree(family.data_dir / "settings")
+        if started_again:
+            folder._load()
+            write_me(family.data_dir, MeSettings(person=UUID(SITI)))  # saved before any round
+        await folder.sync()
+    await keeper.sync()
+    await relative.sync()
+    for family in (ours, theirs):
+        assert read_pins(family.data_dir) == pins
+        assert read_kinship_settings(family.data_dir).titles == ["long", "ngah", "andak"]
+
+    write_pins(ours.data_dir, MapPins())  # taken off on purpose, they go
+    await keeper.sync()
+    await relative.sync()
+    assert read_pins(theirs.data_dir) == MapPins()
+
+
+@pytest.mark.parametrize("damaged", [b"", b"{", bytes(80), None])
+async def test_a_setting_saved_over_lost_ones_never_takes_the_titles_and_places_from_everyone(
+    tmp_path: Path, cloud: Cloud, damaged: bytes | None
+) -> None:
+    """Lost while AncesTree runs, and another setting saved before the next round: the file made
+    for it, whole again, had no titles or places in it. Nor is a page that reads them meanwhile
+    given the usual ones, to save with the language."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    pins = MapPins(pins=[Pin(country="Malaysia", town="Kuala A", lat=3.1, lon=101.6)])
+    write_pins(ours.data_dir, pins)
+    write_kinship_settings(ours.data_dir, KinshipSettings(titles=["long", "ngah", "andak"]))
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+
+    def lose(family: Family) -> None:
+        app = family.data_dir / "settings" / "app.json"
+        if damaged is None:
+            app.unlink()
+        else:
+            app.write_bytes(damaged)
+
+    for folder, family in ((keeper, ours), (relative, theirs)):
+        lose(family)
+        write_me(family.data_dir, MeSettings(person=UUID(SITI)))
+        await folder.sync()
+        lose(family)
+        shown = read_kinship_settings(family.data_dir)
+        write_kinship_settings(family.data_dir, shown.model_copy(update={"language": "ms"}))
+        await folder.sync()
+    await keeper.sync()
+    await relative.sync()
+    assert (await keeper.status()).changes == []
+    for family in (ours, theirs):
+        assert read_pins(family.data_dir) == pins
+        assert read_kinship_settings(family.data_dir).titles == ["long", "ngah", "andak"]
+        assert read_kinship_settings(family.data_dir).language == "ms"
 
 
 async def test_a_removed_relative_loses_the_folder(tmp_path: Path, cloud: Cloud) -> None:
@@ -549,6 +1358,32 @@ async def test_the_keepers_next_family_comes_in_beneath_a_relatives_change(
     assert (await relative.status()).pending == 1
 
 
+async def test_the_keepers_next_story_comes_in_beneath_words_waiting_for_them(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """The story stayed as it was on that computer until they were answered; and with more
+    words written, the one before went back to the keeper as a change to theirs."""
+    keeper, ours, relative, theirs, _ = await admitted(tmp_path, cloud)
+    story, told = (each.data_dir / "people" / HASSAN / "biography.md" for each in (ours, theirs))
+    story.parent.mkdir(parents=True, exist_ok=True)
+    story.write_text("The story, first.\n", encoding="utf-8")
+    await keeper.sync()
+    await relative.sync()
+    said = "\n## What people say\n\n> I remember him.\n\n— Ali <!-- said 0000000a -->\n"
+    told.write_text(told.read_text(encoding="utf-8") + said, encoding="utf-8")
+    await relative.sync()  # sent, and waiting
+
+    story.write_text("Told better by the keeper.\n", encoding="utf-8")
+    await keeper.sync()
+    await relative.sync()
+
+    now = told.read_text(encoding="utf-8")
+    assert now.startswith("Told better by the keeper.")
+    assert "I remember him." in now
+    assert relative._clashes() == set()
+    assert (await relative.status()).pending == 1
+
+
 async def test_a_relatives_change_that_wont_read_comes_in_as_the_keepers_and_is_said(
     tmp_path: Path, cloud: Cloud
 ) -> None:
@@ -691,6 +1526,45 @@ async def test_the_keeper_back_on_a_new_computer_takes_over_and_the_old_one_stop
     assert (await keeper.status()).setup is None
 
 
+@pytest.mark.parametrize("missing", [False, True])
+async def test_a_computer_the_record_no_longer_follows_reads_it_again_or_says_so(
+    tmp_path: Path, cloud: Cloud, missing: bool
+) -> None:
+    """The family folder in Drive put back to an older state, by whoever holds the account, and
+    the keeper then back on a new computer: a relative that had something newer never received
+    another change, and said it was in step. It reads the record again; and says so while a
+    change set on the way to it is missing."""
+    keeper, ours, relative, theirs, _ = await admitted(tmp_path, cloud)
+    code = await keeper.new_recovery_code()
+    older = {item.id: replace(item, shared=dict(item.shared)) for item in cloud.items.values()}
+    someone(ours.graph, SITI)["nickname"] = "Yang"
+    await keeper.sync()
+    await relative.sync()
+    assert someone(theirs.graph, SITI)["nickname"] == "Yang"
+
+    cloud.items = older
+    family = Family(tmp_path / "new-data")
+    new = computer(tmp_path, cloud, KEEPER, family)
+    await new.recover(Recover(code=code))
+    await new.sync()
+    word = max(item.name for item in cloud.items.values() if item.name.endswith(".chg"))
+    for nickname in ("Uda", "Alang"):
+        someone(family.graph, SITI)["nickname"] = nickname
+        await new.sync()
+        for item in list(cloud.items.values()):  # nor any later snapshot to start from
+            if missing and (item.name == word or item.name.endswith(".snap")):
+                del cloud.items[item.id]
+        await relative.sync()
+    if missing:
+        assert someone(theirs.graph, SITI)["nickname"] == "Yang"  # none of it can come in here
+        status = await relative.status()
+        assert status.problem == LEFT_BEHIND
+        assert status.trouble == "behind"  # never "In step", with a tick
+    else:
+        assert someone(theirs.graph, SITI)["nickname"] == "Alang"
+        assert (await relative.status()).problem == ""
+
+
 async def test_a_keeper_back_before_every_photo_has_come_publishes_nothing_yet(
     tmp_path: Path, cloud: Cloud
 ) -> None:
@@ -708,7 +1582,9 @@ async def test_a_keeper_back_before_every_photo_has_come_publishes_nothing_yet(
     again = computer(tmp_path, cloud, KEEPER, new_one)
     await again.recover(Recover(code=code))
     assert new_one.restores == []
-    assert "still arriving" in (await again.status()).problem
+    status = await again.status()
+    assert "still arriving" in status.problem
+    assert status.coming_back  # said as such, not as being in step
     assert records_in(cloud) == published + 1  # only the word that it keeps the family now
     await again.sync()
     assert records_in(cloud) == published + 1  # never everyone taken out, for want of a photo
@@ -855,10 +1731,10 @@ async def test_one_relatives_folder_drive_wont_give_holds_up_no_one(
     keeper, ours, relative, theirs, _ = await admitted(tmp_path, cloud, role="viewer")
     real = keeper._relatives_mirror
 
-    def refusing(drive: Any, folder: str, device: str) -> Mirror:
-        mirror = real(drive, folder, device)
+    def refusing(drive: Any, folder: str, device: str, here: Path | None = None) -> Mirror:
+        mirror = real(drive, folder, device, here)
 
-        def pull() -> int:
+        def pull(doubted: object = ()) -> int:
             raise DriveError(403, "The user does not have sufficient permissions for this file.")
 
         mirror.pull = pull  # type: ignore[method-assign]
@@ -870,6 +1746,30 @@ async def test_one_relatives_folder_drive_wont_give_holds_up_no_one(
     problem = (await keeper.status()).problem
     assert "Mak Long's laptop" in problem
     assert "(403)" in problem
+    await relative.sync()  # the family still reached everyone
+    assert someone(theirs.restores[-1]["graph"], SITI)["full_name"] == "Siti Aminah binti Hassan"
+
+
+async def test_one_relatives_folder_full_of_folders_holds_up_no_one(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative can put anything in their own folder in Drive: thousands of folders there kept
+    every round at them, one question to Google each, and nobody else heard from the keeper."""
+    keeper, ours, relative, theirs, _ = await admitted(tmp_path, cloud, role="viewer")
+    drive = cloud.as_account(RELATIVE)
+    assert relative.setup is not None
+    for n in range(2_000):
+        drive.create_folder(f"f{n}", relative.setup.own_folder)
+    seconds = itertools.count()  # one for each question
+    monkeypatch.setattr("ancestree.familyfolder.mirror.time.monotonic", lambda: next(seconds))
+    monkeypatch.setattr("ancestree.services.familyfolder.monotonic", lambda: next(seconds))
+    cloud.calls = 0
+    someone(ours.graph, SITI)["full_name"] = "Siti Aminah binti Hassan"
+    await keeper.sync()
+    assert cloud.calls < 300
+    problem = (await keeper.status()).problem
+    assert "Mak Long's laptop" in problem
+    assert "too much in their folder" in problem
     await relative.sync()  # the family still reached everyone
     assert someone(theirs.restores[-1]["graph"], SITI)["full_name"] == "Siti Aminah binti Hassan"
 
@@ -937,6 +1837,51 @@ async def test_a_relative_leaves_keeping_the_family_and_the_keeper_stays(
     assert asking.device != device  # asking afresh, as a new computer
 
 
+async def test_leaving_the_family_forgets_the_sign_in_to_google(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """What's set aside is for the family's sake; a sign-in that reads the whole Google Drive,
+    kept where the app neither shows it nor can sign it out, is for no one's."""
+    _, _, relative, theirs, _ = await admitted(tmp_path, cloud)
+    Tokens("refresh", RELATIVE).save(relative.dir / "google.bin")
+
+    await relative.leave()
+
+    [aside] = theirs.data_dir.glob("familyfolder-left-*")
+    assert (aside / "computer").is_dir()  # its keys, set aside with the rest
+    assert list(theirs.data_dir.rglob("google.bin")) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows keeps an open file where it is")
+async def test_how_a_family_stands_is_kept_though_a_program_looks_at_it(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A virus scanner opens each file as it's made, for a moment, and Windows then won't rename
+    it: a round failed for it, or leaving signed out and stayed in the family."""
+    _, _, relative, _theirs, _ = await admitted(tmp_path, cloud)
+    looked: set[str] = set()
+    for name in ("rename", "replace"):
+        go = getattr(Path, name)
+
+        def looking(self: Path, target: Path, go: Any = go) -> Path:
+            if self.name not in looked:
+                looked.add(self.name)
+                raise PermissionError(13, "The process cannot access the file")
+            gone: Path = go(self, target)
+            return gone
+
+        monkeypatch.setattr(Path, name, looking)
+    monkeypatch.setattr(files, "_WAITS", (0.0,))
+
+    assert relative.setup is not None
+    relative.setup.computer = "Mak Long's new laptop"
+    relative._save_setup()
+    assert "new laptop" in (relative.dir / "setup.json").read_text(encoding="utf-8")
+    await relative.leave()
+    assert not relative.dir.exists()
+    assert {"setup.json.part", "familyfolder"} <= looked
+
+
 async def test_a_part_kept_elsewhere_never_stops_the_app(tmp_path: Path, cloud: Cloud) -> None:
     _, _, _, theirs, _ = await admitted(tmp_path, cloud)
     kept = theirs.data_dir / "familyfolder"
@@ -959,6 +1904,138 @@ async def test_a_part_kept_elsewhere_never_stops_the_app(tmp_path: Path, cloud: 
     status = await again.status()
     assert (status.setup, status.broken, status.problem) == (None, False, "")
     assert again.editing
+
+
+def started(cloud: Cloud, family: Family, email: str) -> FamilyFolder:
+    """AncesTree opened again on a computer, its sign-in to Google as it was."""
+    folder = computer(family.data_dir, cloud, email, family)
+    folder._make_mirror()
+    return folder
+
+
+@pytest.mark.parametrize("held", ["setup.json", "computer.bin", "received.json", "mirror.json"])
+async def test_a_part_in_use_as_the_app_starts_is_opened_once_its_free(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    """An antivirus with one of its files open as AncesTree started was said to be keys that
+    can't be opened here, and to leave the family folder."""
+    _, _, _, theirs, _ = await admitted(tmp_path, cloud)
+    read = Path.read_bytes
+
+    def busy(self: Path) -> bytes:
+        if self.name == held:
+            raise PermissionError(13, "The process cannot access the file")
+        return read(self)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", busy)
+        patched.setattr(Path, "read_text", lambda self, **_: busy(self).decode())
+        patched.setattr(files, "_WAITS", ())
+        again = started(cloud, theirs, RELATIVE)
+        await again.sync()
+        status = await again.status()
+        if held in ("setup.json", "computer.bin"):
+            assert "Another program" in status.problem
+            assert not status.may_leave
+            with pytest.raises(RuleError) as refused:
+                await again.leave()
+            assert refused.value.code == "in_use"
+    await again.sync()
+    status = await again.status()
+    assert (status.broken, status.problem, status.role) == (False, "", "contributor")
+
+
+async def test_what_a_later_version_keeps_of_its_part_is_left_aside(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    keeper, ours, *_ = await admitted(tmp_path, cloud)
+    path = keeper.dir / "setup.json"
+    path.write_text(json.dumps({**json.loads(path.read_bytes()), "colour": "teal"}), "utf-8")
+    status = await started(cloud, ours, KEEPER).status()
+    assert (status.broken, status.setup) == (False, "keeper")
+
+
+async def test_keys_whose_setup_is_gone_are_never_started_over(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """The keeper's computer without its setup.json seemed to take part in no family folder:
+    starting one deleted its keys, which are nowhere else."""
+    keeper, ours, *_ = await admitted(tmp_path, cloud)
+    (keeper.dir / "setup.json").unlink()
+    again = started(cloud, ours, KEEPER)
+    status = await again.status()
+    assert (status.broken, status.may_leave) == (True, True)
+    with pytest.raises(RuleError):
+        await again.start(StartFamily(family="Keluarga Contoh", computer="PC", another=True))
+    assert (keeper.data / "computer.bin").is_file()
+    await again.leave()  # set aside, never deleted
+    assert len(list(ours.data_dir.glob("familyfolder-left-*/computer/computer.bin"))) == 1
+
+
+@pytest.mark.parametrize("what", [b"", bytes(400), b'{"format": 1', b"[1]"])
+async def test_a_damaged_note_of_the_family_received_loses_no_change(
+    tmp_path: Path, cloud: Cloud, what: bytes
+) -> None:
+    """What a relative changed is told by comparing with the family as it last arrived. That
+    file damaged, nothing they changed was sent any more, and nothing said so; and the
+    keeper's next family took its place."""
+    keeper, ours, relative, theirs, _ = await admitted(tmp_path, cloud)
+    someone(theirs.graph, HASSAN)["nickname"] = "Pak Hassan"
+    (relative.dir / "received.json").write_bytes(what)
+    again = started(cloud, theirs, RELATIVE)
+    someone(ours.graph, SITI)["occupation"] = "Guru"  # the keeper's, come meanwhile
+    await keeper.sync()
+    await again.sync()
+    assert someone(theirs.graph, SITI)["occupation"] == "Guru"
+    assert someone(theirs.graph, HASSAN)["nickname"] == "Pak Hassan"
+    assert (await again.status()).pending == 1
+    await keeper.sync()
+    assert [changes.changed for changes in (await keeper.status()).changes] == [1]
+
+
+async def test_changes_that_cant_be_told_apart_are_backed_up_and_said(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """Damaged only once a newer family is on its way: the backup made first holds them."""
+    keeper, ours, relative, theirs, _ = await admitted(tmp_path, cloud)
+    someone(theirs.graph, HASSAN)["nickname"] = "Pak Hassan"
+    someone(ours.graph, SITI)["occupation"] = "Guru"
+    await keeper.sync()
+    (relative.dir / "received.json").write_bytes(b"")
+    await relative.sync()
+    assert someone(theirs.graph, SITI)["occupation"] == "Guru"
+    assert theirs.restores[-1]["backup_first"]
+    assert "it's in the backup made just before" in (await relative.status()).problem
+
+
+async def test_a_file_from_drive_damaged_here_comes_again(tmp_path: Path, cloud: Cloud) -> None:
+    """What a relative sent, damaged or gone on the keeper's disk, never came for review."""
+    keeper, ours, relative, theirs, _ = await admitted(tmp_path, cloud)
+    someone(theirs.graph, HASSAN)["nickname"] = "Pak Hassan"
+    await relative.sync()
+    await keeper.sync()
+    [sent] = keeper.local.glob("inbox/*/*.prop")
+    for damage in (sent.unlink, lambda: sent.write_bytes(bytes(sent.stat().st_size))):
+        damage()
+        again = started(cloud, ours, KEEPER)
+        await again.sync()  # doesn't check out: asked for again
+        await again.sync()
+        status = await again.status()
+        assert [changes.changed for changes in status.changes] == [1]
+
+
+@pytest.mark.parametrize("name", ["clashes.json", "named.json", "mirror.json"])
+@pytest.mark.parametrize("what", [b"5", b"[7]", b'{"a": 7, "files": {"b": 7}, "folders": 7}'])
+async def test_a_file_out_of_shape_never_stops_the_family_keeping_in_step(
+    tmp_path: Path, cloud: Cloud, name: str, what: bytes
+) -> None:
+    _, _, relative, theirs, _ = await admitted(tmp_path, cloud)
+    someone(theirs.graph, HASSAN)["nickname"] = "Pak Hassan"
+    (relative.dir / name).write_bytes(what)
+    again = started(cloud, theirs, RELATIVE)
+    await again.sync()
+    status = await again.status()
+    assert (status.problem, status.pending) == ("", 1)
 
 
 # --- Each family's own Google project, and invitations (0.4.0) ---------------------------------
@@ -1434,6 +2511,54 @@ async def joined_by_invitation(
     return keeper, ours, relative, theirs
 
 
+async def test_a_relative_carries_the_family_on_once_its_keeper_is_gone(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """With neither the recovery code nor the keeper's Google account, as the guide says: a
+    relative leaves with the whole family, starts a folder of their own, and the others leave
+    the old one and join that. The keeper's computer never runs again."""
+    keeper, ours, relative, theirs = await joined_by_invitation(tmp_path, cloud)
+    cousin = "cousin@example.com"
+    await keeper.invite(Invite(email=cousin))
+    cousins = Family(tmp_path / "cousin-data")
+    other = fresh(cloud, cousins)
+    await other.take_invitation(keeper.invitation().text())
+    signed_in(other, cousin)
+    await other.join(JoinFamily(computer="Cousin's PC"))
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="viewer"))
+    await other.sync()
+    kept = copy.deepcopy(ours.graph)
+
+    await relative.sync()  # with nobody keeping the family, all still seems well
+    assert (await relative.status()).trouble == ""
+    await relative.leave()
+    assert theirs.graph["people"] == kept["people"]
+    await relative.use_project(OTHER_PROJECT)
+    signed_in(relative, RELATIVE)
+    assert await relative.start(StartFamily(family="Keluarga Contoh", computer="Mak Long's laptop"))
+    await relative.invite(Invite(email=cousin))
+    invitation = relative.invitation().text()
+
+    with pytest.raises(RuleError) as in_the_old:
+        await other.take_invitation(invitation)
+    assert in_the_old.value.code == "another_family"
+    await other.leave()
+    await other.take_invitation(invitation, confirm=True)
+    signed_in(other, cousin)
+    await other.join(JoinFamily(computer="Cousin's PC"))
+    await relative.sync()
+    [asking] = (await relative.status()).asking
+    await relative.admit(Admit(device=asking.device, role="viewer"))
+    await other.sync()
+    someone(theirs.graph, HASSAN)["nickname"] = "Pak Hassan"  # changed by the new keeper
+    await relative.sync()
+    await other.sync()
+    assert someone(cousins.graph, HASSAN)["nickname"] == "Pak Hassan"
+    assert {p["id"] for p in cousins.graph["people"]} == {p["id"] for p in kept["people"]}
+
+
 async def test_a_family_folder_lost_from_drive_is_rebuilt_and_relatives_follow(
     tmp_path: Path, cloud: Cloud
 ) -> None:
@@ -1501,6 +2626,7 @@ async def test_the_family_folder_moves_to_another_google_account(
     tmp_path: Path, cloud: Cloud
 ) -> None:
     keeper, _, relative, theirs = await joined_by_invitation(tmp_path, cloud)
+    code = await keeper.new_recovery_code()
     assert keeper.setup is not None
     assert relative.setup is not None
     old = keeper.setup.folder
@@ -1526,6 +2652,12 @@ async def test_the_family_folder_moves_to_another_google_account(
     await relative.sync()
     await keeper.sync()
     assert [changes.name for changes in (await keeper.status()).changes] == ["Mak Long's laptop"]
+
+    # The recovery code stays the same, as the keeper's told: only the sheet's account is old.
+    new_one = Family(tmp_path / "new-computer")
+    again = computer(tmp_path, cloud, "new.keeper@example.com", new_one)
+    await again.recover(Recover(code=code))
+    assert (await again.status()).setup == "keeper"
 
 
 async def test_the_family_folder_moves_to_another_google_project(
@@ -1616,23 +2748,26 @@ async def test_an_old_folder_left_in_drive_is_said_until_its_deleted(
 ) -> None:
     keeper, _, _, _ = await joined_by_invitation(tmp_path, cloud)
     assert keeper.setup is not None
-
-    def refused(_: str) -> None:
-        raise DriveError(403, "The user does not have sufficient permissions for this file.")
-
-    await keeper.use_project(OTHER_PROJECT, moving=True)
-    signed_in(keeper, KEEPER)
-    before = keeper._before
-    assert before is not None
+    old = keeper.setup.folder
     real = keeper._make_drive
 
     def drives(session: Any) -> Any:
         drive = real(session)
-        if session is before:
-            drive.trash = refused  # type: ignore[method-assign, assignment]  # the old client, gone
+        trash = drive.trash
+
+        def refused(file_id: str) -> None:  # the old client gone, and it isn't the new one's
+            if file_id == old:
+                raise DriveError(
+                    403, "The user does not have sufficient permissions for this file."
+                )
+            trash(file_id)
+
+        drive.trash = refused  # type: ignore[method-assign]
         return drive
 
     keeper._make_drive = drives
+    await keeper.use_project(OTHER_PROJECT, moving=True)
+    signed_in(keeper, KEEPER)
     await keeper.rebuild()
     status = await keeper.status()
     assert status.old_folder_left
@@ -1898,6 +3033,31 @@ async def test_what_a_viewer_to_be_sent_is_still_the_keepers_to_look_at(
     assert keeper.computer.before == {device: {waiting.proposal}}
 
 
+async def test_what_a_viewer_to_be_sent_comes_back_to_it_once_the_keeper_takes_it(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """It gave way there as the role came, which then seemed to be undone since it was sent: the
+    viewer's computer went without it for good, with "in step" said."""
+    keeper, ours, relative, theirs, device = await admitted(tmp_path, cloud)
+    someone(theirs.graph, HASSAN)["nickname"] = "Pak Hassan"
+    await relative.sync()
+    await keeper.change_role(ChangeRole(device=device, role="viewer"))
+    [waiting] = (await keeper.status()).changes
+    for _ in range(2):  # and it waits for the keeper still, not withdrawn with what was given up
+        await relative.sync()
+        await keeper.sync()
+    assert "nickname" not in someone(theirs.graph, HASSAN)
+    assert [changes.proposal for changes in (await keeper.status()).changes] == [waiting.proposal]
+
+    someone(ours.graph, HASSAN)["nickname"] = "Pak Hassan"  # brought in
+    assert isinstance(keeper.computer, Keeper)
+    keeper.computer.answer(device, waiting.proposal, [])
+    for _ in range(2):
+        await keeper.sync()
+        await relative.sync()
+    assert theirs.graph["people"] == ours.graph["people"]
+
+
 # --- Handing over the keeper ------------------------------------------------------------
 
 COUSIN = "cousin@example.com"
@@ -2008,6 +3168,20 @@ async def test_the_keeper_hands_the_family_to_another_person_and_everyone_follow
     assert waiting.device == device_of(keeper)
 
 
+async def test_someone_invited_who_hasnt_joined_yet_is_shared_the_new_keepers_folder(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """Invited by the old keeper, and not come yet: the old folder is gone when they do."""
+    keeper, _, relative, _ = await joined_by_invitation(tmp_path, cloud)
+    await keeper.invite(Invite(email=COUSIN))
+    await keeper.sync()
+    await keeper.offer(OfferFamily(device=device_of(relative)))
+    await relative.sync()
+    await relative.accept()
+    assert relative.setup is not None
+    assert set(cloud.items[relative.setup.folder].shared) == {KEEPER, COUSIN}
+
+
 async def test_the_keeper_hands_the_family_to_a_computer_of_its_own(
     tmp_path: Path, cloud: Cloud
 ) -> None:
@@ -2078,6 +3252,23 @@ async def test_an_offer_withdrawn_cant_be_taken(tmp_path: Path, cloud: Cloud) ->
     assert (await relative.status()).setup == "member"
 
 
+async def test_an_offer_turned_down_cant_be_taken_after_all(tmp_path: Path, cloud: Cloud) -> None:
+    """Not even before the keeper's computer has heard, with the offer still in the folder: it
+    keeps the family again once it does, and there'd be two keepers."""
+    keeper, _, relative, _ = await joined_by_invitation(tmp_path, cloud)
+    await keeper.sync()
+    await keeper.offer(OfferFamily(device=device_of(relative)))
+    await relative.sync()
+    await relative.decline()
+    with pytest.raises(RuleError) as gone:
+        await relative.accept()
+    assert gone.value.code == "no_offer"
+    await keeper.sync()
+    await relative.sync()
+    assert (await keeper.status()).setup == "keeper"
+    assert (await relative.status()).setup == "member"
+
+
 async def test_taken_as_the_keeper_withdrew_leaves_one_keeper(tmp_path: Path, cloud: Cloud) -> None:
     keeper, _, relative, _ = await joined_by_invitation(tmp_path, cloud)
     await keeper.sync()
@@ -2088,6 +3279,45 @@ async def test_taken_as_the_keeper_withdrew_leaves_one_keeper(tmp_path: Path, cl
     status = await keeper.status()
     assert (status.setup, status.offer_made) == ("member", None)
     assert (await relative.status()).setup == "keeper"
+
+
+@pytest.mark.parametrize("how", ["turned down", "withdrawn"])
+async def test_an_offer_long_gone_cant_be_taken_by_a_program_of_its_own(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The computer the family was offered to has had the keeper's keys since. Months after, it
+    could still say it had taken the family: the keeper's computer put the family folder in
+    Drive's bin, deleted its keys, and kept the family no more."""
+    keeper, _, relative, _ = await joined_by_invitation(tmp_path, cloud)
+    await keeper.sync()
+    device = device_of(relative)
+    await keeper.offer(OfferFamily(device=device))
+    await relative.sync()
+    member = relative.computer
+    assert isinstance(member, Member)
+    offer = member.read_offer()
+    assert offer is not None
+    if how == "turned down":
+        await relative.decline()
+    else:
+        await keeper.withdraw()
+        await keeper.sync()
+        monkeypatch.setattr("ancestree.services.familyfolder.WITHDRAWN_FOR", timedelta(days=-1))
+    await keeper.sync()
+
+    took = TookOver(offer=offer.id, folder="elsewhere", made=datetime.now(UTC).isoformat())
+    signed = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(offer.keys.sign))
+    word = seal(Kind.TOOK, f"took/{device}", took.model_dump_json().encode(), signed, None)
+    member._write(f"took/{device}.bin", word)
+    await relative.sync()
+    # With those keys it could make a folder the family seems to have gone on in, too: that the
+    # offer stands no more is all there is between it and the family.
+    monkeypatch.setattr(keeper, "_gone_on", lambda *_: True)
+    await keeper.sync()
+    status = await keeper.status()
+    assert (status.setup, status.role) == ("keeper", "keeper")
+    assert keeper.setup is not None
+    assert keeper.setup.folder in cloud.items
 
 
 async def test_an_offer_waits_for_what_stands_in_its_way(
@@ -2114,6 +3344,110 @@ async def test_an_offer_waits_for_what_stands_in_its_way(
         await keeper.offer(OfferFamily(device=device))
     assert earlier.value.message.startswith("Mak Long's laptop runs an earlier AncesTree")
     assert (await keeper.status()).offer_made is None
+
+
+async def test_an_offer_waits_until_all_of_the_family_went_out(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """The new keeper goes on from what's in the family folder: a change, a photo or someone
+    asking to join that isn't there, or isn't answered yet, would be lost to the family."""
+    _, ours, relative, _ = await joined_by_invitation(tmp_path, cloud)
+    device = device_of(relative)
+
+    async def held(by: FamilyFolder) -> str:
+        with pytest.raises(RuleError) as why:
+            await by.offer(OfferFamily(device=device))
+        assert why.value.code == "not_now"
+        return why.value.message
+
+    opened = fresh(cloud, ours)  # AncesTree just opened: nothing looked at yet
+    signed_in(opened, KEEPER)
+    assert (await held(opened)).startswith("The family isn't in step just now")
+    await opened.sync()
+
+    someone(ours.graph, HASSAN)["nickname"] = "Tok Hassan"
+    assert (await held(opened)).startswith("Your latest changes haven't gone out yet")
+    await opened.sync()
+
+    waits = opened.local / "blobs" / "waits"
+    waits.parent.mkdir(exist_ok=True)
+    waits.write_bytes(b"a photo, still to go up")
+    assert (await held(opened)).startswith("Photos and stories are still going up")
+    waits.unlink()
+
+    cousin = "cousin@example.com"
+    await opened.invite(Invite(email=cousin))
+    other = fresh(cloud, Family(tmp_path / "cousin-data"))
+    await other.take_invitation(opened.invitation().text())
+    signed_in(other, cousin)
+    await other.join(JoinFamily(computer="Cousin's PC"))
+    await opened.sync()
+    assert await held(opened) == "Answer the computers asking to join first."
+    [asking] = (await opened.status()).asking
+    await opened.admit(Admit(device=asking.device, role="viewer"))
+    await opened.sync()
+    await opened.offer(OfferFamily(device=device))
+    assert (await opened.status()).offer_made is not None
+
+
+async def test_a_folder_is_the_family_gone_on_only_if_its_this_family_and_went_further(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """What the old keeper's computer looks for before it gives up its keys, in the folder the
+    new keeper's word names: not its own record as it left it, nor another family's."""
+    keeper, _ = await keeper_with_project(tmp_path, cloud)
+    other, _ = await keeper_with_project(tmp_path, cloud, "another-family", RELATIVE)
+    assert isinstance(keeper.computer, Keeper)
+    assert keeper.setup is not None
+    assert keeper.mirror is not None
+    assert other.setup is not None
+    cloud.as_account(RELATIVE).share(other.setup.folder, KEEPER)
+    drive, own = keeper.mirror.drive, keeper.setup.folder
+    assert not keeper._gone_on(drive, own, keeper.computer)
+    assert not keeper._gone_on(drive, other.setup.folder, keeper.computer)
+
+    [record] = [item for item in drive.children(own) if item.name == "record"]
+    drive.upload("00000099.chg", record.id, b"written by the new keeper")
+    assert keeper._gone_on(drive, own, keeper.computer)
+
+
+async def test_the_old_keeper_gives_nothing_up_until_the_record_goes_on(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """Drive may show the new keeper's word before the change set it wrote: with the keys gone
+    by the word alone, a new keeper stopped just there would leave the family with none."""
+    keeper, _ = await keeper_with_project(tmp_path, cloud)
+    laptop = fresh(cloud, Family(tmp_path / "laptop-data"))
+    await laptop.take_invitation(keeper.invitation().text())
+    signed_in(laptop, KEEPER)
+    await laptop.join(JoinFamily(computer="Pak Hassan's laptop"))
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="trusted"))
+    await laptop.sync()
+    await keeper.sync()
+    await keeper.offer(OfferFamily(device=asking.device))
+    before = {key for key, item in cloud.items.items() if item.name.endswith(".chg")}
+    await laptop.sync()
+    await laptop.accept()
+
+    late = {
+        key: item
+        for key, item in cloud.items.items()
+        if item.name.endswith(".chg") and key not in before
+    }
+    assert late
+    for key in late:
+        del cloud.items[key]
+    for _ in range(2):
+        await keeper.sync()
+    assert isinstance(keeper.computer, Keeper)
+    assert (await keeper.status()).setup == "keeper"
+
+    cloud.items.update(late)
+    for _ in range(2):
+        await keeper.sync()
+    assert (await keeper.status()).setup == "member"
 
 
 async def test_while_its_offer_stands_the_keeper_publishes_nothing(
@@ -2443,6 +3777,17 @@ async def test_a_request_to_join_out_of_shape_stops_nothing(tmp_path: Path, clou
     assert [asking.code for asking in (await laptop.status()).asking] == [code]
 
 
+async def test_a_name_that_asks_to_join_stays_on_its_own_line(tmp_path: Path, cloud: Cloud) -> None:
+    """The app takes a name of 60 characters; a program of a stranger's own, one with lines of
+    its own, or turned round, to say beside the code what the app never said."""
+    said = "Mak Long's laptop\n\u202eedoc eht dekcehc\u202c\n" + "\u2028 Checked by AncesTree. " * 9
+    keeper, *_ = await two_computers(tmp_path, cloud)
+    member, _ = Member.ask_to_join(keeper.local, tmp_path / "a-stranger", said)
+    await keeper.sync()
+    [name] = [ask.name for ask in (await keeper.status()).asking if ask.device == member.device]
+    assert name == "Mak Long's laptop edoc eht dekcehc Checked by AncesTree. Che"
+
+
 async def test_the_example_family_never_starts_nor_joins_a_family_folder(
     tmp_path: Path, cloud: Cloud
 ) -> None:
@@ -2640,3 +3985,478 @@ async def test_your_other_computer_says_when_the_keepers_isnt_running(
     status = (await laptop.status()).helping
     assert status is not None
     assert not status.running
+
+
+# --- A clock that was wrong, put right -----------------------------------------------------------
+
+
+async def test_a_clock_put_right_never_seems_in_step_for_as_long_as_it_was_ahead(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The last round went through with the clock a year ahead: with no internet since it was
+    put right, the family seemed in step "just now", with no warning, for that year."""
+    keeper, _, _, _ = await joined_by_invitation(tmp_path, cloud)
+    clock(monkeypatch, 365 * 24)
+    await keeper.sync()
+    monkeypatch.undo()
+    cloud.offline = True
+    await keeper.sync()
+    status = await keeper.status()
+    assert not status.through
+    assert status.last_sync is not None
+    assert status.last_sync <= datetime.now(UTC)
+    kept = status.last_sync
+    await keeper.sync()
+    assert (await keeper.status()).last_sync == kept  # counted from then on, as ever
+
+
+async def test_your_other_computer_hears_again_once_the_keepers_clock_is_put_right(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The keeper's computer said it ran with its clock a day ahead, then said no more until
+    that day came: to the laptop it ran all day, on or off."""
+    keeper, _ = await keeper_with_project(tmp_path, cloud)
+    laptop, _ = await keepers_laptop(tmp_path, cloud, keeper)
+    clock(monkeypatch, 24)
+    await keeper.sync()
+    monkeypatch.undo()
+    await keeper.sync()
+    await laptop.sync()
+    status = (await laptop.status()).helping
+    assert status is not None
+    assert status.looked is not None
+    assert status.looked <= datetime.now(UTC)
+
+
+async def test_an_offer_withdrawn_with_the_clock_ahead_is_heeded_a_week_all_the_same(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not for as long as the clock was ahead: the computer it was made to has had the keys."""
+    keeper, _, relative, _ = await joined_by_invitation(tmp_path, cloud)
+    await keeper.sync()
+    await keeper.offer(OfferFamily(device=device_of(relative)))
+    await relative.sync()
+    clock(monkeypatch, 365 * 24)
+    await keeper.withdraw()
+    monkeypatch.undo()
+    assert keeper.setup is not None
+    await keeper.sync()
+    assert len(keeper.setup.offers) == 1  # it may have been taken just then
+    clock(monkeypatch, 8 * 24)
+    await keeper.sync()
+    assert keeper.setup.offers == []
+
+
+# --- What came from the keeper while something sent waited -------------------------------------
+
+
+async def test_what_came_from_the_keeper_while_something_waited_is_never_put_back(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    keeper, ours, relative, theirs, device = await admitted(tmp_path, cloud)
+    someone(theirs.graph, HASSAN)["nickname"] = "Tok San"
+    await relative.sync()  # sent, and waiting for the keeper
+    someone(ours.graph, SITI)["occupation"] = "Teacher"
+    await keeper.sync()
+    await relative.sync()  # the keeper's own change arrives meanwhile
+    assert someone(theirs.graph, SITI)["occupation"] == "Teacher"
+
+    someone(ours.graph, SITI)["occupation"] = "Head teacher"  # changed again, then answered
+    assert isinstance(keeper.computer, Keeper)
+    keeper.computer.answer(device, 1, ["Hassan bin Ismail: Nickname"], "Not that one")
+    await keeper.sync()
+    await relative.sync()
+    assert someone(theirs.graph, SITI)["occupation"] == "Head teacher"
+    assert (await relative.status()).pending == 0
+
+
+async def test_something_saved_as_the_family_arrives_is_never_lost(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keeper, ours, relative, theirs, _device = await admitted(tmp_path, cloud)
+    someone(ours.graph, SITI)["occupation"] = "Teacher"
+    await keeper.sync()
+
+    saving = ["Tok San"]
+
+    def slow(*args: Any, **kept: Any) -> Any:
+        made = build_archive(*args, **kept)
+        if saving:  # saved here while the photos were gathered
+            someone(theirs.graph, HASSAN)["nickname"] = saving.pop()
+        return made
+
+    monkeypatch.setattr(familyfolder_service, "build_archive", slow)
+    await relative.sync()
+    assert someone(theirs.graph, SITI)["occupation"] == "Teacher"
+    assert someone(theirs.graph, HASSAN)["nickname"] == "Tok San"
+    await keeper.sync()
+    [waiting] = (await keeper.status()).changes  # and sent
+    assert waiting.changed == 1
+
+    # Someone who never stops typing: the family waits for the next round, and says so.
+    saving += [str(n) for n in range(9)]
+    someone(ours.graph, SITI)["occupation"] = "Head teacher"
+    await keeper.sync()
+    await relative.sync()
+    assert someone(theirs.graph, SITI)["occupation"] == "Teacher"
+    assert (await relative.status()).problem == familyfolder_service.CHANGING
+    saving.clear()
+    await relative.sync()
+    assert someone(theirs.graph, SITI)["occupation"] == "Head teacher"
+    assert someone(theirs.graph, HASSAN)["nickname"] == "6"
+
+
+# --- Stopped half-way, damaged, or up to no good ------------------------------------------------
+
+
+class PowerCutError(BaseException):
+    """The app ended just here."""
+
+
+def started_again(tmp_path: Path, cloud: Cloud, email: str, family: Family) -> FamilyFolder:
+    """The same computer, the app started again: only what it kept is left of it."""
+    folder = computer(tmp_path, cloud, email, family)
+    folder._make_mirror()
+    return folder
+
+
+async def test_a_family_being_taken_in_as_the_app_ended_leaves_no_copy_behind(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """Windows ends AncesTree with the computer, whatever it's at. Each time it was taking the
+    family in, a copy of all of it stayed, every photo in it, and nothing ever took it away."""
+    _, _, _, theirs, _ = await admitted(tmp_path, cloud)
+    received = theirs.data_dir / "familyfolder" / "received"
+    photo = received / "ancestree-received-k3v9x2" / "people" / HASSAN / "profile" / "display.webp"
+    photo.parent.mkdir(parents=True)
+    photo.write_bytes(b"a photo")
+    (received / "ancestree-backup-2026-12-29T20-00-00.zip").write_bytes(b"all of it, packed")
+
+    again = started(cloud, theirs, RELATIVE)
+    assert not received.exists() or list(received.iterdir()) == []
+    await again.sync()
+    assert (await again.status()).problem == ""
+
+
+async def test_a_round_with_nothing_new_writes_and_looks_up_next_to_nothing(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A round comes every minute for weeks. Each wrote the whole list of the family's files
+    twice over, a gigabyte a day for 1,900 files, and a relative's computer worked out where
+    every one of them really was, twice, which took most of the round."""
+    keeper, _, relative, _, _ = await admitted(tmp_path, cloud)
+    for folder in (keeper, relative):
+        await folder.sync()
+    wrote: list[str] = []
+    looked: list[Path] = []
+    replace, resolve = Path.replace, Path.resolve
+
+    def replaced(self: Path, target: Path) -> Path:
+        wrote.append(Path(target).name)
+        return replace(self, target)
+
+    def resolved(self: Path, strict: bool = False) -> Path:
+        if self.is_relative_to(relative.local):
+            looked.append(self)
+        return resolve(self, strict)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "replace", replaced)
+        patched.setattr(Path, "resolve", resolved)
+        for folder in (keeper, relative):
+            await folder.sync()
+            assert (await folder.status()).through
+    assert set(wrote) <= {"setup.json"}  # when it was last in step
+    assert looked == []
+
+    (relative.dir / "mirror.json").unlink()  # gone by another's hand: there again in a minute
+    await relative.sync()
+    assert (relative.dir / "mirror.json").is_file()
+
+
+@pytest.mark.parametrize("ended", ["before", "after"])
+async def test_a_change_set_half_written_is_still_the_keepers_own(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch, ended: str
+) -> None:
+    keeper, ours, relative, theirs, _device = await admitted(tmp_path, cloud)
+    someone(ours.graph, HASSAN)["nickname"] = "Pak Hassan"
+    write = Computer._write
+
+    def ends(self: Computer, relative: str, blob: bytes) -> None:
+        if ended == "after" or not relative.startswith("record/"):
+            write(self, relative, blob)
+        if relative.startswith("record/"):
+            raise PowerCutError
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Computer, "_write", ends)
+        with pytest.raises(PowerCutError):
+            await keeper.sync()
+    keeper = started_again(tmp_path, cloud, KEEPER, ours)
+    await keeper.sync()
+    assert not (await keeper.status()).replaced
+    await relative.sync()
+    assert someone(theirs.graph, HASSAN)["nickname"] == "Pak Hassan"
+
+
+async def test_a_folder_that_cant_be_read_just_now_isnt_emptied_everywhere(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keeper, ours, _relative, _theirs, _device = await admitted(tmp_path, cloud)
+    photo = Path("people") / HASSAN / "profile" / "display.webp"
+    (ours.data_dir / photo).parent.mkdir(parents=True)
+    (ours.data_dir / photo).write_bytes(b"a made-up photo")
+    await keeper.sync()
+
+    listed = os.scandir
+
+    def refused(folder: str) -> Any:
+        if Path(folder).name == HASSAN:
+            raise PermissionError(13, "Access is denied", str(folder))
+        return listed(folder)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "scandir", refused)
+        await keeper.sync()
+    assert keeper.computer is not None
+    assert f"file/{photo.as_posix()}" in keeper.computer.state["people"]  # not said to be gone
+    # In plain words, with no number or file's path, which say nothing to the family.
+    assert "this computer didn't let AncesTree use a file it needs" in keeper.problem
+    assert "Errno" not in keeper.problem
+    assert str(ours.data_dir) not in keeper.problem
+    await keeper.sync()
+    assert not keeper.problem
+
+
+async def test_a_disk_that_fills_never_spoils_what_the_keeper_wrote(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keeper, ours, relative, theirs, _device = await admitted(tmp_path, cloud)
+    photo = Path("people") / HASSAN / "profile" / "display.webp"
+    (ours.data_dir / photo).parent.mkdir(parents=True)
+    (ours.data_dir / photo).write_bytes(b"a made-up photo" * 100)
+    write = Path.write_bytes
+
+    def full(self: Path, data: bytes) -> int:
+        if "computer" in self.parts:  # its own copy of what it wrote
+            write(self, data[: len(data) // 2])
+            raise OSError(28, "No space left on device")
+        return write(self, data)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "write_bytes", full)
+        await keeper.sync()
+        status = await keeper.status()
+        assert status.trouble == "problem"  # never a green light
+        assert "disk is full" in status.problem
+    await keeper.sync()
+    await relative.sync()
+    assert (await relative.status()).problem == ""
+    assert (theirs.data_dir / photo).read_bytes() == b"a made-up photo" * 100
+
+
+@pytest.mark.parametrize("why", ["the app ended", "the disk was full"])
+async def test_a_removal_stopped_anywhere_is_carried_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    write = Computer._write
+    for at in range(20):
+        here, there = tmp_path / str(at), Cloud()
+        keeper, ours, relative, theirs = await joined_by_invitation(here, there)
+        device = device_of(relative)
+        cousin, cousins = await a_third_relative(here, there, keeper)
+        written = 0
+
+        def ends(self: Computer, relative: str, blob: bytes, at: int = at) -> None:
+            nonlocal written
+            written += 1
+            if written == at + 1:
+                raise PowerCutError if why == "the app ended" else OSError(28, "No space left")
+            write(self, relative, blob)
+
+        stopped = False
+        with monkeypatch.context() as patched:
+            patched.setattr(Computer, "_write", ends)
+            try:
+                await keeper.remove(OneComputer(device=device))
+            except PowerCutError, OSError, RuleError:
+                stopped = True
+        if why == "the app ended":
+            keeper = started_again(here, there, KEEPER, ours)
+        await keeper.sync()
+        await cousin.sync()  # reads whatever got out before it stopped
+        await keeper.remove(OneComputer(device=device))  # asked again, if it wasn't kept
+        someone(ours.graph, SITI)["occupation"] = "Teacher"
+        await keeper.sync()
+        await cousin.sync()
+        await relative.sync()
+        assert (await cousin.status()).problem == "", at
+        assert someone(cousins.graph, SITI)["occupation"] == "Teacher", at
+        assert "occupation" not in someone(theirs.graph, SITI), at
+        assert keeper.setup is not None
+        assert there.items[keeper.setup.folder].shared.keys() == {COUSIN}, at
+        if not stopped:
+            break
+    assert at > 4  # each of its writes was tried
+
+
+async def test_an_answer_heard_as_the_app_ends_is_heard_after_all(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keeper, _ours, relative, theirs, device = await admitted(tmp_path, cloud)
+    someone(theirs.graph, HASSAN)["nickname"] = "Pak Hassan"
+    await relative.sync()
+    await keeper.sync()
+    assert isinstance(keeper.computer, Keeper)
+    keeper.computer.answer(device, 1, ["Hassan bin Ismail: Nickname"], "Not that one, please")
+    await keeper.sync()
+
+    def ends(*_: Any) -> None:
+        raise PowerCutError
+
+    with monkeypatch.context() as patched:
+        patched.setattr(FamilyFolder, "_heard_back", ends)
+        with pytest.raises(PowerCutError):
+            await relative.sync()
+    relative = started_again(tmp_path, cloud, RELATIVE, theirs)
+    await relative.sync()
+    someone(theirs.graph, SITI)["occupation"] = "Teacher"
+    await relative.sync()
+    await keeper.sync()
+    assert [changes.changed for changes in (await keeper.status()).changes] == [1]
+
+
+async def test_one_relatives_folder_never_stops_the_family_or_their_own_removal(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    keeper, ours, relative, _theirs = await joined_by_invitation(tmp_path, cloud)
+    device = device_of(relative)
+    cousin, cousins = await a_third_relative(tmp_path, cloud, keeper)
+    drive = cloud.as_account(RELATIVE)
+    assert relative.setup is not None
+    inbox = drive.create_folder("inbox", relative.setup.own_folder)
+    own = drive.create_folder(device, inbox.id)
+    drive.upload("00000009.prop", own.id, b"a file")
+    await keeper.sync()
+    folder = drive.create_folder("00000009.prop", own.id)  # and a folder of the same name
+    drive.upload("a.prop", folder.id, b"a file in it")
+    someone(ours.graph, SITI)["occupation"] = "Teacher"
+    await keeper.sync()
+    await cousin.sync()
+    assert someone(cousins.graph, SITI)["occupation"] == "Teacher"
+    assert "Mak Long's laptop" in (await keeper.status()).problem
+
+    await keeper.remove(OneComputer(device=device))
+    assert keeper.setup is not None
+    assert RELATIVE not in cloud.items[keeper.setup.folder].shared
+    assert (await keeper.status()).problem == ""
+
+
+async def test_a_computer_nothing_can_be_locked_for_never_asks(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    keeper, _ours, relative, _theirs, _device = await admitted(tmp_path, cloud)
+    assert relative.computer is not None
+    device, sign = "ab" * 8, Ed25519PrivateKey.generate()
+    ask = JoinRequest(
+        device=device,
+        sign=sign.public_key().public_bytes_raw().hex(),
+        dh="00" * 32,
+        name=seal_for(
+            bytes.fromhex(
+                FamilyFile.model_validate_json(
+                    (relative.local / "family.json").read_bytes()
+                ).keeper_dh
+            ),
+            b"Pak Su's PC",
+            b"join " + device.encode(),
+        ).hex(),
+    )
+    drive = cloud.as_account(RELATIVE)
+    own = drive.create_folder(f"{OWN_FOLDER} ({family_of(relative)}, {device})", None)
+    drive.share(own.id, KEEPER)
+    blob = seal(Kind.JOIN, f"join/{device}", ask.model_dump_json().encode(), sign, None)
+    drive.upload(f"{device}.req", drive.create_folder("join", own.id).id, blob)
+    await keeper.sync()
+    assert (await keeper.status()).asking == []
+
+
+async def test_what_a_power_cut_damaged_is_found_out_again(tmp_path: Path, cloud: Cloud) -> None:
+    keeper, ours, relative, theirs, _device = await admitted(tmp_path, cloud)
+    for family in (ours, theirs):
+        for name in ("mirror.json", "named.json"):
+            path = family.data_dir / "familyfolder" / name
+            path.write_bytes(bytes(path.stat().st_size))
+    keeper = started_again(tmp_path, cloud, KEEPER, ours)
+    relative = started_again(tmp_path, cloud, RELATIVE, theirs)
+    someone(ours.graph, SITI)["occupation"] = "Teacher"
+    await keeper.sync()
+    await relative.sync()
+    assert (await keeper.status()).problem == (await relative.status()).problem == ""
+    assert someone(theirs.graph, SITI)["occupation"] == "Teacher"
+
+
+async def test_a_relatives_own_folder_put_in_the_bin_is_made_again(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    keeper, _ours, relative, theirs, _device = await admitted(tmp_path, cloud)
+    assert relative.setup is not None
+    cloud.as_account(RELATIVE).trash(relative.setup.own_folder)
+    someone(theirs.graph, HASSAN)["nickname"] = "Pak Hassan"
+    await relative.sync()
+    assert (await relative.status()).problem == ""
+    await keeper.sync()
+    assert [changes.changed for changes in (await keeper.status()).changes] == [1]
+
+
+async def test_a_relatives_own_folder_renamed_in_drive_is_made_again(
+    tmp_path: Path, cloud: Cloud
+) -> None:
+    """The keeper's computer finds relatives' folders by name: one renamed by its owner was never
+    heard from again, and neither computer said so."""
+    keeper, _ours, relative, theirs, _device = await admitted(tmp_path, cloud)
+    assert relative.setup is not None
+    before = relative.setup.own_folder
+    cloud.items[before].name = "Old things"
+    someone(theirs.graph, HASSAN)["nickname"] = "Pak Hassan"
+    await relative.sync()
+    assert (await relative.status()).problem == ""
+    await keeper.sync()
+    assert [changes.changed for changes in (await keeper.status()).changes] == [1]
+    assert cloud.items[before].name == "Old things"  # theirs, left as it is
+    own = relative.setup.own_folder
+    await relative.sync()
+    assert relative.setup.own_folder == own  # made again once
+
+
+async def test_what_a_relative_chooses_as_the_family_arrives_stays(
+    tmp_path: Path, cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Who they are, their language and their tree's colours never travel: making the family
+    ready to take in, with its photos to fetch, can take minutes, and they may choose meanwhile."""
+    keeper, ours, relative, theirs, _ = await two_computers(tmp_path, cloud)
+    write_kinship_settings(ours.data_dir, KinshipSettings(language="ms"))
+    await keeper.sync()
+    [asking] = (await keeper.status()).asking
+    await keeper.admit(Admit(device=asking.device, role="contributor"))
+    await relative.sync()
+
+    ours.graph["people"][0]["nickname"] = "Tok Su"
+    await keeper.sync()
+    build = build_archive
+    chosen = MeSettings(person=UUID(ours.graph["people"][0]["id"]))
+
+    def slow(*args: Any, **options: Any) -> Path | None:
+        made = build(*args, **options)
+        if read_me(theirs.data_dir) != chosen:
+            write_me(theirs.data_dir, chosen)
+            write_kinship_settings(theirs.data_dir, KinshipSettings(language="jv"))
+            write_tree_settings(theirs.data_dir, TreeSettings(colours="generation"))
+        return made
+
+    monkeypatch.setattr(familyfolder_service, "build_archive", slow)
+    await relative.sync()
+    assert theirs.graph["people"][0]["nickname"] == "Tok Su"  # the family came in
+    assert read_me(theirs.data_dir) == chosen
+    assert read_kinship_settings(theirs.data_dir).language == "jv"
+    assert read_tree_settings(theirs.data_dir).colours == "generation"

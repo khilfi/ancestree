@@ -58,3 +58,11 @@ def test_discs_can_be_chosen_again_and_settled_fans_cannot(tmp_path: Path) -> No
     assert _stored(tmp_path)["married_in"] == "discs"
     write_tree_settings(tmp_path, TreeSettings(married_in="tucked"))
     assert read_tree_settings(tmp_path).married_in == "tucked"
+
+
+def test_a_way_thats_no_word_is_read_as_the_defaults(tmp_path: Path) -> None:
+    """As a backup changed by hand can hold: the tree is still shown."""
+    folder = tmp_path / "settings"
+    folder.mkdir()
+    (folder / "app.json").write_bytes(json.dumps({"tree": {"married_in": [1]}}).encode())
+    assert read_tree_settings(tmp_path) == TreeSettings()

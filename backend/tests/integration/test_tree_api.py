@@ -1,11 +1,15 @@
 import json
 from typing import Any
+from uuid import UUID
 
 import httpx
 import pytest
 from neo4j import AsyncDriver
 
 from ancestree.config import Settings
+from ancestree.domain.person import PartialDate, Person
+from ancestree.repo.graph import read_family
+from ancestree.repo.people import upsert_people
 from tests.integration.conftest import create_person, link, load_generated_family
 from tests.timing import at_best, fastest
 
@@ -30,6 +34,21 @@ async def test_dragged_positions_are_remembered_until_rearranged(
     assert (await client.delete("/api/layout/positions")).status_code == 204
     people = {p["id"]: p for p in (await client.get("/api/graph")).json()["people"]}
     assert people[tok["id"]]["x"] is None
+
+
+async def test_two_of_one_name_and_birth_year_keep_one_order(
+    driver: AsyncDriver, settings: Settings
+) -> None:
+    """The database gave them in the order they were put in, which a restore changes, and which
+    differs between a family's computers."""
+    for number in (3, 1, 2):
+        born = PartialDate(year=1950)
+        aminah = Person(id=UUID(int=number), full_name="Aminah binti Contoh", birth_date=born)
+        await upsert_people(driver, settings.neo4j_database, [aminah])
+
+    given, _, _ = await read_family(driver, settings.neo4j_database)
+
+    assert [UUID(person["id"]).int for person in given] == [1, 2, 3]
 
 
 async def test_the_centre_can_be_chosen_and_given_back(

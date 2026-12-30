@@ -280,6 +280,36 @@ def test_anything_else_is_said_as_a_chain_from_the_nearest_pieces() -> None:
     assert relation.generations == 1  # his stepmother's generation
 
 
+def test_a_mother_in_law_who_was_your_aunt_is_both() -> None:
+    # First cousins who married: her husband's mother is her father's brother's wife. Not
+    # related by blood, so the shortest link says one, and the longer the other.
+    family = Builder()
+    family.people("Osman:m Ali:m Rokiah:f Umar:m Zaid:m Lina:f")
+    family.child("Osman", "Ali", "Umar")
+    family.marry("Ali", "Rokiah")
+    family.parents(("Ali", "Rokiah"), "Zaid")
+    family.child("Umar", "Lina")
+    family.marry("Zaid", "Lina")
+
+    sentences = [r.forward.sentence for r in family.relate("Lina", "Rokiah")]
+    back = [r.forward.sentence for r in family.relate("Rokiah", "Lina")]
+
+    assert sentences == ["Rokiah is Lina's mother-in-law", "Rokiah is Lina's aunt by marriage"]
+    assert back == ["Lina is Rokiah's daughter-in-law", "Lina is Rokiah's husband's niece"]
+
+
+def test_an_adopted_daughter_who_married_the_son_is_both() -> None:
+    family = Builder()
+    family.people("Osman:m Yusof:m Hana:f")
+    family.child("Osman", "Yusof")
+    family.child("Osman", "Hana", kind="adoptive")
+    family.marry("Yusof", "Hana")
+
+    sentences = [r.forward.sentence for r in family.relate("Osman", "Hana")]
+
+    assert sentences == ["Hana is Osman's adopted daughter", "Hana is Osman's daughter-in-law"]
+
+
 def test_a_cousin_who_married_your_brother_is_also_your_sister_in_law() -> None:
     family = Builder()
     family.people("Tok:m Nek:f Pak:m Mak:f Ali:m Abang:m Sepupu:f")

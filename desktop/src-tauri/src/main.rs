@@ -39,6 +39,10 @@ const BENCH: &str = include_str!("bench.js");
 /// How the app starts at sign-in: to the icon by the clock, with no window.
 const HIDDEN: &str = "--hidden";
 
+/// Left in the data folder by "Restart to update": the new version then shows its window, even
+/// if this one started at sign-in, with none. The updater starts it as this one was started.
+const SHOW: &str = "show-after-update";
+
 /// The engine while it runs: its input (closing it stops the engine), the process, the
 /// secret the window enters with, and where the window finds it once it's ready. Each start is
 /// counted, so what an engine stopping for another family says last is heard as old news.
@@ -238,7 +242,20 @@ fn start_engine(app: &AppHandle) -> std::io::Result<()> {
                     if let Some((update, bytes)) = waiting {
                         // Not from this thread, which reads the engine's output while it stops.
                         let app = app.clone();
-                        std::thread::spawn(move || install(&app, &update, &bytes));
+                        std::thread::spawn(move || {
+                            let _ = fs::write(data_dir(&app).join(SHOW), b"");
+                            let Err(why) = install(&app, &update, &bytes) else {
+                                return;
+                            };
+                            // Still this version: its engine again, and what went wrong, in
+                            // Settings, where the update is still offered.
+                            let _ = fs::remove_file(data_dir(&app).join(SHOW));
+                            let line = offer(&update);
+                            *app.state::<Pending>().0.lock().unwrap() = Some((update, bytes));
+                            restart_engine(&app, "");
+                            tell_engine(&app, &line);
+                            tell_engine(&app, &format!("update-failed {why}"));
+                        });
                     }
                 }
                 // Another family, opened in the app (0.4.0).
@@ -274,7 +291,9 @@ fn start_engine(app: &AppHandle) -> std::io::Result<()> {
 /// Another family, opened in the app (0.4.0): the loading page while the engine stops, then
 /// the engine again, which opens the family the families list now names.
 fn restart_engine(app: &AppHandle, family: &str) {
-    log(app, "another family opened: the engine starts again");
+    // With no family named, it's the same one again, after an update that couldn't be installed.
+    let opened = if family.is_empty() { "" } else { "another family opened: " };
+    log(app, &format!("{opened}the engine starts again"));
     tell_page(
         app,
         serde_json::json!({ "stage": "opening", "family": family }),
@@ -434,60 +453,75 @@ fn updater(app: &AppHandle, timeout: Duration) -> Result<Updater, BoxError> {
 /// A new version, if there is one: asked for quickly, so an offline start isn't held up, then
 /// fetched with time to spare. The updater refuses it unless its signature holds.
 async fn fetch_update(app: &AppHandle) -> Result<Option<(Update, Vec<u8>)>, BoxError> {
-    if updater(app, Duration::from_secs(8))?
-        .check()
-        .await?
-        .is_none()
-    {
-        return Ok(None);
-    }
-    let Some(update) = updater(app, Duration::from_secs(600))?.check().await? else {
+    let Some(mut update) = updater(app, Duration::from_secs(8))?.check().await? else {
         return Ok(None);
     };
+    // The updater's own time is for its question alone: the download has none unless it's
+    // given one here.
+    update.timeout = Some(Duration::from_secs(2 * 60 * 60));
     let bytes = update.download(|_, _| {}, || {}).await?;
     Ok(Some((update, bytes)))
 }
 
 /// Install a downloaded version and start it. On Windows the installer takes over and ends
 /// this app; elsewhere the app is replaced where it stands, and starts again.
-fn install(app: &AppHandle, update: &Update, bytes: &[u8]) {
+fn install(app: &AppHandle, update: &Update, bytes: &[u8]) -> Result<(), String> {
     log(app, &format!("installing {}", update.version));
+    // The app is replaced where it stands, its engine with it. Windows' updater stops the
+    // engine itself, just before the installer (`updater`).
+    #[cfg(not(windows))]
+    stop_engine(app);
     if let Err(error) = update.install(bytes) {
         log(app, &format!("the update couldn't be installed: {error}"));
-        return;
+        return Err(error.to_string());
     }
     log(app, "update installed: restarting");
     stop_engine(app);
-    app.restart();
+    app.restart()
 }
 
 /// Updating on restart: at each start, before the engine, a new version is installed.
 /// Offline, or with nothing new, the app starts as it is.
 async fn update_at_start(app: &AppHandle) {
     let found = async {
-        let Some(update) = updater(app, Duration::from_secs(8))?.check().await? else {
+        let Some(mut update) = updater(app, Duration::from_secs(8))?.check().await? else {
             return Ok::<_, BoxError>(None);
         };
         tell_page(
             app,
             serde_json::json!({ "stage": "updating", "version": update.version }),
         );
-        let bytes =
-            updater(app, Duration::from_secs(600))?
-                .check()
-                .await?
-                .map(|update| async move {
-                    let bytes = update.download(|_, _| {}, || {}).await?;
-                    Ok::<_, BoxError>((update, bytes))
-                });
-        match bytes {
-            Some(fetching) => Ok(Some(fetching.await?)),
-            None => Ok(None),
-        }
+        // Not all here in this long, the family opens as it is: the look ten minutes after
+        // the start fetches it in the background, with time to spare, and offers it.
+        update.timeout = Some(Duration::from_secs(120));
+        let (mut done, mut told) = (0, Instant::now());
+        let bytes = update
+            .download(
+                |more, total| {
+                    done += more;
+                    if told.elapsed() > Duration::from_millis(250) {
+                        told = Instant::now();
+                        tell_page(
+                            app,
+                            serde_json::json!({
+                                "stage": "updating",
+                                "version": update.version,
+                                "done": done,
+                                "total": total,
+                            }),
+                        );
+                    }
+                },
+                || {},
+            )
+            .await?;
+        Ok(Some((update, bytes)))
     }
     .await;
     match found {
-        Ok(Some((update, bytes))) => install(app, &update, &bytes),
+        Ok(Some((update, bytes))) => {
+            let _ = install(app, &update, &bytes); // back here only if it couldn't: said there
+        }
         Ok(None) => log(app, "no update"),
         Err(error) => log(app, &format!("update check failed: {error}")),
     }
@@ -762,7 +796,8 @@ fn main() {
         })
         .setup(|app| {
             let handle = app.handle().clone();
-            let hidden = std::env::args().any(|arg| arg == HIDDEN);
+            let show = fs::remove_file(data_dir(&handle).join(SHOW)).is_ok();
+            let hidden = !show && std::env::args().any(|arg| arg == HIDDEN);
             log(
                 &handle,
                 &format!(

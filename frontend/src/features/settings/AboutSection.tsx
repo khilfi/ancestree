@@ -4,6 +4,7 @@ import {
   useCheckForUpdates,
   useDesktopUpdate,
   useRestartToUpdate,
+  useRunByHand,
 } from "@/api/desktop";
 import { useHealth } from "@/api/queries";
 import { Button } from "@/components/ui/button";
@@ -47,6 +48,8 @@ function Updates({ update, engine }: { update: DesktopUpdate; engine?: string })
 
   let status: string | null = null;
   if (checking) status = "Looking for a new version…";
+  else if (available && update.problem)
+    status = `Version ${available.version} is ready, but couldn't be installed: ${update.problem}`;
   else if (available) status = `Version ${available.version} is ready.`;
   else if (update.problem || check.isError)
     status = `Couldn't check for a new version: ${update.problem ?? check.error?.message}`;
@@ -89,6 +92,7 @@ export function AboutSection() {
   const health = useHealth();
   const about = health.data;
   const desktop = useDesktopUpdate().data;
+  const byHand = useRunByHand();
   const up = about?.database === "up";
   const down = health.isError || about?.database === "down";
 
@@ -123,13 +127,13 @@ export function AboutSection() {
           )}
           {down && (
             <p className="mt-2 max-w-xl text-xs text-muted-foreground">
-              {desktop ? (
-                <>Quit AncesTree from its icon by the clock, then open it again.</>
-              ) : (
+              {byHand ? (
                 <>
                   Is Docker Desktop running? <code>scripts\dev.ps1</code> starts the database and
                   the app.
                 </>
+              ) : (
+                <>Quit AncesTree from its icon by the clock, then open it again.</>
               )}{" "}
               Nothing is lost while it's stopped: your family is safe on disk.
             </p>

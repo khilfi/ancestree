@@ -1,8 +1,15 @@
 import { useState } from "react";
 import { toast } from "sonner";
-import { useSearchPeople, useSetMe } from "@/api/queries";
+import { useSetMe } from "@/api/queries";
 import { useCopy } from "@/app/copy";
 import { PersonAvatar } from "@/components/PersonAvatar";
+import {
+  Command,
+  CommandEmpty,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@/components/ui/command";
 import {
   Dialog,
   DialogContent,
@@ -10,10 +17,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import { showError } from "@/lib/notify";
 import { lifeYears } from "@/lib/people";
-import { useDebounced } from "@/lib/useDebounced";
+import { useFindPeople } from "@/lib/useFindPeople";
 
 /**
  * "Which person are you?": the first thing "Me" asks. Nothing says "your" until
@@ -28,9 +34,8 @@ export function MeDialog({
 }) {
   const [text, setText] = useState("");
   const copy = useCopy(); // a view-only copy: each viewer's own choice
-  const results = useSearchPeople(useDebounced(text.trim(), 150));
+  const { people, results, list } = useFindPeople(text, (person) => person.placeholder);
   const setMe = useSetMe();
-  const people = (results.data ?? []).filter((person) => !person.placeholder);
 
   function choose(id: string, name: string) {
     setMe.mutate(id, {
@@ -58,21 +63,24 @@ export function MeDialog({
               : "Me, at the top right, changes or forgets it any time."}
           </DialogDescription>
         </DialogHeader>
-        <Input
-          autoFocus
-          aria-label="Search for yourself"
-          placeholder="Type your name…"
-          value={text}
-          onChange={(event) => setText(event.target.value)}
-        />
-        <ul className="max-h-72 space-y-0.5 overflow-y-auto" aria-label="People">
-          {people.map((person) => (
-            <li key={person.id}>
-              <button
-                type="button"
+        <Command shouldFilter={false} className="rounded-lg border" {...list}>
+          <CommandInput
+            autoFocus
+            aria-label="Search for yourself"
+            placeholder="Type your name…"
+            value={text}
+            onValueChange={setText}
+          />
+          <CommandList label="People">
+            <CommandEmpty>
+              {results.isFetching ? "Searching…" : "No one by that name."}
+            </CommandEmpty>
+            {people.map((person) => (
+              <CommandItem
+                key={person.id}
+                value={person.id}
                 disabled={setMe.isPending}
-                onClick={() => choose(person.id, person.nickname || person.full_name)}
-                className="flex w-full items-center gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted"
+                onSelect={() => choose(person.id, person.nickname || person.full_name)}
               >
                 <PersonAvatar person={person} size="sm" />
                 <span className="min-w-0 flex-1 truncate">
@@ -80,13 +88,10 @@ export function MeDialog({
                   {person.nickname && <span className="text-faint"> “{person.nickname}”</span>}
                 </span>
                 <span className="text-xs text-faint">{lifeYears(person)}</span>
-              </button>
-            </li>
-          ))}
-          {text.trim() && results.isFetched && people.length === 0 && (
-            <li className="px-2 py-1.5 text-sm text-faint">No one by that name.</li>
-          )}
-        </ul>
+              </CommandItem>
+            ))}
+          </CommandList>
+        </Command>
       </DialogContent>
     </Dialog>
   );

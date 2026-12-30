@@ -32,7 +32,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
+import time
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -42,6 +44,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from pydantic import ValidationError
 
+from ancestree.familyfolder.mirror import RACY_NS
 from ancestree.familyfolder.models import (
     About,
     Change,
@@ -81,7 +84,9 @@ from ancestree.familyfolder.seals import (
     seal_for,
     unseal,
 )
+from ancestree.storage.files import moved
 
+NOT_NEXT = "not the next change set in the record"
 MAY_SEND: set[str] = {"trusted", "contributor"}
 # Those that send anything: a viewer sends its words about people alone, which the
 # keeper's computer takes alone from it.
@@ -90,6 +95,8 @@ HANDOVER = 1  # the way of handing over the keeper this code takes part in, sinc
 # A request to join, or an instruction, at most: a few hundred bytes as the app writes
 # them. Anything larger is refused unread (0.8.0).
 SMALL = 64 * 1024
+# What breaks a line of text, or turns it round.
+_TURNS = re.compile("[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]+")
 # The family folder's own files, the keeper's: what a new keeper's folder holds after a
 # handover, without the offers or relatives' files.
 FAMILY_FOLDER_FILES = (
@@ -101,6 +108,15 @@ FAMILY_FOLDER_FILES = (
     "files/",
     "recovery/",
 )
+# What a file in each of its folders is, and the word its place starts with.
+SIGNED_FOR = {
+    "members": (Kind.MEMBER, "member"),
+    "record": (Kind.RECORD, "record"),
+    "snapshots": (Kind.SNAPSHOT, "snapshot"),
+    "notes": (Kind.NOTE, "note"),
+    "files": (Kind.FILE, "file"),
+    "recovery": (Kind.RECOVERY, "recovery"),
+}
 
 
 def _now() -> str:
@@ -117,7 +133,28 @@ def requested(blob: bytes, device: str) -> JoinRequest:
     ask = JoinRequest.model_validate_json(opened.payload)
     if ask.device != device or bytes.fromhex(ask.sign) != opened.signer:
         raise RefusedError("not signed by the computer asking")
+    try:  # let in with a key nothing can be locked for, no key could be given to anyone after
+        seal_for(bytes.fromhex(ask.dh), b"", b"")
+    except ValueError as error:
+        raise RefusedError("nothing can be locked for its key") from error
     return ask
+
+
+def _looks(path: Path) -> tuple[int, int] | None:
+    """How a file looks, to tell later whether it changed: its size and modified time. None for
+    one that isn't there, or written so recently that it could change again and look the same."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    recent = time.time_ns() - stat.st_mtime_ns < RACY_NS
+    return None if recent else (stat.st_size, stat.st_mtime_ns)
+
+
+def _on_one_line(name: str) -> str:
+    """The name a computer asking to join gives itself, as the app would have taken it: anyone
+    can write the request, and the keeper reads the name beside the code before saying yes."""
+    return " ".join(_TURNS.sub(" ", name).split())[:60].rstrip() or "A computer with no name"
 
 
 def _public(key: Ed25519PrivateKey | X25519PrivateKey) -> bytes:
@@ -200,6 +237,8 @@ class Computer:
         self.waiting: dict[int, list[dict[str, Any]]] = {}  # proposals not answered yet
         self.answers: dict[int, Note] = {}
         self.suspect: dict[str, str] = {}  # files refused so far, and why
+        self.set_aside = ""  # a change set in the folder that isn't to be read
+        self._kept: tuple[str, int] | None = None  # as last saved, and when
 
     # Keeping this computer's own copy
 
@@ -242,8 +281,15 @@ class Computer:
         self.answers = {int(s): Note.model_validate(n) for s, n in saved["answers"].items()}
 
     def save(self) -> None:
-        """This computer's keys and copy of the family, locked on this computer."""
-        write_secret(self.data / "computer.bin", json.dumps(self._saved()).encode())
+        """This computer's keys and copy of the family, locked on this computer. Only when
+        something in it has changed, or the file has: a round comes every minute, and the whole
+        family is in it."""
+        path, saved = self.data / "computer.bin", json.dumps(self._saved()).encode()
+        whole = fingerprint(saved)
+        if path.is_file() and self._kept == (whole, path.stat().st_mtime_ns):
+            return
+        write_secret(path, saved)
+        self._kept = (whole, path.stat().st_mtime_ns)
 
     @classmethod
     def load(cls, folder: Path, data: Path) -> Self:
@@ -262,7 +308,7 @@ class Computer:
         path.parent.mkdir(parents=True, exist_ok=True)
         partial = path.with_name(path.name + ".part")
         partial.write_bytes(blob)
-        os.replace(partial, path)
+        moved(partial, path)
 
     def _read(self, path: Path) -> bytes | None:
         """A file's bytes, or None if it isn't here yet (or only online, while offline)."""
@@ -289,6 +335,33 @@ class Computer:
         epoch = max(self.keys)
         return seal(kind, place, payload, self.sign, self.keys[epoch], epoch)
 
+    def _checks_out(self, relative: str, blob: bytes) -> bool:
+        """Whether a file of the family folder is whole: `family.json` as this family's, any
+        other by its signature, which is made for its place."""
+        try:
+            if relative == "family.json":
+                found = FamilyFile.model_validate_json(blob)
+                return (found.family, found.keeper_sign) == (self.family, self.keeper.hex())
+            folder, *device, name = relative.split("/")
+            kind, word = SIGNED_FOR[folder]
+            stem = name.split(".")[0].split("-")[0]
+            place = "/".join([word, *device, stem if kind == Kind.FILE else str(int(stem))])
+            unseal(blob, place, kind, None if kind == Kind.FILE else {self.keeper}, None)
+        except RefusedError, KeyError, ValueError:
+            return False
+        return True
+
+    def damaged(self) -> list[str]:
+        """The family folder's own files here that aren't whole: every one is read."""
+        found = []
+        for path in sorted(self.folder.rglob("*")):
+            relative = path.relative_to(self.folder).as_posix()
+            if path.is_file() and relative.startswith(FAMILY_FOLDER_FILES):
+                blob = self._read(path)
+                if blob is None or not self._checks_out(relative, blob):
+                    found.append(relative)
+        return found
+
     # Receiving
 
     def receive(self) -> int:
@@ -305,9 +378,38 @@ class Computer:
             self.applied = change.seq
             self.last = fingerprint(blob)
             count += 1
+        if not count and (self.left_behind() or self._one_is_gone()):
+            count = self._start_over()
         self._read_answers()
         self.save()
         return count
+
+    def _opened(self, blob: bytes, seq: int) -> RecordChange:
+        """A change set, checked as the keeper's own and in its place."""
+        _, epoch, _ = peek(blob)
+        opened = unseal(blob, f"record/{seq}", Kind.RECORD, {self.keeper}, self._key(epoch))
+        change = RecordChange.model_validate_json(opened.payload)
+        if change.seq != seq:
+            raise RefusedError("numbered wrongly")
+        return change
+
+    def _start_over(self) -> int:
+        """The record read again from its newest snapshot, by the change sets that went on: just
+        as one keeper's computer took over from another, each may have written one of the same
+        number, and this computer applied the one that didn't. As it was, if that leads no
+        further than here."""
+        kept = (self.state, self.changed, self.applied, self.last)
+        self.state, self.changed = {"people": {}, "members": {}}, {}
+        self.applied, self.last = 0, None
+        self._start_from_snapshot()
+        while (found := self._next_change()) is not None:
+            blob, change = found
+            self._apply(change)
+            self.applied, self.last = change.seq, fingerprint(blob)
+        if self.applied <= kept[2]:
+            self.state, self.changed, self.applied, self.last = kept
+            return 0
+        return self.applied - kept[2]
 
     def _next_change(self) -> tuple[bytes, RecordChange] | None:
         return self._change_at(self.applied + 1, self.last, note=self.role != "removed")
@@ -316,8 +418,12 @@ class Computer:
         self, seq: int, prev: str | None, *, note: bool = False
     ) -> tuple[bytes, RecordChange] | None:
         """Change set `seq` of the record, checked: signed by the keeper and naming the one
-        before it. With `note`, a file refused is noted."""
+        before it. With `note`, a file refused is noted. Of two, as when one keeper's computer
+        took over from another at that moment, the one the record goes on from."""
+        found: list[tuple[bytes, RecordChange]] = []
         for path in sorted((self.folder / "record").glob(f"{seq:08d}-*.chg")):
+            if path.name == self.set_aside:
+                continue
             blob = self._read(path)
             if blob is None:
                 continue
@@ -328,26 +434,66 @@ class Computer:
                 opened = unseal(blob, f"record/{seq}", Kind.RECORD, {self.keeper}, self._key(epoch))
                 change = RecordChange.model_validate_json(opened.payload)
                 if change.seq != seq or change.prev != prev:
-                    raise RefusedError("not the next change set in the record")
+                    raise RefusedError(NOT_NEXT)
             except (RefusedError, ValidationError) as error:
                 if note:
                     self._refused(path, error)
                 continue
             self._cleared(path)
-            return blob, change
-        return None
+            found.append((blob, change))
+        if len(found) > 1:
+            after = self._named_after(seq)
+            found.sort(key=lambda each: fingerprint(each[0]) not in after)
+        return found[0] if found else None
+
+    def _named_after(self, seq: int) -> set[str]:
+        """The change sets that those numbered next name as the one before them."""
+        named: set[str] = set()
+        for path in (self.folder / "record").glob(f"{seq + 1:08d}-*.chg"):
+            blob = self._read(path)
+            if blob is None:
+                continue
+            try:
+                named.add(self._opened(blob, seq + 1).prev or "")
+            except RefusedError, ValidationError:
+                continue
+        return named
+
+    def left_behind(self) -> bool:
+        """Whether the keeper's record carries on from another change set than this computer's
+        newest: the next one's here, the keeper's own, and doesn't follow it. No later one ever
+        will. The keeper came back on a new computer with an older family folder, or while its
+        old computer still published. Said only if reading it again (`_start_over`) doesn't lead
+        there either: a change set between is missing."""
+        following = f"record/{self.applied + 1:08d}-"
+        return any(
+            path.startswith(following) and why == NOT_NEXT for path, why in self.suspect.items()
+        )
+
+    def _one_is_gone(self) -> bool:
+        """Whether the next change set isn't here, though the family as it was later on is: one
+        deleted in Drive that no computer has to put back, say. Nothing after it could be read."""
+        following = (self.folder / "record").glob(f"{self.applied + 1:08d}-*.chg")
+        return not any(following) and any(seq > self.applied for seq, _ in self._snapshots()[:1])
+
+    def _snapshots(self) -> list[tuple[int, Path]]:
+        """The snapshots here, each with its change set's number, the newest first: each holds
+        the whole family, so only the first that serves is read."""
+        found = []
+        for path in sorted((self.folder / "snapshots").glob("*.snap")):
+            try:
+                found.append((int(path.name.split("-")[0]), path))
+            except ValueError:
+                continue
+        return sorted(found, key=lambda each: each[0], reverse=True)
 
     def state_at(self, seq: int) -> dict[str, Any]:
         """The family as the record had it after change set `seq`: from the newest
         snapshot at or before it, then each change set after it, each checked as it's read."""
         best: Snapshot | None = None
-        for path in (self.folder / "snapshots").glob("*.snap"):
-            try:
-                at = int(path.name.split("-")[0])
-            except ValueError:
-                continue
-            blob = self._read(path)
-            if blob is None or at > seq or (best is not None and at <= best.seq):
+        for at, path in self._snapshots():
+            blob = self._read(path) if at <= seq else None
+            if blob is None:
                 continue
             try:
                 _, epoch, _ = peek(blob)
@@ -358,6 +504,7 @@ class Computer:
                 continue
             if snapshot.seq == at:
                 best = snapshot
+                break
         state: dict[str, Any] = (
             json.loads(json.dumps(best.state)) if best else {"people": {}, "members": {}}
         )
@@ -382,13 +529,9 @@ class Computer:
 
     def _start_from_snapshot(self) -> None:
         best: Snapshot | None = None
-        for path in (self.folder / "snapshots").glob("*.snap"):
-            try:
-                seq = int(path.name.split("-")[0])
-            except ValueError:
-                continue
+        for seq, path in self._snapshots():
             blob = self._read(path)
-            if blob is None or (best is not None and seq <= best.seq):
+            if blob is None:
                 continue
             try:
                 _, epoch, _ = peek(blob)
@@ -403,6 +546,7 @@ class Computer:
                 continue
             self._cleared(path)
             best = snapshot
+            break
         if best is not None:
             self.state = json.loads(json.dumps(best.state))
             self.changed = dict(best.changed)
@@ -468,8 +612,13 @@ class Computer:
             self._write(f"files/{name}.bin", self._sealed(Kind.FILE, f"file/{name}", data))
         return name
 
+    def files_kept(self) -> set[str]:
+        """The names of the photos and stories whose sealed copies are here."""
+        return {path.stem for path in (self.folder / "files").glob("*.bin")}
+
     def get_file(self, name: str) -> bytes | None:
-        blob = self._read(self.folder / "files" / f"{name}.bin")
+        path = self.folder / "files" / f"{name}.bin"
+        blob = self._read(path)
         if blob is None:
             return None
         _, epoch, _ = peek(blob)
@@ -477,6 +626,7 @@ class Computer:
         data = unseal(blob, f"file/{name}", Kind.FILE, None, self._key(epoch)).payload
         if file_name(self.naming, data) != name:
             raise RefusedError("not the photo its name says")
+        self._cleared(path)
         return data
 
 
@@ -517,7 +667,11 @@ class Member(Computer):
         computer's whole `family`, made on the record's change set `base`."""
         if self.role not in SENDS:
             raise PermissionError(f"a {self.role} computer doesn't send changes")
+        # Counted, and waiting for its answer, before it's written: were the app to end between
+        # the two, its number would be used twice, and the keeper reads only the first.
         self.sent += 1
+        self.waiting[self.sent] = [change.model_dump() for change in changes]
+        self.save()
         proposal = Proposal(
             seq=self.sent,
             base=self.applied if base is None else base,
@@ -530,8 +684,6 @@ class Member(Computer):
         place = f"inbox/{self.device}/{self.sent}"
         blob = self._sealed(Kind.PROPOSAL, place, proposal.model_dump_json().encode())
         self._write(f"inbox/{self.device}/{self.sent:08d}.prop", blob)
-        self.waiting[self.sent] = [change.model_dump() for change in changes]
-        self.save()
         return self.sent
 
     # Handing over the keeper
@@ -629,6 +781,10 @@ class Keeper(Computer):
         # says of itself, its `base`, which its sender chooses (0.8.0).
         self.before: dict[str, set[int]] = {}
         self.going_up: set[str] = set()  # computers whose new role hasn't gone up to Drive yet
+        # Each of the keeper's files found whole in the folder, and how it looked, there and in
+        # its own copy here: not read again until either looks changed (`repair`).
+        self._whole: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {}
+        self.going: set[str] = set()  # computers being let go, till everyone else has the new key
 
     def _saved(self) -> dict[str, Any]:
         return {
@@ -641,6 +797,7 @@ class Keeper(Computer):
                 for device, seqs in self.before.items()
             },
             "going_up": sorted(self.going_up),
+            "going": sorted(self.going),
         }
 
     def _restore(self, saved: dict[str, Any]) -> None:
@@ -649,6 +806,7 @@ class Keeper(Computer):
         self.decided = set(saved["decided"])
         self.recovery = bytes.fromhex(saved["recovery"])
         self.going_up = set(saved.get("going_up", []))
+        self.going = set(saved.get("going", []))
         if "before" in saved:
             self.before = {device: set(seqs) for device, seqs in saved["before"].items()}
             return
@@ -662,11 +820,26 @@ class Keeper(Computer):
                     self.before[device] = set(made)
 
     def _write(self, relative: str, blob: bytes) -> None:
-        """Everything the keeper writes is also kept here, to put back if it goes missing."""
+        """Everything the keeper writes is also kept here, to put back if it goes missing.
+        Kept here first, and whole: were the app to end between the two, a change set only in
+        the folder would seem another keeper's (`overtaken`), and half a file kept here would
+        be put back over the whole one there (`repair`)."""
+        self._keep(relative, blob)
         super()._write(relative, blob)
+
+    def _keep(self, relative: str, blob: bytes) -> None:
         copy = self.data / "published" / relative
         copy.parent.mkdir(parents=True, exist_ok=True)
-        copy.write_bytes(blob)
+        # Made beside published/, never in it: whatever is there is put back.
+        partial = self.data / f"{copy.name}.part"
+        try:
+            partial.write_bytes(blob)
+            with partial.open("rb+") as written:
+                os.fsync(written.fileno())  # or a power cut could leave its name on nothing
+            moved(partial, copy)
+        except OSError:
+            partial.unlink(missing_ok=True)
+            raise
 
     @classmethod
     def start(cls, folder: Path, data: Path, name: str, family: str = "") -> tuple[Keeper, str]:
@@ -678,12 +851,7 @@ class Keeper(Computer):
         keeper.keys = {1: os.urandom(32)}
         keeper.naming = os.urandom(32)
         keeper.role = "keeper"
-        found = FamilyFile(
-            family=keeper.family,
-            keeper_sign=keeper.keeper.hex(),
-            keeper_dh=_public(keeper.dh).hex(),
-        )
-        keeper._write("family.json", found.model_dump_json(indent=2).encode())
+        keeper._write("family.json", keeper._family_file())
         keeper.known[keeper.device] = Known(
             name=name, role="keeper", sign=keeper.keeper.hex(), dh=_public(keeper.dh).hex()
         )
@@ -694,9 +862,26 @@ class Keeper(Computer):
         keeper.publish([Joined(device=keeper.device, name=name, role="keeper")])
         return keeper, code
 
+    def _family_file(self) -> bytes:
+        found = FamilyFile(
+            family=self.family,
+            keeper_sign=self.keeper.hex(),
+            keeper_dh=_public(self.dh).hex(),
+        )
+        return found.model_dump_json(indent=2).encode()
+
     def _write_member(self, device: str) -> None:
         known = self.known[device]
-        known.version += 1
+        # After any written before the app ended, uncounted, or by the computer that kept the
+        # family before, just as this one took over: its computer passes over a second one with
+        # the same number.
+        numbers = {
+            int(path.stem)
+            for folder in (self.data / "published", self.folder)
+            for path in (folder / "members" / device).glob("*.mem")
+            if path.stem.isdigit()
+        }
+        known.version = max(known.version, *numbers, 0) + 1
         locked = None
         if known.role != "removed":
             ring = KeyRing(
@@ -758,20 +943,40 @@ class Keeper(Computer):
         self._write(written, blob)
         return written
 
-    def new_recovery(self) -> tuple[str, list[str]]:
-        """A new recovery code, for one lost or seen by someone else: the keeper's keys locked
-        with it in a new recovery file, the newest, which a new computer opens. The code, and
-        the older recovery files, locked with the old code: to take out of the folder once the
-        new one is there."""
-        older = sorted(
+    def recovery_files(self) -> list[str]:
+        """The recovery files in the folder: to take out of it once a newer one, locked with a
+        new code, is there."""
+        return sorted(
             path.relative_to(self.folder).as_posix()
             for path in (self.folder / "recovery").glob("*.bin")
         )
-        code = recovery_code()
+
+    def new_recovery(self, code: str = "") -> tuple[str, list[str]]:
+        """A new recovery code, for one lost or seen by someone else: the keeper's keys locked
+        with it in a new recovery file, the newest, which a new computer opens. The code, given
+        or made here, and the older recovery files, locked with the old one: to take out of the
+        folder once the new one is there. The code counts from when its key is kept here; were
+        the app to end before its file is written, `lock_recovery` writes it."""
+        older = self.recovery_files()
+        code = code or recovery_code()
         self.recovery = recovery_key(code, self.family)
-        self._write_recovery()
         self.save()
+        self._write_recovery()
         return code, older
+
+    def opened_by(self, code: str) -> bool:
+        """Whether a recovery code is the one in use."""
+        return recovery_key(code, self.family) == self.recovery
+
+    def lock_recovery(self) -> None:
+        """The newest recovery file, locked with the code in use: written now if it isn't."""
+        version = max(self._recovery_versions(), default=0)
+        newest = f"recovery/{version:06d}.bin"
+        blob = self._read(self.data / "published" / newest) or self._read(self.folder / newest)
+        try:
+            unseal(blob or b"", f"recovery/{version}", Kind.RECOVERY, {self.keeper}, self.recovery)
+        except RefusedError:
+            self._write_recovery()
 
     def forget(self, relative: str) -> None:
         """A file of the keeper's taken out of the folder for good: not put back by repair."""
@@ -804,6 +1009,21 @@ class Keeper(Computer):
         if adopted:
             self.save()
 
+    def short(self) -> bool:
+        """Whether the record here has a gap: a change set of the keeper's numbered past the last
+        that could be applied. Kept on from here, the record would split in two."""
+        for path in (self.folder / "record").glob("*.chg"):
+            number = path.name.split("-")[0]
+            blob = self._read(path) if number.isdigit() and int(number) > self.applied else None
+            if blob is None:
+                continue
+            try:
+                unseal(blob, f"record/{int(number)}", Kind.RECORD, {self.keeper}, None)
+            except RefusedError:
+                continue
+            return True
+        return False
+
     def overtaken(self) -> bool:
         """Whether the record has moved on without this computer: a change set signed with the
         keeper's key that this computer didn't write, numbered as its newest or after. The
@@ -828,6 +1048,103 @@ class Keeper(Computer):
                 continue  # not the keeper's: refused by every computer, put right by repair
             return True
         return False
+
+    def record_names(self) -> set[str]:
+        """The change sets this computer's record is made of, by their files' names: from its
+        newest back, each naming the one before it. Its own, and those it read, as all are of
+        before it came back with the recovery code. As far back as they're here."""
+        names: set[str] = set()
+        seq, last = self.applied, self.last
+        while seq and last:
+            name = f"{seq:08d}-{last[:8]}.chg"
+            blob = self._read(self.folder / "record" / name) or b""
+            try:
+                before = self._opened(blob, seq).prev
+            except RefusedError, ValidationError:
+                break
+            if fingerprint(blob) != last:
+                break
+            names.add(name)
+            seq, last = seq - 1, before
+        return names
+
+    @staticmethod
+    def _keeps(change: RecordChange) -> str:
+        """The computer a change set says keeps the family from there, brought back with the
+        recovery code or handed the family; "" if it says no such thing."""
+        said = [op for op in change.changes if op.op == "joined" and op.role == "keeper"]
+        return said[-1].device if said else ""
+
+    def brought_back(self, offered: str) -> bool:
+        """Whether the record moved on as the keeper came back on another computer, with the
+        recovery code, and not as `offered`'s computer took the family it's offered: that one's
+        word takes its old place, as a relative, off the list too."""
+        for path in sorted((self.folder / "record").glob("*.chg")):
+            number = path.name.split("-")[0]
+            if not number.isdigit() or int(number) < self.applied:
+                continue
+            if (self.data / "published" / "record" / path.name).is_file():
+                continue
+            blob = self._read(path)
+            try:
+                change = self._opened(blob or b"", int(number))
+            except RefusedError, ValidationError:
+                continue
+            if self._keeps(change):
+                gone = {op.device for op in change.changes if op.op == "removed"}
+                return offered not in gone
+        return False
+
+    def latecomers(self) -> tuple[int, list[Path]] | None:
+        """What the computer that kept the family before wrote just as this one took over, not
+        having heard yet: the number of this one's word that it keeps the family, and the change
+        sets of that number, and after, that aren't its own. None when it isn't so: another
+        computer has taken over since, and this one is to stop (`overtaken`). Of two that took
+        over at the same moment, each not having heard of the other, the one whose word has the
+        lower fingerprint keeps the family: both find the same."""
+        mine = self.data / "published" / "record"
+        for path in sorted(mine.glob("*.chg"), reverse=True):
+            try:
+                said = path.read_bytes()
+                word = self._opened(said, int(path.name.split("-")[0]))
+            except OSError, ValueError, RefusedError, ValidationError:
+                continue
+            if self._keeps(word) == self.device:
+                break
+        else:
+            return None
+        late: list[Path] = []
+        beside = False
+        for path in sorted((self.folder / "record").glob("*.chg")):
+            try:
+                seq = int(path.name.split("-")[0])
+            except ValueError:
+                continue
+            blob = self._read(path) if seq >= word.seq else None
+            if blob is None or (mine / path.name).is_file():
+                continue
+            try:
+                change = self._opened(blob, seq)
+            except RefusedError, ValidationError:
+                continue
+            at_once = seq == word.seq and change.prev == word.prev
+            if self._keeps(change) and not (at_once and fingerprint(said) < fingerprint(blob)):
+                return None
+            beside = beside or at_once
+            late.append(path)
+        return (word.seq, late) if beside else None
+
+    def say_again(self) -> str:
+        """This computer's word that it keeps the family, its last change set, said again after
+        what the computer before it wrote at the same moment, which comes in; the file it was
+        in, to take out of the folder."""
+        [path] = (self.data / "published" / "record").glob(f"{self.applied:08d}-*.chg")
+        word = self._opened(path.read_bytes(), self.applied)
+        self.applied, self.last, self.set_aside = self.applied - 1, word.prev, path.name
+        self.receive()
+        self._know_members()  # whom it let in, or gave another role
+        self.publish([Joined(device=self.device, name=self.known[self.device].name, role="keeper")])
+        return f"record/{path.name}"
 
     def publish(self, changes: list[RecordOp], source: Source | None = None) -> int:
         """Add a change set to the record, for every computer in the family."""
@@ -869,7 +1186,7 @@ class Keeper(Computer):
             try:
                 ask = requested(blob, device)
                 context = b"join " + device.encode()
-                name = open_for(self.dh, bytes.fromhex(ask.name), context).decode()
+                name = _on_one_line(open_for(self.dh, bytes.fromhex(ask.name), context).decode())
                 code = join_code(self.keeper, bytes.fromhex(ask.sign), bytes.fromhex(ask.dh))
             except (RefusedError, ValidationError, ValueError) as error:
                 self._refused(path, error)
@@ -881,7 +1198,11 @@ class Keeper(Computer):
     def admit(self, ask: Asking, role: Role) -> None:
         """Let a computer in, once its owner has read out the same code as this one shows."""
         self.known[ask.device] = Known(name=ask.name, role=role, sign=ask.sign, dh=ask.dh)
-        self._write_member(ask.device)
+        try:
+            self._write_member(ask.device)
+        except OSError, ValueError:
+            del self.known[ask.device]  # not let in: still asking
+            raise
         self.publish([Joined(device=ask.device, name=ask.name, role=role)])
 
     def change_role(self, device: str, role: Role) -> int:
@@ -916,13 +1237,29 @@ class Keeper(Computer):
         return int(member.get("since", 0))
 
     def remove(self, device: str) -> None:
-        """Let a computer go: a new family key for everyone else, so it can't read what follows."""
+        """Let a computer go: a new family key for everyone else, so it can't read what follows.
+        The key is kept before anyone is given it, with who is going: if the disk fills or the
+        app ends half-way, `let_go` carries on, or some computers would never have the key."""
         self.known[device].role = "removed"
         self.keys[max(self.keys) + 1] = os.urandom(32)
+        self.going.add(device)
+        self.save()
+        self.let_go()
+
+    def let_go(self) -> None:
+        """The new key for everyone who stays, and the word that a computer has gone: again
+        from the start, if it was stopped half-way."""
+        if not self.going:
+            return
         for other in self.known:
             self._write_member(other)
         self._write_recovery()
-        self.publish([Removed(device=device)])
+        gone, self.going = self.going, set()
+        try:
+            self.publish([Removed(device=device) for device in sorted(gone)])
+        except BaseException:
+            self.going = gone
+            raise
 
     # Proposals
 
@@ -1074,17 +1411,38 @@ class Keeper(Computer):
     # Looking after the folder
 
     def repair(self) -> list[str]:
-        """Put back whatever the keeper wrote that's gone from the folder, or changed there."""
+        """Put back whatever the keeper wrote that's gone from the folder, or changed there.
+        Every file is read the first time after the app starts, then only one that looks
+        changed since: this runs every minute, and the folder holds every photo. A keeper back
+        with the recovery code wrote none of what was there before it: all of it is its own to
+        put back from now on, as it is of one the family was handed to. Only a copy kept here
+        that's whole is put back: one a power cut left damaged is made good from the folder."""
+        if not (self.data / "published" / "family.json").is_file():
+            self.adopt_folder()
         restored: list[str] = []
+        whole: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {}
         published = self.data / "published"
         for copy in sorted(published.rglob("*")):
             if not copy.is_file():
                 continue
             relative = copy.relative_to(published).as_posix()
-            original = copy.read_bytes()
-            if self._read(self.folder / relative) != original:
-                Computer._write(self, relative, original)
-                restored.append(relative)
+            there, kept = _looks(self.folder / relative), _looks(copy)
+            looks = (there, kept) if there is not None and kept is not None else None
+            if looks is None or looks != self._whole.get(relative):
+                original, there_now = copy.read_bytes(), self._read(self.folder / relative)
+                if relative == "family.json" and not self._checks_out(relative, original):
+                    original = self._family_file()  # all of it is in the keeper's keys
+                    self._keep(relative, original)
+                if there_now != original:
+                    if self._checks_out(relative, original):
+                        Computer._write(self, relative, original)
+                        restored.append(relative)
+                    elif there_now is not None and self._checks_out(relative, there_now):
+                        self._keep(relative, there_now)  # it's the one kept here that's damaged
+                    continue
+            if looks is not None:
+                whole[relative] = looks
+        self._whole = whole
         return restored
 
     # Handing over the keeper
@@ -1200,10 +1558,10 @@ class Keeper(Computer):
         self._cleared(path)
         return about
 
-    def taken_over(self, offers: set[str]) -> TookOver | None:
+    def taken_over(self, offers: set[str]) -> tuple[str, TookOver] | None:
         """The new keeper's word, from a relative's own folder, that it took the family on one
         of `offers`, those this computer made: signed with the keeper's key, which no other
-        computer had but the one it was offered to."""
+        computer had but the one it was offered to. The relative it was, and what it says."""
         for path in sorted((self.folder / "took").glob("*.bin")):
             blob = self._read(path)
             if blob is None:
@@ -1215,7 +1573,21 @@ class Keeper(Computer):
                 self._refused(path, error)
                 continue
             if took.offer in offers:
-                return took
+                return path.stem, took
+        return None
+
+    def own_word(self, device: str = "") -> tuple[str, TookOver] | None:
+        """This computer's own word that it took the family, in its copy of the folder: the
+        relative it was, and what it says; None if it wrote none. `device`: that relative, where
+        it's known; the words of handovers from before may be here too."""
+        for path in sorted((self.folder / "took").glob(f"{device or '*'}.bin")):
+            try:
+                opened = unseal(
+                    path.read_bytes(), f"took/{path.stem}", Kind.TOOK, {self.keeper}, None
+                )
+                return path.stem, TookOver.model_validate_json(opened.payload)
+            except OSError, RefusedError, ValidationError:
+                continue
         return None
 
     def write_took(self, device: str, offer: str, folder: str) -> None:
@@ -1228,14 +1600,16 @@ class Keeper(Computer):
 
     @classmethod
     def take_over(
-        cls, member: Member, offer: Offer, name: str, *, new_code: bool
+        cls, member: Member, offer: Offer, name: str, folder: Path, data: Path, *, new_code: bool
     ) -> tuple[Keeper, str]:
         """The keeper, on the computer the family was offered to: the keeper's keys, list and
         answers from the offer; the old keeper let in under the identity it offered; this
         computer's old place as a relative off the list; and the record told at once, so the
         old keeper stops. Another person's computer gets a new recovery code, which the old
-        one no longer opens; the code, or "" for a computer of the keeper's own."""
-        keeper = cls(member.folder, member.data)
+        one no longer opens; the code, or "" for a computer of the keeper's own. All of it in
+        `folder`, a copy of the family folder's files, and `data`: the relative's own part stays
+        as it is until this is put in its place."""
+        keeper = cls(folder, data)
         keeper.family, keeper.keeper = member.family, member.keeper
         keeper._take_keys(offer.keys)
         keeper.role = "keeper"
@@ -1271,13 +1645,19 @@ class Keeper(Computer):
 
     def adopt_folder(self) -> None:
         """Every file of the family folder here, as this computer's own to put back: the new
-        keeper's, whose family folder it is now, all of it."""
+        keeper's, whose family folder it is now, all of it. `family.json` last: with it kept,
+        the rest is (`repair`). Not what's numbered after the record as this computer has it,
+        which would be another keeper's."""
         for path in sorted(self.folder.rglob("*")):
             relative = path.relative_to(self.folder).as_posix()
-            if path.is_file() and relative.startswith(FAMILY_FOLDER_FILES):
-                copy = self.data / "published" / relative
-                copy.parent.mkdir(parents=True, exist_ok=True)
-                copy.write_bytes(path.read_bytes())
+            if not path.is_file() or not relative.startswith(FAMILY_FOLDER_FILES):
+                continue
+            number = path.name.split("-")[0]
+            if relative.startswith("record/") and number.isdigit() and int(number) > self.applied:
+                continue
+            if relative != "family.json":
+                self._keep(relative, path.read_bytes())
+        self._keep("family.json", self._family_file())
 
     @staticmethod
     def opens(family: bytes, recovery: bytes, version: int, code: str) -> bool:
@@ -1310,19 +1690,24 @@ class Keeper(Computer):
         keeper._take_keys(Recovery.model_validate_json(opened.payload))
         keeper.role = "keeper"
         keeper.receive()
-        for device, info in keeper.state["members"].items():
-            member = keeper._newest_member_file(device)
+        keeper._know_members()
+        keeper._remember_answers()
+        keeper.save()
+        return keeper
+
+    def _know_members(self) -> None:
+        """The family's computers, as the record and their newest member files have them. One the
+        record says has gone has: the new keeper's place as a relative goes by the record alone."""
+        for device, info in self.state["members"].items():
+            member = self._newest_member_file(device)
             if member is not None:
-                keeper.known[device] = Known(
+                self.known[device] = Known(
                     name=info["name"],
-                    role=member.role,
+                    role="removed" if info["role"] == "removed" else member.role,
                     sign=member.sign,
                     dh=member.dh,
                     version=member.version,
                 )
-        keeper._remember_answers()
-        keeper.save()
-        return keeper
 
     def _newest_member_file(self, device: str) -> MemberFile | None:
         newest: MemberFile | None = None

@@ -77,8 +77,9 @@ export function megabytes(bytes: number): string {
 }
 
 /** A size as the guide says it: in megabytes, or past a thousand of them in gigabytes,
- *  "8.2 GB". */
+ *  "8.2 GB". A small island's is "under 1 MB", never "0 MB". */
 export function sizeOf(bytes: number): string {
+  if (bytes > 0 && bytes < 500_000) return "under 1 MB";
   return bytes >= 999_500_000 ? `${(bytes / 1e9).toFixed(1)} GB` : megabytes(bytes);
 }
 

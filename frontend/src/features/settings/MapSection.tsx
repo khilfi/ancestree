@@ -327,7 +327,7 @@ export function MapSection() {
             ? ""
             : ` in ${packs.data?.countries?.find((country) => country.key === key)?.title ?? key}`}{" "}
           placed on the map more exactly, as{" "}
-          {key === "world" ? "the world's postcodes" : "its places"} came. Undo takes them back.
+          {key === "world" ? "the world's postcodes" : "its places"} came.
         </p>
       ))}
       {packs.data && (

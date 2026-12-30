@@ -31,6 +31,13 @@ export function useDesktopUpdate() {
   });
 }
 
+/** Whether this is AncesTree run by hand by whoever works on it, whose advice may name its
+ *  scripts. Never a release: its engine may be gone before it has said it's the desktop app's. */
+export function useRunByHand(): boolean {
+  const desktop = useDesktopUpdate().data;
+  return import.meta.env.DEV && !desktop;
+}
+
 /** Ask the app to look for a new version now. */
 export function useCheckForUpdates() {
   const client = useQueryClient();
@@ -50,7 +57,7 @@ export interface DesktopFamily {
   id: string;
   name: string;
   open: boolean;
-  role: "keeper" | "member" | "";
+  role: "keeper" | "member" | "waiting" | "removed" | "";
   in_step: string | null;
   added: string;
   example?: boolean; // the example family: made up, to look around in

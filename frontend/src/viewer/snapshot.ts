@@ -61,10 +61,25 @@ export type Sealed = { format: number; gzip?: string; locked?: Lock };
 
 export class WrongPasswordError extends Error {}
 
-/** The family in the page (`<script id="ancestree-copy">`), or null when it's missing. */
+/** A file that lost part of itself on the way: sent again, it opens. */
+export class DamagedError extends Error {
+  constructor() {
+    super(
+      "This file is damaged, or it didn't arrive whole, so the family tree can't be shown. " +
+        "Ask whoever sent it to send it again.",
+    );
+  }
+}
+
+/** The family in the page (`<script id="ancestree-copy">`), or null when it's missing, or cut
+ *  short. */
 export function readSealed(): Sealed | null {
   const text = document.getElementById("ancestree-copy")?.textContent;
-  return text ? (JSON.parse(text) as Sealed) : null;
+  try {
+    return text ? (JSON.parse(text) as Sealed) : null;
+  } catch {
+    return null;
+  }
 }
 
 export function bytes(base64: string): Uint8Array<ArrayBuffer> {
@@ -74,10 +89,24 @@ export function bytes(base64: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
+function unpacked(base64: string | undefined): Uint8Array<ArrayBuffer> {
+  try {
+    if (base64) return bytes(base64);
+  } catch {
+    // Not base64 any more.
+  }
+  throw new DamagedError();
+}
+
 async function gunzip(data: Uint8Array<ArrayBuffer>): Promise<string> {
   const packed = new Response(data).body as ReadableStream<Uint8Array<ArrayBuffer>>;
   return new Response(packed.pipeThrough(new DecompressionStream("gzip"))).text();
 }
+
+/** The lock can't tell a wrong password from a damaged file. */
+const NOT_OPENED =
+  "That isn't the password. Capital letters and spaces count. If you're sure of it, the file may " +
+  "be damaged: ask for it again.";
 
 /** The same as below, in plain JavaScript: some browsers keep WebCrypto from a page opened from a
  *  file, such as Chrome on Android for a copy from a chat app. A few seconds slower. */
@@ -89,7 +118,7 @@ async function unlockByHand(lock: Lock, password: string): Promise<Uint8Array<Ar
   try {
     return new Uint8Array(gcm(key, bytes(lock.iv)).decrypt(bytes(lock.data)));
   } catch {
-    throw new WrongPasswordError("That isn't the password.");
+    throw new WrongPasswordError(NOT_OPENED);
   }
 }
 
@@ -117,7 +146,7 @@ async function unlock(lock: Lock, password: string): Promise<Uint8Array<ArrayBuf
     );
     return new Uint8Array(plain);
   } catch {
-    throw new WrongPasswordError("That isn't the password.");
+    throw new WrongPasswordError(NOT_OPENED);
   }
 }
 
@@ -127,10 +156,17 @@ export async function openCopy(sealed: Sealed, password?: string): Promise<CopyS
   if (sealed.locked) {
     if (password === undefined) throw new WrongPasswordError("This copy is locked.");
     data = await unlock(sealed.locked, password);
-  } else if (sealed.gzip) {
-    data = bytes(sealed.gzip);
   } else {
-    throw new Error("This copy is damaged: the family isn't in it.");
+    data = unpacked(sealed.gzip);
   }
-  return JSON.parse(await gunzip(data)) as CopySnapshot;
+  if (typeof DecompressionStream === "undefined") {
+    throw new Error(
+      "This browser is too old to open the family tree. Update it, or open the file with Chrome.",
+    );
+  }
+  try {
+    return JSON.parse(await gunzip(data)) as CopySnapshot;
+  } catch {
+    throw new DamagedError();
+  }
 }

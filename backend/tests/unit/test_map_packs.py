@@ -80,7 +80,7 @@ class Release:
         wanted = request.get_header("Range")
         self.asked.append(wanted)
         start = int(wanted.removeprefix("bytes=").rstrip("-")) if wanted else 0
-        if start > len(self.content):
+        if wanted and start >= len(self.content):  # as GitHub answers: nothing's there
             raise urllib.error.HTTPError(request.full_url, 416, "Range Not Satisfiable", {}, None)  # type: ignore[arg-type]
         body = self.content[start:]
         cut, self.break_at = self.break_at, None
@@ -140,6 +140,26 @@ def test_a_broken_connection_carries_on_where_it_stopped(release: Release, tmp_p
     assert kept.read_bytes() == CONTENT
     assert release.asked == [None, "bytes=40000-"]
     assert waits == [5]
+
+
+def test_a_pack_that_all_came_is_kept_without_fetching_it_again(
+    release: Release, tmp_path: Path
+) -> None:
+    """AncesTree closed as the last of it was checked, or its name was refused: the server, asked
+    for what's past its end, says there's none, and the whole pack was fetched again."""
+    pack = made_up(CONTENT)
+    (tmp_path / f"{pack.name}.part").write_bytes(CONTENT)
+    kept = fetch(pack, tmp_path, lambda done, total: None, pause=lambda seconds: None)
+    assert kept.read_bytes() == CONTENT
+    assert release.asked == [f"bytes={len(CONTENT)}-"]
+
+
+def test_a_part_longer_than_its_pack_is_fetched_afresh(release: Release, tmp_path: Path) -> None:
+    pack = made_up(CONTENT)
+    (tmp_path / f"{pack.name}.part").write_bytes(CONTENT + b"more")
+    kept = fetch(pack, tmp_path, lambda done, total: None, pause=lambda seconds: None)
+    assert kept.read_bytes() == CONTENT
+    assert release.asked == [f"bytes={len(CONTENT) + 4}-", None]
 
 
 def test_a_pack_that_doesnt_match_its_pin_is_refused(release: Release, tmp_path: Path) -> None:
@@ -295,6 +315,24 @@ def test_a_failed_fetch_says_why_and_can_be_tried_again(tmp_path: Path) -> None:
         store.fetching["world"].error == "The world didn't match its fingerprint, so it wasn't kept"
     )
     assert store.start(world)  # asked again, it tries again
+
+
+def test_a_pack_in_use_never_stops_the_family_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An earlier build's, still open in a virus scanner as AncesTree starts: it goes the next
+    time. The family didn't open for it."""
+    for name in ("world-20250101.pmtiles", "malaysia-20250101.pmtiles"):
+        (tmp_path / name).write_bytes(b"x")
+    unlink = Path.unlink
+
+    def in_use(self: Path, missing_ok: bool = False) -> None:
+        if self.name.startswith("malaysia"):
+            raise PermissionError(13, "The process cannot access the file")
+        unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", in_use)
+    assert PackStore(tmp_path).tidy() == ["world-20250101.pmtiles"]
 
 
 def test_packs_of_an_earlier_build_are_tidied_away(tmp_path: Path) -> None:

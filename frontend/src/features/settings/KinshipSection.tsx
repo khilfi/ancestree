@@ -1,7 +1,7 @@
 import { PlusIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { useFamilyFolder } from "@/api/familyFolder";
+import { useKeepersAlone } from "@/api/familyFolder";
 import { useKinshipSettings, useSaveKinshipSettings } from "@/api/queries";
 import type { KinshipSettings } from "@/api/types";
 import { Button } from "@/components/ui/button";
@@ -28,23 +28,27 @@ function tidy(titles: string[]): string[] {
 /** Settings → Kinship → Malay birth-order titles: the family's titles for uncles and
  *  aunts. The words' language is set where it's seen, in the relationship finder's
  *  answer and the dictionary. On a relative's computer the titles are the
- *  family's, set by the keeper: shown, not changed (0.3.1). */
+ *  family's, set by the keeper: shown, not changed (0.3.1); nor on the keeper's while it offers
+ *  the family to another computer, as the bar at the top says. */
 export function KinshipSection() {
   const settings = useKinshipSettings();
   const save = useSaveKinshipSettings();
-  const keepers = useFamilyFolder().data?.setup === "member";
+  const keepers = useKeepersAlone();
   const [titles, setTitles] = useState<string[]>([]);
   const [youngest, setYoungest] = useState("");
 
   const saved = settings.data;
+  const savedTitles = saved?.titles;
+  const savedYoungest = saved?.youngest;
+  // By the titles alone: a language switched elsewhere leaves what's being typed.
   useEffect(() => {
-    if (saved) {
-      setTitles(saved.titles?.length ? saved.titles : [""]);
-      setYoungest(saved.youngest);
+    if (savedYoungest !== undefined) {
+      setTitles(savedTitles?.length ? savedTitles : [""]);
+      setYoungest(savedYoungest);
     }
-  }, [saved]);
+  }, [savedTitles, savedYoungest]);
 
-  function store(next: KinshipSettings, done: string) {
+  function store(next: Partial<KinshipSettings>, done: string) {
     save.mutate(next, { onSuccess: () => toast.success(done), onError: showError });
   }
 
@@ -68,7 +72,7 @@ export function KinshipSection() {
             Malay calls uncles and aunts by their own place among their brothers and sisters: Pak
             Long, Mak Ngah, Pak Lang … Pak Su. The titles after the third differ by region and
             family,{" "}
-            {keepers
+            {keepers === "keeper"
               ? "so the family's keeper sets them, for everyone: they arrive here from the family folder."
               : "so set your family's here."}{" "}
             A place without a title is Pak Cik or Mak Cik.
@@ -90,7 +94,7 @@ export function KinshipSection() {
                 lang="ms"
                 value={title}
                 maxLength={20}
-                disabled={keepers}
+                disabled={keepers !== null}
                 onChange={(event) =>
                   setTitles((now) => now.map((t, i) => (i === index ? event.target.value : t)))
                 }
@@ -117,7 +121,7 @@ export function KinshipSection() {
               lang="ms"
               value={youngest}
               maxLength={20}
-              disabled={keepers}
+              disabled={keepers !== null}
               onChange={(event) => setYoungest(event.target.value)}
             />
           </div>
@@ -134,10 +138,7 @@ export function KinshipSection() {
             disabled={!changed || save.isPending}
             onClick={() =>
               saved &&
-              store(
-                { ...saved, titles: tidy(titles), youngest: last },
-                "Saved the birth-order titles.",
-              )
+              store({ titles: tidy(titles), youngest: last }, "Saved the birth-order titles.")
             }
           >
             Save titles

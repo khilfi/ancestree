@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useFillIn, useSearchPeople } from "@/api/queries";
+import { useFillIn } from "@/api/queries";
 import type { Gender, GraphPerson, RelativeAdded } from "@/api/types";
 import { PersonAvatar } from "@/components/PersonAvatar";
 import { Button } from "@/components/ui/button";
@@ -21,7 +21,7 @@ import {
 import { useFeedback } from "@/features/person/useFeedback";
 import { showError } from "@/lib/notify";
 import { lifeYears } from "@/lib/people";
-import { useDebounced } from "@/lib/useDebounced";
+import { useFindPeople } from "@/lib/useFindPeople";
 import { FloatingCard } from "./FloatingCard";
 import type { Point } from "./rings";
 import { shortName } from "./words";
@@ -49,7 +49,7 @@ export function UnknownParentCard({
   const [name, setName] = useState("");
   const [gender, setGender] = useState<Gender>("unknown");
   const [text, setText] = useState("");
-  const results = useSearchPeople(useDebounced(text.trim(), 200));
+  const { people, results, list } = useFindPeople(text);
   const fill = useFillIn(id);
   const feedback = useFeedback();
   const names = listed(kids.map(shortName));
@@ -113,7 +113,7 @@ export function UnknownParentCard({
         </form>
       )}
       {mode === "existing" && (
-        <Command shouldFilter={false} className="rounded-lg border">
+        <Command shouldFilter={false} className="rounded-lg border" {...list}>
           <CommandInput
             autoFocus
             placeholder="Search by name…"
@@ -122,10 +122,11 @@ export function UnknownParentCard({
           />
           <CommandList className="max-h-52">
             <CommandEmpty>{results.isFetching ? "Searching…" : "No one found."}</CommandEmpty>
-            {(results.data ?? []).map((found) => (
+            {people.map((found) => (
               <CommandItem
                 key={found.id}
                 value={found.id}
+                disabled={fill.isPending}
                 onSelect={() => fill.mutate({ existing: found.id }, done)}
               >
                 <PersonAvatar person={found} size="sm" />

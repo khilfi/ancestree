@@ -172,6 +172,26 @@ describe("fanLayout", () => {
     ]);
   });
 
+  it("keeps a birth parent's side for them when there's an adoptive parent too", () => {
+    // Two fathers, by birth and by adoption: his mother still has her side.
+    const raised = { ...parent("a-raised-him", "cucu"), kind: "adoptive" };
+    const both = {
+      ...graph,
+      people: [...graph.people, person("a-raised-him", "male")],
+      links: [raised, ...graph.links],
+    };
+    const { points } = fanLayout(both, "cucu", 3, null);
+    expect(at(points, "ali").x).toBeLessThan(0);
+    expect(at(points, "wife").x).toBeGreaterThan(0);
+    expect(points.has("a-raised-him")).toBe(false); // two sides, both taken
+
+    // Where a side is free, he has it.
+    const without = both.links.filter((link) => link.source !== "ali" || link.type !== "parent");
+    const alone = fanLayout({ ...both, links: without }, "cucu", 3, null);
+    expect(at(alone.points, "a-raised-him").x).toBeLessThan(0);
+    expect(at(alone.points, "wife").x).toBeGreaterThan(0);
+  });
+
   it("stands the person's children in a row beneath, eldest first", () => {
     // Siti born before Ali: she stands on the left.
     const born = (id: string) => ({ siti: 1950, ali: 1955 })[id] ?? null;

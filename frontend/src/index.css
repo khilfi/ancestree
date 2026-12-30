@@ -4,6 +4,9 @@
 @import "@fontsource-variable/geist";
 
 @custom-variant dark (&:is(.dark *));
+/* In a panel too short for its heading and what's under it (`[container-type:size]`): a small
+   laptop's zoomed to 200%, a phone's on its side, or its words made twice as big. */
+@custom-variant short (@container (max-height: 24rem));
 
 html,
 body,
@@ -480,6 +483,31 @@ body > .mdxeditor-popup-container {
   height: auto;
 }
 
+/* A Windows contrast theme draws over every background, and with it what only a background says:
+   the view, tab or language chosen, and what's switched on. The theme's own colours for what's
+   chosen say it there. The bars of the timeline and of the charts keep their own colours
+   (`forced-color-adjust-none`, on each). Outside Tailwind's layers, as Print's rules below. */
+@media (forced-colors: active) {
+  a[aria-current="page"],
+  [role="tab"][aria-selected="true"],
+  button[aria-pressed="true"] {
+    background-color: Highlight;
+    color: HighlightText;
+    /* Else the theme puts a box of the page's colour behind the words, which are that colour. */
+    forced-color-adjust: none;
+  }
+  :is([data-slot="switch"], [data-slot="radio-group-item"])[data-state="checked"] {
+    background-color: Highlight;
+  }
+  [data-slot="switch-thumb"] {
+    background-color: ButtonText;
+  }
+  [data-slot="switch"][data-state="checked"] > [data-slot="switch-thumb"],
+  [data-slot="radio-group-indicator"] > span {
+    background-color: HighlightText;
+  }
+}
+
 /* The guide's Print: the section alone, at its full length, without the window around
    it or the guide's own contents and bar. These rules sit outside Tailwind's layers, so they
    come before its classes on the same elements. */
@@ -496,9 +524,32 @@ body > .mdxeditor-popup-container {
   }
 }
 
+/* The recovery code's Print: its sheet alone, without the app behind it or its buttons. */
+@media print {
+  body:has(.recovery-sheet) :is(#root, [data-slot="alert-dialog-overlay"]),
+  .recovery-sheet [data-slot="alert-dialog-footer"] {
+    display: none;
+  }
+  body:has(.recovery-sheet) .recovery-sheet {
+    position: static;
+    width: auto;
+    max-width: none;
+    max-height: none; /* a page's height, not the window's */
+    overflow: visible;
+    /* Its centring, as the life story's below. */
+    --tw-translate-x: 0;
+    --tw-translate-y: 0;
+    transform: none;
+    border: 0;
+    box-shadow: none;
+  }
+}
+
 /* A life story's Print: its page alone, at its full length, on A4, without the app
    behind it, the window around it, or the buttons in either (`.life-story-tools`); a card
-   never split between pages. Saved as a PDF from the print window. */
+   never split between pages. The story's own text runs on from page to page: kept whole, one
+   longer than what's left of the first page would leave that empty under the name. Saved as a
+   PDF from the print window. */
 @media print {
   @page {
     size: A4;
@@ -530,7 +581,12 @@ body > .mdxeditor-popup-container {
     overflow: visible;
   }
   .life-story-card,
-  .life-story-page > header {
+  .life-story-page > header,
+  .life-story-text blockquote,
+  .life-story-text li {
     break-inside: avoid;
+  }
+  .life-story-text :is(h1, h2, h3, h4) {
+    break-after: avoid;
   }
 }

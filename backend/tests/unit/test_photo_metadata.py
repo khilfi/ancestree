@@ -190,3 +190,90 @@ def test_one_that_cant_be_read_is_left_as_it_is(tmp_path: Path) -> None:
     place.write_bytes(b"not a photo at all")
     assert files.clean_photos(tmp_path) == 0
     assert place.read_bytes() == b"not a photo at all"
+
+
+def odd_second_page() -> bytes:
+    """A TIFF whose first page is a photo like any other, and whose second says nothing of
+    itself: Pillow reads the first, and fails with a TypeError counting the pages."""
+    data = saved(picture(), "TIFF", exif=camera())
+    first = int.from_bytes(data[4:8], "little")
+    tags = int.from_bytes(data[first : first + 2], "little")
+    following = first + 2 + 12 * tags  # where the first page says the next one is
+    page = bytes(2) + bytes(4)  # no tags, and no page after it
+    return data[:following] + len(data).to_bytes(4, "little") + data[following + 4 :] + page
+
+
+def test_a_photo_with_an_odd_second_page_is_kept_without_its_metadata(tmp_path: Path) -> None:
+    original = odd_second_page()
+    someone = "00000000-0000-4000-8000-000000000001"
+    files.store_photo(tmp_path, someone, original, process_photo(original))
+    [kept] = files.photo_originals(tmp_path)
+    assert what_it_says(kept.read_bytes()) == (None, {}, 1)
+    assert pixels(kept.read_bytes()) == pixels(original)
+
+
+def test_a_photo_that_cant_be_kept_leaves_the_present_one_in_its_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    someone = "00000000-0000-4000-8000-000000000001"
+    present = saved(picture(), "PNG")
+    files.store_photo(tmp_path, someone, present, process_photo(present))
+
+    def fails(data: bytes, extension: str) -> bytes:
+        raise TypeError("Missing dimensions")
+
+    monkeypatch.setattr(files, "without_metadata", fails)
+    with pytest.raises(TypeError):
+        files.store_photo(tmp_path, someone, present, process_photo(present))
+
+    assert files.read_original(tmp_path, someone) == present
+    assert files.photo_file(tmp_path, someone, "avatar-128.webp") is not None
+
+
+def test_one_photo_that_fails_doesnt_stop_the_others_losing_theirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where a photo was taken stayed in every photo after one that failed, at every start."""
+    original = saved(picture(), "JPEG", exif=camera().tobytes())
+    for who in ("a", "b", "c"):
+        place = tmp_path / "people" / who / "profile" / "original.jpg"
+        place.parent.mkdir(parents=True)
+        place.write_bytes(original + who.encode())  # past the picture's end: told apart
+
+    def fails_first(data: bytes, extension: str) -> bytes:
+        if data.endswith(b"a"):
+            raise TypeError("Missing dimensions")
+        return without_metadata(data, extension)
+
+    monkeypatch.setattr(files, "without_metadata", fails_first)
+
+    assert files.clean_photos(tmp_path) == 2
+    assert files.photos_cleaned(tmp_path)
+
+
+def test_a_photo_in_use_is_looked_at_again_at_the_next_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Open in another program as AncesTree looked at them all, once: where it was taken stayed
+    in it for good."""
+    original = saved(picture(), "JPEG", exif=camera().tobytes())
+    places = [tmp_path / "people" / who / "profile" / "original.jpg" for who in ("a", "b")]
+    for place in places:
+        place.parent.mkdir(parents=True)
+        place.write_bytes(original)
+    read = Path.read_bytes
+
+    def in_use(self: Path) -> bytes:
+        if self == places[0]:
+            raise PermissionError(13, "The process cannot access the file")
+        return read(self)
+
+    monkeypatch.setattr(files, "_WAITS", (0.0,))
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", in_use)
+        assert files.clean_photos(tmp_path) == 1
+    assert not files.photos_cleaned(tmp_path)
+
+    assert files.clean_photos(tmp_path) == 1
+    assert files.photos_cleaned(tmp_path)
+    assert all(what_it_says(place.read_bytes())[:2] == (None, {}) for place in places)

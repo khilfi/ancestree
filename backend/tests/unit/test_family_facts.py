@@ -3,7 +3,7 @@
 import time
 from datetime import date
 from typing import Any
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from ancestree.seed.generated import generated_family
 from ancestree.services.facts import facts_from_rows, given_name
@@ -155,6 +155,98 @@ def test_generations_add_up_to_everyone_linked() -> None:
     assert sum(g.people for g in generations) == 11  # everyone but Loner
 
 
+def test_generations_match_the_rings_through_a_family_hanging_off_another() -> None:
+    # Mariam's family hangs off her, on Generation 2, and the girl Mariam's sister looks after
+    # hangs off that family: its generations move with it, as the rings number them.
+    people, links = _family()
+    people += [
+        _person("daud", "Daud", "male"),
+        _person("datuk", "Datuk Daud", "male"),
+        _person("sister", "Zainab binti Daud", "female"),
+        _person("ward", "Lina", "female"),
+    ]
+    links += [*_parent("datuk", "daud"), *_parent("daud", "mariam", "sister")]
+    links += [{**link, "kind": "guardian"} for link in _parent("sister", "ward")]
+    in_layout = {"biological": True, "guardian": False}
+    facts = facts_from_rows(people, links, in_layout, KINDS, UUID(_id("tok")), TODAY)
+
+    # Datuk Daud and Lina on 0, Daud on 1 with Ismail and Fatimah, Zainab on 2 with Mariam.
+    counted = {g.generation: g.people for g in facts.generations}
+    assert counted == {0: 2, 1: 3, 2: 4, 3: 5, 4: 1}
+
+
+def test_a_couple_related_only_by_adoption_arent_cousins_who_married() -> None:
+    names = {"osman": "Osman", "ali": "Ali", "zaid": "Zaid", "lina": "Lina"}
+    people = [_person(key, name) for key, name in names.items()]
+    adopted = [{**link, "kind": "adoptive"} for link in _parent("osman", "lina")]
+    links = [*_parent("osman", "ali"), *_parent("ali", "zaid"), *adopted, _married("zaid", "lina")]
+    facts = facts_from_rows(people, links, {"biological": True}, KINDS, None, TODAY)
+    assert facts.cousins_married == []
+
+
+def test_the_farthest_by_blood_where_cousins_married() -> None:
+    # Their child is the deepest down both lines from Osman, so says nothing of how far apart
+    # the lines are: the two cousins are.
+    people = [
+        _person(key, name)
+        for key, name in {
+            "osman": "Osman",
+            "ali": "Ali",
+            "umar": "Umar",
+            "zaid": "Zaid",
+            "lina": "Lina",
+            "adam": "Adam",
+        }.items()
+    ]
+    links = [
+        *_parent("osman", "ali", "umar"),
+        *_parent("ali", "zaid"),
+        *_parent("umar", "lina"),
+        _married("zaid", "lina"),
+        *_parent("zaid", "adam"),
+        *_parent("lina", "adam"),
+    ]
+    farthest = facts_from_rows(people, links, {"biological": True}, KINDS, None, TODAY)
+    assert farthest.farthest_by_blood is not None
+    pair = farthest.farthest_by_blood
+    assert ({pair.a.name, pair.b.name}, pair.term) == ({"Zaid", "Lina"}, "first cousin")
+
+
+def test_most_descendants_counts_someone_whose_parent_is_unknown() -> None:
+    # Two brothers whose parents aren't known are joined by an unknown parent.
+    people, links = _family()
+    people += [
+        {**_person("unknown", "Unknown parent"), "placeholder": True},
+        _person("brother", "Yunus bin Ahmad", "male"),
+    ]
+    links += _parent("unknown", "tok", "brother")
+    facts = facts_from_rows(people, links, {"biological": True}, KINDS, None, TODAY)
+    assert facts.most_descendants is not None
+    assert [p.name for p in facts.most_descendants.people] == ["Tok Ismail", "Fatimah"]
+
+
+def test_most_descendants_names_a_couple_only_for_the_same_descendants() -> None:
+    # He has a son from before, she has a daughter from before: one each, not one shared.
+    people = [
+        _person("he", "Osman", "male"),
+        _person("she", "Laila", "female"),
+        _person("his", "Rashid", "male"),
+        _person("hers", "Noraini", "female"),
+    ]
+    links = [_married("he", "she"), *_parent("he", "his"), *_parent("she", "hers")]
+    facts = facts_from_rows(people, links, {"biological": True}, KINDS, None, TODAY)
+    most = facts.most_descendants
+    assert most is not None
+    assert (len(most.people), most.count) == (1, 1)
+
+
+def test_a_baby_born_this_month_has_no_birthday_yet() -> None:
+    people, links = _family()
+    people += [_person("baby", "Adam", "male", born=(2026, 9, 20))]
+    facts = facts_from_rows(people, links, {"biological": True}, KINDS, None, TODAY)
+    assert [a.person.name for a in facts.this_month if a.kind == "birthday"] == ["Aminah"]
+
+
 def test_names_places_decades_and_this_month() -> None:
     facts = _facts()
 
@@ -169,6 +261,30 @@ def test_names_places_decades_and_this_month() -> None:
     assert [(a.person.name, a.kind, a.day, a.years) for a in facts.this_month] == [
         ("Aminah", "birthday", 2, 64),
         ("Fatimah", "death", 12, 22),
+    ]
+
+
+def test_a_state_is_one_birthplace_however_it_is_written() -> None:
+    def born(key: str, town: str | None, state: str | None, country: str) -> dict[str, Any]:
+        row = _person(key, key, state=state)
+        return row | {"birth_town": town, "birth_country": country}
+
+    people = [
+        born("a", "George Town", "Penang", "Malaysia"),
+        born("b", "Bukit Mertajam", "Pulau Pinang", "malaysia"),
+        born("c", None, "pulau pinang", "Malaysia"),
+        born("d", "Kuala Lumpur", None, "Malaysia"),
+        born("e", None, "W.P. Kuala Lumpur", "Malaysia"),
+        born("f", None, None, "Singapura"),
+        born("g", "Singapore", None, "Singapore"),
+        born("h", "Kampung Baru", None, "Malaysia"),
+    ]
+    facts = facts_from_rows(people, [], {"biological": True}, KINDS, None, TODAY)
+    assert [(p.name, len(p.people)) for p in facts.birthplaces] == [
+        ("Pulau Pinang", 3),
+        ("Singapore", 2),
+        ("W.P. Kuala Lumpur", 2),
+        ("Kampung Baru", 1),
     ]
 
 

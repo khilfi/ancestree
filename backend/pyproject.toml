@@ -1,6 +1,6 @@
 [project]
 name = "ancestree"
-version = "0.9.3"
+version = "0.9.4"
 description = "Private family-history app: people, relationships, kinship, timeline."
 requires-python = ">=3.14"
 license = "MIT"
@@ -9,8 +9,8 @@ dependencies = [
     "defusedxml>=0.7.1",
     "fastapi>=0.141.1",
     "neo4j>=6.3.1",
-    "pillow>=12.3.0",
-    "pillow-heif>=1.8.0",
+    "pillow>=13.0.0",
+    "pillow-heif>=1.9.0",
     "pmtiles==3.8.1",
     "pydantic-settings>=2.15.0",
     "python-multipart>=0.0.32",

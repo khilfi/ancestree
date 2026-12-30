@@ -55,7 +55,7 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-function show(colours: TreeSettings["colours"] = "branch"): HTMLElement {
+function show(colours: TreeSettings["colours"] = "branch", family = graph): HTMLElement {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
@@ -67,7 +67,7 @@ function show(colours: TreeSettings["colours"] = "branch"): HTMLElement {
   act(() =>
     root?.render(
       <QueryClientProvider client={client}>
-        <Timeline graph={graph} selectedId={null} onSelect={() => {}} />
+        <Timeline graph={family} selectedId={null} onSelect={() => {}} />
       </QueryClientProvider>,
     ),
   );
@@ -146,6 +146,36 @@ describe("the timeline's people", () => {
       expect(seen).toBeGreaterThan(40);
     },
   );
+});
+
+describe("the timeline's years", () => {
+  it('writes none under "today", which is kept whole at the window\'s edge', () => {
+    // A family whose first was born in 1938, beside a person's panel: "today" moves left to
+    // stay whole, and was written over 2020.
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 11, 30) });
+    const wide = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get: () => 340,
+    });
+    try {
+      const container = show("branch", {
+        ...graph,
+        people: graph.people.filter((person) => (person.born?.year ?? 0) >= 1938),
+      });
+      const label = [...container.querySelectorAll("span")].find((s) => s.textContent === "today");
+      const today = Number.parseFloat(label?.style.left ?? "") + 4; // its padding
+      const marks = [...container.querySelectorAll<HTMLElement>(".tabular-nums")];
+      expect(marks.length).toBeGreaterThan(2);
+      for (const mark of marks) {
+        const middle = Number.parseFloat(mark.style.left); // four figures: some 28 pixels
+        expect(middle + 14 <= today || middle - 14 >= today + 32, `${mark.textContent}`).toBe(true);
+      }
+    } finally {
+      if (wide) Object.defineProperty(HTMLElement.prototype, "clientWidth", wide);
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("the timeline's key", () => {

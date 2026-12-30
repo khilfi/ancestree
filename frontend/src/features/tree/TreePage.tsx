@@ -3,6 +3,7 @@ import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useGraph, useKinship } from "@/api/queries";
 import { useCanEdit } from "@/app/copy";
+import { NoOneYet } from "@/app/NoOneYet";
 import { CouldNotLoad } from "@/app/StartAdvice";
 import { LoadingView } from "@/components/Loading";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
@@ -118,13 +119,13 @@ export function TreePage() {
   const findRelationship = (id: string) => go({ person: id, relate: "pick" });
   const pick = (id: string) => selectedId && go({ person: selectedId, relate: id });
   const stopRelating = () => (selectedId ? go({ person: selectedId }) : go({}));
-  // Esc, once nothing over the panel is open: finding a relationship ends first; then the
-  // panel closes, and the focus goes back to them on the tree, where the keyboard goes on.
-  const onEscape = () => {
-    if (relate) return stopRelating();
+  // As the panel closes, the focus goes back to them on the tree, where the keyboard goes on.
+  const closePanel = () => {
     if (selectedId) onTree(selectedId)?.focus();
     close();
   };
+  // Esc, once nothing over the panel is open: finding a relationship ends first.
+  const onEscape = () => (relate ? stopRelating() : closePanel());
 
   // Handled here rather than in the panel, which closes first: the Undo outlives it.
   const moveToTrash = useMoveToTrash(close, select);
@@ -141,8 +142,7 @@ export function TreePage() {
   } else if (graph.data.people.length === 0) {
     canvas = (
       <Message>
-        <p className="font-medium text-foreground">No one here yet.</p>
-        <p className="text-sm">Start with the oldest ancestor you know: use “Add person” above.</p>
+        <NoOneYet begin="Start with the oldest ancestor you know." />
       </Message>
     );
   } else {
@@ -184,7 +184,7 @@ export function TreePage() {
         key={creating ? "new" : selectedId}
         personId={creating ? null : selectedId}
         onSelect={select}
-        onClose={close}
+        onClose={closePanel}
         onEscape={onEscape}
         onDelete={moveToTrash}
         onFindRelationship={findRelationship}

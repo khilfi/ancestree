@@ -6,8 +6,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from ancestree.services.history import LinkImage, PersonImage, Step
 from ancestree.services.journal import journal_of, record
+from ancestree.storage import files
 from ancestree.storage import journal as storage
 
 HASSAN = "00000000-0000-4000-8000-000000000001"
@@ -87,3 +90,42 @@ def test_only_the_newest_are_kept_and_a_damaged_journal_is_none(tmp_path: Path) 
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"changes": [{"what": "no time"}, "not a change"]}), "utf-8")
     assert journal_of(tmp_path, SITI) == []
+
+
+def test_a_journal_in_use_is_never_started_afresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read as empty while another program had it, it was written again with one change in it."""
+    storage.add_change(tmp_path, SITI, {"at": "2026-12-01T10:00:00+08:00", "what": "Add Siti"})
+
+    def busy(*_: object) -> bytes:
+        raise PermissionError(13, "The process cannot access the file")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", busy)
+        patched.setattr(files, "_WAITS", (), raising=False)
+        with pytest.raises(PermissionError):
+            storage.add_change(
+                tmp_path, SITI, {"at": "2026-12-02T10:00:00+08:00", "what": "Edit Siti"}
+            )
+
+    assert [change["what"] for change in storage.read_journal(tmp_path, SITI)] == ["Add Siti"]
+
+
+@pytest.mark.parametrize(
+    "damaged", [b'{"format": 1, "chan', b"[]", b'{"changes": {}}', b"\xff\xfe"]
+)
+def test_a_damaged_journal_is_kept_beside_not_written_over(tmp_path: Path, damaged: bytes) -> None:
+    """The next change wrote over it, and all that could still be read in it went for good."""
+    path = tmp_path / "people" / SITI / storage.JOURNAL
+    path.parent.mkdir(parents=True)
+    path.write_bytes(damaged)
+    for what in ("Edit Siti", "Edit Siti again"):
+        storage.add_change(tmp_path, SITI, {"at": "2026-12-02T10:00:00+08:00", "what": what})
+
+    changes = storage.read_journal(tmp_path, SITI)
+    assert [change["what"] for change in changes] == ["Edit Siti", "Edit Siti again"]
+    # In settings/, which stays on this computer: what's in her own folder travels.
+    kept = tmp_path / "settings" / f"journal-{SITI}.damaged.json"
+    assert kept.read_bytes() == damaged
+    assert [file.name for file in path.parent.iterdir()] == [storage.JOURNAL]

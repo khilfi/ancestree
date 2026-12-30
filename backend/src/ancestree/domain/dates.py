@@ -3,12 +3,13 @@
 Day before month, as written in Malaysia:
 
     1950 · 3/1950 · 12/3/1950 · 12-3-1950 · 12.3.1950 · 1950-03-12 (ISO)
-    March 1950 · Mac 1950 · 12 March 1950 · March 12, 1950
+    March 1950 · Mac 1950 · 12 March 1950 · March 12, 1950 · 12-Mar-1950 · 12hb Mac 1950
     c. 1950 · about 1950 · before 1900 · after 1900 · 1910-1915 · between 1910 and 1915
     1950s, the decade from 1950 to 1959
 
 Malay month names and words work too: Mac, Ogos, Disember; sekitar, kira-kira, sebelum,
-selepas, antara 1910 dan 1915, tahun 1950-an.
+selepas, antara 1910 dan 1915, tahun 1950-an. A time of midnight, which spreadsheet programs
+write after a day, says nothing and is passed over.
 
 The person form reads a typed date in the browser the same way (frontend/src/lib/dates.ts,
 `readDate`): both are tested on the examples in typed-dates.json, beside it, word for word.
@@ -63,7 +64,8 @@ _QUALIFIERS = [
     (
         DateQualifier.ABOUT,
         re.compile(
-            r"^(?:circa|ca\.?|c\.?|about|abt\.?|approx\.?|around|~|sekitar|lebih kurang|kira-kira)"
+            r"^(?:circa|ca\.?|c\.?|about|abt\.?|approx\.?|around|~|sekitar|lebih kurang|l\.?k\.?"
+            r"|kira-kira|anggaran)"
             r"\s*(?P<rest>.+)$"
         ),
     ),
@@ -79,15 +81,21 @@ _RANGES = [
 # A decade: "1950s", "the 1950s", "1950-an", "tahun 1950-an", between 1950 and 1959.
 _DECADE = re.compile(r"^(?:the\s+|tahun\s+)?(?P<decade>\d{3}0)(?:'?s|\s*-?\s*an)$")
 
+_NTH = r"(?:st|nd|rd|th|\s?hb\.?)?"  # 12th March, 12hb Mac
 _DATES = [
-    re.compile(r"^(?P<year>\d{4})$"),
+    re.compile(r"^(?:(?:tahun|thn\.?)\s+)?(?P<year>\d{4})$"),
     re.compile(r"^(?P<month>\d{1,2})\s*[/.-]\s*(?P<year>\d{4})$"),
     re.compile(r"^(?P<day>\d{1,2})\s*[/.-]\s*(?P<month>\d{1,2})\s*[/.-]\s*(?P<year>\d{4})$"),
     re.compile(r"^(?P<year>\d{4})-(?P<month>\d{1,2})-(?P<day>\d{1,2})$"),
-    re.compile(r"^(?P<month_name>[a-z]+)\.?\s+(?P<year>\d{4})$"),
-    re.compile(r"^(?P<day>\d{1,2})\s+(?P<month_name>[a-z]+)\.?,?\s+(?P<year>\d{4})$"),
-    re.compile(r"^(?P<month_name>[a-z]+)\.?\s+(?P<day>\d{1,2}),?\s+(?P<year>\d{4})$"),
+    re.compile(r"^(?P<month_name>[a-z]+)\.?\s?[ /-]\s?(?P<year>\d{4})$"),
+    re.compile(
+        rf"^(?P<day>\d{{1,2}}){_NTH}\s?[ /-]\s?(?P<month_name>[a-z]+)\.?,?\s?[ /-]\s?"
+        r"(?P<year>\d{4})$"
+    ),
+    re.compile(rf"^(?P<month_name>[a-z]+)\.?\s+(?P<day>\d{{1,2}}){_NTH},?\s+(?P<year>\d{{4}})$"),
 ]
+# "12/3/1950 00:00:00", as LibreOffice and others may write a day.
+_MIDNIGHT = re.compile(r"(?<=\d)(?:[t ]0{1,2}:00(?::00(?:\.0+)?)?|\s12:00(?::00)?\s?am)$")
 
 _TWO_DIGIT_YEAR = re.compile(r"(?:^|[/.\s-])\d{2}$")
 
@@ -103,6 +111,7 @@ def parse_partial_date(text: str | None) -> PartialDate | None:
     cleaned = " ".join(text.strip().lower().split())
     if not cleaned:
         return None
+    cleaned = _MIDNIGHT.sub("", cleaned)
 
     for pattern in _RANGES:
         if match := pattern.match(cleaned):
@@ -137,17 +146,18 @@ def parse_partial_date(text: str | None) -> PartialDate | None:
 
 
 def format_partial_date(date: PartialDate) -> str:
-    """The editable form: what `parse_partial_date` reads back to the same date."""
+    """The editable form: what `parse_partial_date` reads back to the same date, so a year is
+    always its 4 digits."""
     if date.qualifier is DateQualifier.BETWEEN:
-        return f"{date.year}-{date.year_to}"
+        return f"{date.year:04}-{date.year_to:04}"
     if date.year is None:
         return date.original_text or ""
     if date.day is not None:
-        core = f"{date.day}/{date.month}/{date.year}"
+        core = f"{date.day}/{date.month}/{date.year:04}"
     elif date.month is not None:
-        core = f"{date.month}/{date.year}"
+        core = f"{date.month}/{date.year:04}"
     else:
-        core = str(date.year)
+        core = f"{date.year:04}"
     prefix = {
         DateQualifier.ABOUT: "c. ",
         DateQualifier.BEFORE: "before ",

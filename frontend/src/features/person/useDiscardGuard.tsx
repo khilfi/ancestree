@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { useBlocker } from "react-router";
+import { type Location, useBlocker } from "react-router";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -11,6 +11,14 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useEscape } from "@/lib/escape";
+
+/** What of an address keeps the form open: the page, and whose panel is on it, or a new person's,
+ *  or how two are related in its place. The rest is how the page is drawn, the tree's layout and
+ *  its filters, and the form stays open as it changes. */
+function formAt({ pathname, search }: Location): string {
+  const params = new URLSearchParams(search);
+  return JSON.stringify([pathname, ...["person", "new", "relate"].map((name) => params.get(name))]);
+}
 
 /**
  * Typed changes are never thrown away without a question, for a form that's part of
@@ -34,9 +42,7 @@ export function useDiscardGuard(
   // Leaving for another address asks first, inside the app.
   const blocker = useBlocker(
     ({ currentLocation, nextLocation }) =>
-      unsaved() &&
-      (currentLocation.pathname !== nextLocation.pathname ||
-        currentLocation.search !== nextLocation.search),
+      unsaved() && formAt(currentLocation) !== formAt(nextLocation),
   );
   // And so does closing the window, in the browser's own words.
   useAskOnClosing(changed());
@@ -54,10 +60,13 @@ export function useDiscardGuard(
     if (blocked) blocker.reset?.();
   };
   const discard = () => {
-    discarded.current = true;
     setAsking(false);
-    if (blocked) blocker.proceed?.();
-    else leave();
+    if (blocked) {
+      blocker.proceed?.();
+      return;
+    }
+    discarded.current = true;
+    leave();
   };
   const question = <DiscardQuestion open={asking || blocked} onKeep={keep} onDiscard={discard} />;
   return { cancel, question };
@@ -106,6 +115,33 @@ export function useDialogDiscard(
     />
   );
   return { cancel, question };
+}
+
+/**
+ * The same question before AncesTree starts again, to update or on another family, which takes
+ * the page away as closing the window does, though nothing in the browser asks. What isn't saved
+ * is found as closing finds it: the page is told it's closing, so a story still being typed is
+ * saved, and a form with changes says so. `first` then asks, or does it at once.
+ */
+export function useAskFirst(): { first: (go: () => void) => void; question: ReactNode } {
+  const [waiting, setWaiting] = useState<{ go: () => void } | null>(null);
+  const first = (go: () => void) => {
+    const closing = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(closing);
+    if (closing.defaultPrevented) setWaiting({ go });
+    else go();
+  };
+  const question = (
+    <DiscardQuestion
+      open={waiting !== null}
+      onKeep={() => setWaiting(null)}
+      onDiscard={() => {
+        setWaiting(null);
+        waiting?.go();
+      }}
+    />
+  );
+  return { first, question };
 }
 
 /** Closing the window with something changed asks first, in the browser's own words. */

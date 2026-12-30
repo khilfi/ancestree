@@ -101,6 +101,8 @@ export function unitLayout(
   for (let depth = 1; depth < byDepth.length; depth++) {
     const ring = (byDepth[depth] ?? []).toSorted((a, b) => a.x - b.x);
     let radius = (radii[depth - 1] ?? 0) + RING_GAP;
+    // The middle's own people stand in a row: the first ring keeps clear of its ends.
+    if (depth === 1) radius = Math.max(radius, ((slots(root) + 1) / 2) * SPACING);
     ring.forEach((node, index) => {
       const next = ring[(index + 1) % ring.length] ?? node;
       const gap = ring.length === 1 ? 2 * Math.PI : (next.x - node.x + 2 * Math.PI) % (2 * Math.PI);

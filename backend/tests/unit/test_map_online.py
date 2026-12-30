@@ -6,6 +6,7 @@ import gzip
 import io
 import json
 import urllib.error
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -93,6 +94,14 @@ def test_an_index_that_names_somewhere_else_is_never_followed(
     with pytest.raises(OnlineError, match=r"named somewhere else|didn't say where"):
         OpenFreeMap().tile(10, 801, 503)
     assert server.asked == [INDEX]
+
+
+@pytest.mark.parametrize("cut", [lambda whole: whole[:-9], lambda whole: whole[:12] + b"\xff" * 9])
+def test_an_index_that_comes_damaged_is_said(server: MadeUp, cut: Callable[[bytes], bytes]) -> None:
+    """Cut short or spoilt on its way, it was the engine's own failure, with no sentence."""
+    server.index = cut(server.index)
+    with pytest.raises(OnlineError, match="didn't say where its tiles are"):
+        OpenFreeMap().tile(14, 12820, 8099)
 
 
 def test_where_openfreemap_has_nothing_there_is_nothing(server: MadeUp) -> None:

@@ -85,27 +85,36 @@ function known(a: Sibling, b: Sibling): boolean {
   return (compareBirths(a.birth, b.birth) ?? 0) < 0;
 }
 
-/** Sorted and stable by one simple rule, as the Python engine sorts them: each in turn goes
- *  after the last one not greater than it. */
-function insertionSorted(
-  siblings: readonly Sibling[],
-  compare: (a: Sibling, b: Sibling) => number,
-) {
+const byTiebreak = (a: Sibling, b: Sibling) =>
+  compareText(a.tiebreak, b.tiebreak) || compareText(a.id, b.id);
+
+/** Those placed by hand, in that order. */
+function byTheirNumbers(siblings: readonly Sibling[]): Sibling[] {
+  return [...siblings].sort(
+    (a, b) => (a.birthOrder ?? 0) - (b.birthOrder ?? 0) || byTiebreak(a, b),
+  );
+}
+
+/** Those not placed by hand, in one order whatever order they came in, as the Python engine has
+ *  it: next, each time, among those nobody left is known to be older than, the first by the
+ *  tiebreak; those with no date last. */
+function byTheirDates(siblings: readonly Sibling[]): Sibling[] {
+  const left = siblings
+    .map((sibling) => ({ sibling, span: birthSpan(sibling.birth) }))
+    .sort((a, b) => Number(!a.span) - Number(!b.span) || byTiebreak(a.sibling, b.sibling));
   const ordered: Sibling[] = [];
-  for (const sibling of siblings) {
-    let index = ordered.length;
-    while (index > 0 && compare(ordered[index - 1] as Sibling, sibling) > 0) index--;
-    ordered.splice(index, 0, sibling);
+  while (left.length) {
+    // Someone left is known to be older than those born after this day, and only those.
+    let lastDay = LATEST;
+    for (const { span } of left) if (span && before(span[1], lastDay)) lastDay = span[1];
+    const at = left.findIndex(({ span }) => !span || !before(lastDay, span[0]));
+    ordered.push(...left.splice(at, 1).map(({ sibling }) => sibling));
   }
   return ordered;
 }
 
 /** Eldest first, and whether every step of that order is actually known. */
 export function orderSiblings(siblings: readonly Sibling[]): [Sibling[], boolean] {
-  const byTheirNumbers = (list: readonly Sibling[]) =>
-    [...list].sort(
-      (a, b) => (a.birthOrder ?? 0) - (b.birthOrder ?? 0) || compareText(a.tiebreak, b.tiebreak),
-    );
   if (siblings.length && everyOrdered(siblings)) {
     // A complete manual order wins: it is also how wrong-looking dates get overruled.
     const ordered = byTheirNumbers(siblings);
@@ -115,20 +124,12 @@ export function orderSiblings(siblings: readonly Sibling[]): [Sibling[], boolean
     );
     return [ordered, decided];
   }
-  const compare = (a: Sibling, b: Sibling): number => {
-    const decided = compareBirths(a.birth, b.birth) || byManualOrder(a, b);
-    if (decided) return decided;
-    const datedA = a.birth?.year != null;
-    const datedB = b.birth?.year != null;
-    if (datedA !== datedB) return datedA ? -1 : 1;
-    return Math.sign(compareText(a.tiebreak, b.tiebreak));
-  };
   if (anyOrdered(siblings)) {
     // A manual order, then a child added: those placed by hand keep their order, and each of
     // the others goes in after the last one not born after it, or last if it has no date.
     const ordered = byTheirNumbers(siblings.filter((s) => s.birthOrder != null));
     const rest = siblings.filter((s) => s.birthOrder == null);
-    for (const sibling of insertionSorted(rest, compare)) {
+    for (const sibling of byTheirDates(rest)) {
       let index = ordered.length;
       while (
         index > 0 &&
@@ -143,13 +144,9 @@ export function orderSiblings(siblings: readonly Sibling[]): [Sibling[], boolean
     );
     return [ordered, decided];
   }
-  const ordered = insertionSorted(siblings, compare);
+  const ordered = byTheirDates(siblings);
   const decided = ordered.every(
-    (sibling, index) =>
-      index === 0 ||
-      (compareBirths((ordered[index - 1] as Sibling).birth, sibling.birth) ||
-        byManualOrder(ordered[index - 1] as Sibling, sibling) ||
-        0) < 0,
+    (sibling, index) => index === 0 || known(ordered[index - 1] as Sibling, sibling),
   );
   return [ordered, decided];
 }

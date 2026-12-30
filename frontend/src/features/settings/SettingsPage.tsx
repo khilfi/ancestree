@@ -1,6 +1,6 @@
 import { CircleHelpIcon } from "lucide-react";
 import { NavLink, Outlet } from "react-router";
-import { useFamilyFolder, waitingIn } from "@/api/familyFolder";
+import { useFamilyFolder, waitingIn, waitingInWords } from "@/api/familyFolder";
 import { useTrash } from "@/api/queries";
 import { useDatabaseDown } from "@/app/DatabaseWarning";
 import { Hint } from "@/components/Hint";
@@ -26,7 +26,8 @@ const sectionClass =
  *  the housekeeping that used to sit in the top bar. */
 export function SettingsPage() {
   const inTrash = useTrash().data?.length ?? 0;
-  const { asking, changes, answered, all } = waitingIn(useFamilyFolder().data);
+  const folder = useFamilyFolder().data;
+  const { all } = waitingIn(folder);
   const down = useDatabaseDown();
 
   return (
@@ -42,13 +43,7 @@ export function SettingsPage() {
             side="right"
             label={
               section.to === "family" && all > 0
-                ? [
-                    asking > 0 && `${asking} asking to join`,
-                    changes > 0 && `${changes} with changes waiting`,
-                    answered > 0 && "the keeper has answered",
-                  ]
-                    .filter(Boolean)
-                    .join(", ")
+                ? waitingInWords(folder)
                 : section.to === "/guide"
                   ? "The guide to AncesTree"
                   : undefined

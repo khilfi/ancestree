@@ -12,6 +12,21 @@ Email = Annotated[
 ]
 Role = Literal["keeper", "trusted", "contributor", "viewer", "removed"]
 Choosable = Literal["trusted", "contributor", "viewer"]
+# What stood in the last round's way, as a code. A list the pages' types are made from, so one
+# they look for that's never said, or one renamed here alone, fails the checks.
+Trouble = Literal[
+    "",  # nothing did
+    "offline",
+    "certificate",  # Google reached, but not its certificate checked (0.8.6)
+    "signed_out",
+    "project",  # the family's Google project has gone, or no longer has this client
+    "lost",  # the family folder gone from Drive
+    "foreign",  # a family folder made through another Google project
+    "problem",  # anything else: `problem` says what
+    # And though the round went through:
+    "files",  # photos or stories lost here, whose copies aren't here
+    "behind",  # a relative's computer that the family's record went on without
+]
 
 
 class FolderMember(BaseModel):
@@ -149,9 +164,7 @@ class FamilyFolderStatus(BaseModel):
     syncing: bool = False
     tried: datetime | None = None
     through: bool = False  # the last round went through: `problem`, if any, is only a note
-    # What stood in its way, as a code: "offline", "signed_out", "project", "lost", "foreign"
-    # (a family folder made through another Google project), "problem", or "" for nothing.
-    trouble: str = ""
+    trouble: Trouble = ""  # what stood in its way, or, though it went through, what's missing
     # 0.4.0: the last round found the family folder gone from Drive; the keeper is moving it
     # to another Google account or project; and the old one is still in Drive after a move.
     lost: bool = False
@@ -163,7 +176,13 @@ class FamilyFolderStatus(BaseModel):
     offer_here: OfferHere | None = None  # a relative's
     handed: HandedOver | None = None  # the old keeper's, as a relative
     helping: HelpingView | None = None  # another of the keeper's own, allowed to help
+    # The keeper's, brought back by its recovery code or taken over, or whose database was lost:
+    # the family is still to arrive here, and takes the place of what's here when it does.
+    coming_back: bool = False
     helped: list[Helped] = Field(default_factory=list)  # the keeper's, newest first
+    # The keeper's: when a trusted computer's changes last came in by themselves, since
+    # AncesTree started. What's shown is out of date then.
+    came_in: datetime | None = None
 
 
 class SignInStarted(BaseModel):
@@ -271,6 +290,7 @@ class BringIn(BaseModel):
         default=None, max_length=100_000
     )
     note: Note = ""
+    sending: Annotated[str, StringConstraints(max_length=64)] = ""  # the one reviewed, as it said
 
 
 class TurnDown(BaseModel):

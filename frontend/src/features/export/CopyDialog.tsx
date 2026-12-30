@@ -22,7 +22,7 @@ const SHORTEST_PASSWORD = 10; // a copy can be tried offline, guess after guess
 
 /**
  * Export → View-only copy: the app with the family inside, as one .html file to
- * give to relatives. It opens in any browser, needs nothing installed, and changes nothing.
+ * give to relatives. It opens in a browser, needs nothing installed, and changes nothing.
  * Its Export offers the tree's picture and the import template.
  */
 export function CopyDialog({
@@ -54,7 +54,8 @@ export function CopyDialog({
       },
       {
         onSuccess: (file) => {
-          const then = "It opens in any browser: send it as a file.";
+          const then =
+            "Send it as a file. It opens on a computer or an Android phone, not on an iPhone or iPad.";
           downloadExport(file.name, then).then((noted) => {
             if (noted) return; // where it went, said in Downloads' note
             toast.success(`Saved ${file.name} (${fileSize(file.size)}).`, {
@@ -76,8 +77,9 @@ export function CopyDialog({
         <DialogHeader>
           <DialogTitle>Make a view-only copy</DialogTitle>
           <DialogDescription>
-            The whole app with your family inside, as one file for relatives. It opens in any
-            browser with nothing to install, and nothing in it can be changed.
+            The whole app with your family inside, as one file for relatives. It opens in the
+            browser of a computer or an Android phone, with nothing to install, and nothing in it
+            can be changed. iPhones and iPads can't open it.
           </DialogDescription>
         </DialogHeader>
 
@@ -92,7 +94,9 @@ export function CopyDialog({
               onChange={(event) => setTitle(event.target.value)}
             />
             <p className="text-xs text-faint">
-              Shown at the top of the copy, and in its file name.
+              {locked
+                ? "Shown at the top of the copy. A locked copy's file name leaves it out."
+                : "Shown at the top of the copy, and in its file name."}
             </p>
           </div>
 

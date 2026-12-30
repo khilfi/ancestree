@@ -61,7 +61,9 @@
         // Each family on this computer opens on its own: its name, once it's known (0.4.0).
         preparing: (event) => (event.family ? `Opening ${event.family}…` : "Starting…"),
         opening: (event) => (event.family ? `Opening ${event.family}…` : "Opening the family…"),
-        updating: (event) => `Updating AncesTree to ${event.version}…`,
+        updating: (event) =>
+          `Updating AncesTree to ${event.version}…` +
+          `${event.total ? ` ${mb(event.done)} of ${mb(event.total)} MB` : ""}`,
         download: (event) =>
           `Getting the database ready, the first time only: ` +
           `${event.what.startsWith("neo4j") ? "Neo4j" : "Java"}, ` +
@@ -70,15 +72,18 @@
         "database-ready": () => "Opening the family…",
         ready: () => "Opening the family…",
         "waiting-for-internet": (event) =>
-          "AncesTree needs the internet this once, to fetch its database (about 330 MB). " +
-          `Trying again in ${event.retry_in} seconds.`,
-        exited: () => "AncesTree's engine stopped. Its log is in the app's data folder.",
+          (event.why ??
+            "AncesTree needs the internet this once, to fetch its database (about 330 MB).") +
+          ` Trying again in ${event.retry_in} seconds.`,
+        exited: () =>
+          "AncesTree's engine stopped. Nothing is lost: your family is safe on this computer. " +
+          "Right-click AncesTree's icon by the clock, choose Quit AncesTree, then open it again.",
       };
       const { listen, emit } = window.__TAURI__.event;
       listen("engine", ({ payload }) => {
         const line = lines[payload.stage];
         if (line) status.textContent = line(payload);
-        const downloading = payload.stage === "download" && payload.total;
+        const downloading = ["download", "updating"].includes(payload.stage) && payload.total;
         bar.hidden = !downloading;
         if (downloading) {
           bar.max = payload.total;

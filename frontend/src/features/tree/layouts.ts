@@ -368,6 +368,7 @@ export function fanLayout(
   kept: Set<string> | null,
 ): Arrangement {
   const links = new Links(graph, false);
+  const birth = new Links(graph, true);
   const { people, fathersFirst, eldestFirst } = nearby(graph);
   const radii = fanRadii(depth);
   const points = new Map<string, Point>([[focus, { x: 0, y: 0 }]]);
@@ -378,9 +379,14 @@ export function fanLayout(
     const next: { id: string; place: number }[] = [];
     for (const { id, place } of generation) {
       // Father on the left, mother on the right; a parent whose gender isn't recorded (or an
-      // unknown parent) takes whichever side is free.
+      // unknown parent) takes whichever side is free. Parents by birth first: an adoptive
+      // parent takes a side they leave.
       const sides: (string | null)[] = [null, null];
-      for (const parent of [...links.up(id)].sort(fathersFirst)) {
+      const adoptive = (parent: string) => Number(!birth.up(id).includes(parent));
+      const parents = [...links.up(id)].sort(
+        (a, b) => adoptive(a) - adoptive(b) || fathersFirst(a, b),
+      );
+      for (const parent of parents) {
         if (seen.has(parent)) continue;
         const gender = people.get(parent)?.placeholder ? "unknown" : people.get(parent)?.gender;
         const wanted = gender === "female" ? 1 : gender === "male" ? 0 : sides[0] === null ? 0 : 1;

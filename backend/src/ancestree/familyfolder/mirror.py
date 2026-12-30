@@ -25,11 +25,12 @@ import logging
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ancestree.familyfolder.drive import DriveError, DriveLike, md5
+from ancestree.storage.files import moved, read_when_free
 
 # A file missing from Drive's listing this long is taken as gone: a file just sent may take a
 # moment to be listed.
@@ -48,6 +49,10 @@ PART = re.compile(r"[A-Za-z0-9_-](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9_-])?")
 DEVICES = re.compile(r"(?:CON|PRN|AUX|NUL|COM\d|LPT\d)(?:\..*)?", re.IGNORECASE)
 
 log = logging.getLogger(__name__)
+
+
+class TooMuchError(OSError):
+    """There's more in a folder in Drive than can be brought down in the time given."""
 
 
 def safe_path(relative: str) -> bool:
@@ -93,22 +98,36 @@ class Mirror:
         self.local = local
         self.state = state
         self.passed_over: set[str] = set()  # files in Drive this mirror won't bring down
+        self.until: float | None = None  # when to give up a pull, by `time.monotonic`
         self.files: dict[str, Known] = {}
         self.folders: dict[str, str] = {"": root}
+        self._saved = ""  # as it was last written, or read
         if state.is_file():
-            saved = json.loads(state.read_text(encoding="utf-8"))
-            self.files = {path: Known(**known) for path, known in saved["files"].items()}
-            self.folders = saved["folders"] | {"": root}
+            try:
+                self._saved = read_when_free(state).replace("\r\n", "\n")
+                saved = json.loads(self._saved)
+                self.files = {path: Known(**known) for path, known in saved["files"].items()}
+                self.folders = saved["folders"] | {"": root}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                # Only what this copy knew of Drive: found out again at the next pull.
+                log.warning("What was known of the family folder in Drive can't be read: %s", error)
+                self.files, self.folders = {}, {"": root}
 
     def _save(self) -> None:
-        self.state.parent.mkdir(parents=True, exist_ok=True)
-        partial = self.state.with_name(self.state.name + ".part")
+        """What's known of Drive, kept; only when it has changed, for a round comes every
+        minute, and every file of the family is in it."""
         saved = {
             "files": {path: asdict(known) for path, known in sorted(self.files.items())},
             "folders": self.folders,
         }
-        partial.write_text(json.dumps(saved, indent=1), encoding="utf-8")
-        os.replace(partial, self.state)
+        text = json.dumps(saved, indent=1)
+        if text == self._saved and self.state.is_file():
+            return
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        partial = self.state.with_name(self.state.name + ".part")
+        partial.write_text(text, encoding="utf-8")
+        moved(partial, self.state)
+        self._saved = text
 
     def owner(self, relative: str) -> str:
         """Whose Google account a file in the family folder belongs to; empty if unknown."""
@@ -151,6 +170,10 @@ class Mirror:
             self._save()
         self._here(relative).unlink(missing_ok=True)
 
+    def _in_time(self) -> None:
+        if self.until is not None and time.monotonic() > self.until:
+            raise TooMuchError("there's too much in their folder in Google Drive")
+
     def _walk(self) -> dict[str, tuple[str, str | None, str]]:
         """Every file in the folder in Drive: its path here, with its id, checksum and owner.
         Two folders of one name are read as one. A folder this account can no longer reach is
@@ -160,6 +183,7 @@ class Mirror:
         folders: dict[str, str] = {"": self.root}
         pending = [("", self.root)]
         while pending:
+            self._in_time()
             path, folder_id = pending.pop()
             for item in self.drive.children(folder_id):
                 relative = f"{path}/{item.name}" if path else item.name
@@ -174,6 +198,9 @@ class Mirror:
                     self._pass_over(relative, f"it's too large ({item.size} bytes)")
                 else:
                     files[relative] = (item.id, item.md5, item.owner)
+        for relative in files.keys() & folders.keys():
+            del files[relative]  # one path here can't be both
+            self._pass_over(relative, "a folder there has the same name")
         self.folders = folders
         return files
 
@@ -187,20 +214,48 @@ class Mirror:
         path = self._here(relative)
         path.parent.mkdir(parents=True, exist_ok=True)
         partial = path.with_name(path.name + ".part")
-        partial.write_bytes(data)
-        os.replace(partial, path)
+        with partial.open("wb") as written:
+            written.write(data)
+            written.flush()
+            os.fsync(written.fileno())  # or a power cut could leave its name on nothing
+        moved(partial, path)
         return path.stat()
 
-    def pull(self) -> int:
-        """Bring down what's new or changed in Drive; how many files came."""
+    def _theirs_lost(self, relative: str, known: Known) -> bool:
+        """Whether the copy here of someone else's file is gone, or not as long as it came: a
+        disk's fault, or a hand's. This computer's own may have been written since. Only its
+        size is asked, each round, for every file: where it really is isn't worked out, as it
+        is before anything's written (`_here`)."""
+        if known.owner.casefold() == self.me.casefold():
+            return False
+        try:
+            size = (self.local / relative).stat().st_size
+        except OSError:
+            return True
+        return known.size not in (-1, size)
+
+    def pull(self, doubted: Iterable[str] = ()) -> int:
+        """Bring down what's new or changed in Drive; how many files came. Given up at `until`,
+        between one file and the next: the next pull carries on. `doubted`: files whose copy
+        here didn't check out, which come again unless they're as they came."""
+        for relative in doubted:
+            known = self.files.get(relative)
+            if known is not None and known.owner.casefold() != self.me.casefold():
+                known.md5 = known.md5 if self.sent(relative) else ""
         remote = self._walk()
         fetched = 0
         try:
             for relative, (file_id, checksum, owner) in sorted(remote.items()):
                 known = self.files.get(relative)
-                if known is not None and known.id == file_id and known.md5 == checksum:
+                if (
+                    known is not None
+                    and known.id == file_id
+                    and known.md5 == checksum
+                    and not self._theirs_lost(relative, known)
+                ):
                     known.owner, known.missing = owner, 0.0
                     continue
+                self._in_time()
                 data = self.drive.download(file_id)
                 if len(data) > LARGEST:
                     self._pass_over(relative, f"it's too large ({len(data)} bytes)")
@@ -214,7 +269,7 @@ class Mirror:
             for relative, known in list(self.files.items()):
                 if relative in remote:
                     continue
-                if not known.missing:
+                if not known.missing or known.missing > now:  # or the clock was ahead then
                     known.missing = now
                 elif now - known.missing >= GONE_AFTER:
                     if safe_path(relative):

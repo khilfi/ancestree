@@ -4,6 +4,7 @@ import { useLocation, useNavigate } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { printPage } from "@/lib/print";
 import { Contents, SearchResults } from "./Contents";
 import { GUIDE, ONLINE, searchGuide, sectionFor } from "./guide";
 
@@ -61,7 +62,7 @@ export function GuidePage() {
             <ArrowLeftIcon />
             Back
           </Button>
-          <Button variant="ghost" size="sm" onClick={() => window.print()}>
+          <Button variant="ghost" size="sm" onClick={() => printPage()}>
             <PrinterIcon />
             Print
           </Button>

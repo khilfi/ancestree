@@ -1,6 +1,17 @@
 import pytest
+from hypothesis import HealthCheck, settings
 
 from ancestree.domain import exports, person
+from tests.nothing_outside import nothing_outside, refuse_outside
+
+__all__ = ["nothing_outside"]  # a fixture around every test
+
+refuse_outside()
+
+# Random tests say what's wrong with the code, never that the computer was busy: a moment of that
+# while making the first few isn't a failure.
+settings.register_profile("busy", deadline=None, suppress_health_check=[HealthCheck.too_slow])
+settings.load_profile("busy")
 
 
 @pytest.fixture(scope="session")

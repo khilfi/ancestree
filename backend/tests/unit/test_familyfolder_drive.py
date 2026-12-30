@@ -8,16 +8,27 @@ from __future__ import annotations
 import io
 import json
 import ssl
+import time
 import urllib.error
 import urllib.request
 from email.message import Message
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from ancestree.familyfolder import google
 from ancestree.familyfolder.drive import Drive, DriveError
-from ancestree.familyfolder.google import CERTIFICATE, CertificateError, OfflineError
+from ancestree.familyfolder.google import (
+    CERTIFICATE,
+    CertificateError,
+    Client,
+    OfflineError,
+    Session,
+    Tokens,
+)
+from ancestree.services.context import Context
+from ancestree.services.familyfolder import FamilyFolder
 
 ACCOUNT = {"user": {"emailAddress": "keeper@example.com"}}
 
@@ -55,9 +66,11 @@ class Opener:
     def __init__(self, answers: list[Answer | Exception]) -> None:
         self.answers = answers
         self.urls: list[str] = []
+        self.tokens: list[str | None] = []
 
     def __call__(self, request: urllib.request.Request, timeout: float = 0) -> Answer:
         self.urls.append(request.full_url)
+        self.tokens.append(request.get_header("Authorization"))
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
@@ -104,6 +117,38 @@ def test_drive_busy_for_too_long_is_left_to_the_next_round(monkeypatch: pytest.M
     assert (len(opener.urls), len(waits)) == (4, 3)
 
 
+def test_a_token_google_takes_no_more_is_had_again_at_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A token lasts an hour, by this computer's clock: one had while the clock was a day fast
+    seemed good for a day once the clock was right, and every round was refused till then."""
+    given: list[str] = []
+
+    def post(_: str, form: dict[str, str]) -> dict[str, Any]:
+        given.append(form["grant_type"])
+        return {"access_token": f"made-up-{len(given)}", "expires_in": 3599}
+
+    monkeypatch.setattr(google, "_post", post)
+    answers: list[Answer | Exception] = [refused(401, "authError"), Answer(ACCOUNT)]
+    opener = Opener(answers)
+    monkeypatch.setattr(urllib.request, "urlopen", opener)
+    a_day_fast = time.time() + 24 * 3600 + 3599
+    session = Session(
+        Client("made-up-client", "made-up-secret"),
+        Tokens("refresh", "keeper@example.com", access="had-then", expires=a_day_fast),
+    )
+    folder = FamilyFolder(Context(None, "neo4j", tmp_path))  # type: ignore[arg-type]
+    drive = folder._make_drive(session)
+    assert drive.account() == "keeper@example.com"
+    assert opener.tokens == ["Bearer had-then", "Bearer made-up-1"]
+
+    # Refused with a new one too, it isn't the token: said, not asked for ever.
+    answers += [refused(401, "authError"), refused(401, "authError")]
+    with pytest.raises(DriveError) as said:
+        drive.account()
+    assert (said.value.status, len(opener.urls), len(given)) == (401, 4, 2)
+
+
 def test_no_internet_is_said_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     drive, _, waits = drive_with(monkeypatch, [urllib.error.URLError("no route")])
     with pytest.raises(OfflineError) as said:
@@ -135,6 +180,68 @@ def test_a_certificate_that_cant_be_checked_is_said_as_itself(
     with pytest.raises(OfflineError) as offline:
         google._post(google.TOKEN, {"grant_type": "refresh_token"})
     assert not isinstance(offline.value, CertificateError)
+
+
+@pytest.mark.parametrize("said", ["invalid_client", "unauthorized_client", "deleted_client"])
+def test_a_client_google_no_longer_knows_is_said_as_the_projects(
+    monkeypatch: pytest.MonkeyPatch, said: str
+) -> None:
+    """Google deletes a client itself once no one has signed in through it for six months, and
+    then says "deleted_client": taken for any other trouble, it was shown in Google's words
+    alone, with nothing to do about it."""
+    body = json.dumps({"error": said, "error_description": "The OAuth client was deleted."})
+    no = urllib.error.HTTPError(google.TOKEN, 401, "no", Message(), io.BytesIO(body.encode()))
+    monkeypatch.setattr(urllib.request, "urlopen", Opener([no]))
+    session = google.Session(google.Client("made-up", "made-up"), google.Tokens("refresh"))
+    with pytest.raises(google.ProjectGoneError):
+        session.access_token()
+
+
+PAGE = b"<!DOCTYPE html><html><title>Welcome to Hotel Contoh Wi-Fi</title>Room number?</html>"
+
+
+class Page(Answer):
+    """A page where Google's answer should be: a Wi-Fi's sign-in, or a filter's."""
+
+    def __init__(self) -> None:
+        self.body, self.headers = PAGE, {"Content-Type": "text/html"}
+
+
+def page_refusing(status: int) -> urllib.error.HTTPError:
+    url = "https://www.googleapis.com/drive/v3/about"
+    return urllib.error.HTTPError(url, status, "no", Message(), io.BytesIO(PAGE))
+
+
+@pytest.mark.parametrize("status", [200, 403, 404, 511])
+def test_a_page_in_googles_place_is_no_answer_of_drives(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """A Wi-Fi's sign-in page, or a workplace's filter: not a fault of this computer's, nor
+    Drive saying the family folder is gone. It's tried again, as no internet is."""
+    drive, _, waits = drive_with(
+        monkeypatch, [Page() if status == 200 else page_refusing(status) for _ in range(2)]
+    )
+    with pytest.raises(OfflineError) as said:
+        drive.account()
+    assert "wasn't Google" in str(said.value)
+    assert "<" not in str(said.value)
+    if status == 200:
+        with pytest.raises(OfflineError):
+            drive.upload("a.bin", "folder", b"a")
+        monkeypatch.setattr(urllib.request, "urlopen", Opener([Page()]))
+        with pytest.raises(OfflineError):  # the sign-in's own calls alike
+            google._post(google.TOKEN, {"grant_type": "refresh_token"})
+    assert waits == []
+
+
+def test_the_folders_that_hold_a_file_are_found_whatever_theyre_called(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = Answer({"files": [{"parents": ["one"]}], "nextPageToken": "more"})
+    drive, opener, _ = drive_with(monkeypatch, [first, Answer({"files": [{"parents": ["two"]}]})])
+    assert drive.own_holding("family.json") == ["one", "two"]
+    assert "name+%3D+%27family.json%27" in opener.urls[0]
+    assert "%27me%27+in+owners+and+trashed+%3D+false" in opener.urls[0]
 
 
 def test_a_files_id_stays_in_its_own_place_in_an_address(monkeypatch: pytest.MonkeyPatch) -> None:

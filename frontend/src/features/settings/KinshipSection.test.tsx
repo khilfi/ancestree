@@ -25,13 +25,16 @@ vi.hoisted(() => {
 
 let root: Root | undefined;
 
-function answer(setup: "keeper" | "member" | null) {
+function answer(setup: "keeper" | "member" | null, offered = false) {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const path = new URL((input as Request).url).pathname;
     if (path === "/api/kinship/settings") {
       return Response.json({ language: "ms", titles: ["long", "ngah", "lang"], youngest: "su" });
     }
-    if (path === "/api/family-folder") return Response.json({ setup, role: null });
+    if (path === "/api/family-folder") {
+      const offer_made = offered ? { device: "a", name: "Siti's laptop" } : null;
+      return Response.json({ setup, role: null, offer_made });
+    }
     return new Response("{}", { status: 404 });
   });
 }
@@ -86,5 +89,14 @@ describe("Settings → Kinship → Malay birth-order titles", () => {
     await until("so set your family's here");
     await vi.waitFor(() => expect(document.querySelector("#title-0")).not.toBeNull());
     expect(document.querySelector<HTMLInputElement>("#title-0")?.disabled).toBe(false);
+  });
+
+  it("holds them while the keeper offers the family to another computer", async () => {
+    answer("keeper", true);
+    await show();
+    await vi.waitFor(() =>
+      expect(document.querySelector<HTMLInputElement>("#title-0")?.disabled).toBe(true),
+    );
+    expect(document.body.textContent).not.toContain("Add a title");
   });
 });

@@ -11,9 +11,10 @@ import { createHashRouter } from "react-router";
 import { Root } from "@/app/Root";
 import { z } from "@/lib/schema";
 import { installCopy } from "./answers";
+import { backCloses } from "./back";
 import { LockScreen } from "./LockScreen";
 import { copyRoutes } from "./routes";
-import { type CopySnapshot, openCopy, readSealed } from "./snapshot";
+import { type CopySnapshot, DamagedError, openCopy, readSealed } from "./snapshot";
 
 // The copy allows no eval (its Content-Security-Policy): zod's forms check without trying it,
 // which the browser would report as a violation.
@@ -25,6 +26,7 @@ const root = createRoot(element);
 
 function start(snapshot: CopySnapshot) {
   installCopy(snapshot);
+  backCloses();
   root.render(<Root router={createHashRouter(copyRoutes)} copy={snapshot.about} />);
 }
 
@@ -38,7 +40,7 @@ function broken(message: string) {
 
 const sealed = readSealed();
 if (!sealed) {
-  broken("This copy's family isn't in it: the file may be damaged. Ask for a new copy.");
+  broken(new DamagedError().message);
 } else if (sealed.locked) {
   root.render(<LockScreen onOpen={async (password) => start(await openCopy(sealed, password))} />);
 } else {

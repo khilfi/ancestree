@@ -5,7 +5,10 @@ import io
 
 import pytest
 
+from ancestree.domain.relationship import SpouseStatus
+from ancestree.exchange.family import SpouseRow
 from ancestree.exchange.spreadsheet import COLUMNS, ENCODING, guard, unguard, write_people_csv
+from ancestree.importing.cells import spouse_status
 from tests.unit.export_family import NOTES, sample_family
 
 # The spreadsheet with every column, the place of death's too: its switch on.
@@ -67,6 +70,17 @@ def test_other_kinds_of_parent_and_former_spouses_are_named_as_such() -> None:
     assert table["Rahman"]["Spouses"] == "Siti binti Ali (former wife)"
     assert table["Siti"]["Died"] == "in the war"
     assert table["Umar"]["Parents"] == ""  # only an unknown parent
+
+
+def test_a_widow_is_written_as_one_and_not_as_married() -> None:
+    family, ids = sample_family()
+    family.spouses[1] = SpouseRow(ids["Hassan"], ids["Mariam"], SpouseStatus.WIDOWED, 1)
+    table = {row["ID"]: row for row in csv.DictReader(io.StringIO(write_people_csv(family)))}
+
+    assert table[ids["Hassan"]]["Spouses"] == "Mariam binti Salleh (widowed)"
+    assert table[ids["Mariam"]]["Spouses"] == "Hassan bin Ismail (widowed)"
+    # As the import reads it.
+    assert spouse_status("widowed") is SpouseStatus.WIDOWED
 
 
 def test_excel_reads_it_as_utf8() -> None:

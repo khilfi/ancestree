@@ -1,6 +1,7 @@
 """Merging two people: someone entered twice becomes one, over HTTP. Names are the
 fictional family's."""
 
+import sys
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from PIL import Image
 
 from ancestree.config import Settings
 from ancestree.seed.loader import load_seed
+from ancestree.storage import files
 from tests.integration.conftest import create_person, get_person, link
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -191,6 +193,43 @@ async def test_a_merge_keeps_a_marriages_order_and_minds_which_way_a_link_goes(
     }
 
 
+async def test_a_merge_keeps_what_each_link_says_and_the_notes_already_there(
+    client: httpx.AsyncClient,
+) -> None:
+    """A child by adoption stays one, a divorce stays a divorce, and what the one kept says isn't
+    written over. A link left out comes back with the other from the Trash."""
+    father = await create_person(client, "Hassan bin Ismail", gender="male")
+    other_father = await create_person(client, "Yusof bin Daud", gender="male")
+    adopted = await create_person(client, "Siti binti Ahmad", gender="female")
+    first_wife = await create_person(client, "Aminah binti Yusof", gender="female")
+    ali = await create_person(client, "Ali bin Hassan", gender="male", notes="Born at home.")
+    twice = await create_person(client, "Ali", gender="male", notes="Kept chickens.")
+    for a, b, a_is, said in (
+        (father, ali, "parent", {}),
+        (other_father, twice, "parent", {}),
+        (twice, adopted, "parent", {"kind": "adoptive"}),
+        (twice, first_wife, "spouse", {"status": "divorced"}),
+    ):
+        assert (await link(client, a["id"], b["id"], a_is, **said)).status_code == 201
+
+    merged = await client.post(f"/api/persons/{ali['id']}/merge", json={"other": twice["id"]})
+    assert merged.status_code == 200, merged.text
+    ali_now = await get_person(client, ali["id"])
+    assert ali_now["notes"] == "Born at home."
+    [group] = ali_now["child_groups"]
+    assert [(child["id"], child["kind"]) for child in group["children"]] == [
+        (adopted["id"], "adoptive")
+    ]
+    assert [(wife["id"], wife["status"]) for wife in ali_now["spouses"]] == [
+        (first_wife["id"], "divorced")
+    ]
+
+    [entry] = (await client.get("/api/trash")).json()
+    restored = await client.post(f"/api/trash/{entry['entry']}/restore")
+    assert restored.status_code == 200, restored.text
+    assert parents_of(await get_person(client, twice["id"])) == {other_father["id"]}
+
+
 async def test_undo_takes_back_the_photo_and_story_a_merge_copied(
     client: httpx.AsyncClient, settings: Settings
 ) -> None:
@@ -271,3 +310,73 @@ async def test_undo_never_overwrites_a_copied_photo_changed_since(
     assert refused.json()["detail"]["code"] == "cant_undo"
     assert "photo or story" in refused.json()["detail"]["message"]
     assert (await get_person(client, ali["id"]))["photo_version"] is not None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows keeps an open file where it is")
+async def test_undo_of_a_merge_with_the_photo_open_is_done_whole_or_not_at_all(
+    client: httpx.AsyncClient, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tree went back and the photo didn't, so nothing could be undone or redone after."""
+    monkeypatch.setattr(files, "_WAITS", (0.0,))
+    ali = await create_person(client, "Ali bin Hassan")
+    twice = await create_person(client, "Ali Hassan")
+    await give_photo(client, twice["id"], (90, 120, 200))
+    merged = await client.post(f"/api/persons/{ali['id']}/merge", json={"other": twice["id"]})
+    assert merged.status_code == 200, merged.text
+    kept_folder = settings.data_dir / "people" / ali["id"]
+    copied = own_files(kept_folder)
+
+    with (kept_folder / "profile" / "original.jpg").open("rb"):
+        refused = await client.post("/api/history/undo")
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["code"] == "folder_in_use"
+    assert own_files(kept_folder) == copied
+    assert (await client.get(f"/api/persons/{twice['id']}")).status_code == 404
+
+    assert (await client.post("/api/history/undo")).status_code == 200
+    assert own_files(kept_folder) == set()
+    assert (await get_person(client, twice["id"]))["photo_version"] is not None
+
+
+async def test_a_merge_with_a_photo_that_cant_be_read_changes_nothing(
+    client: httpx.AsyncClient, settings: Settings
+) -> None:
+    """The two were made one, then the photo couldn't be read: it was said to have failed, the
+    other stayed in the tree with their links gone, and Undo knew nothing of it."""
+    hassan = await create_person(client, "Hassan bin Ismail", gender="male")
+    ali = await create_person(client, "Ali bin Hassan")
+    twice = await create_person(client, "Ali Hassan")
+    assert (await link(client, hassan["id"], twice["id"], "parent")).status_code == 201
+    await give_photo(client, twice["id"], (90, 120, 200))
+    (settings.data_dir / "people" / twice["id"] / "profile" / "original.jpg").write_bytes(b"junk")
+
+    refused = await client.post(f"/api/persons/{ali['id']}/merge", json={"other": twice["id"]})
+    assert refused.status_code == 409
+    assert "Ali Hassan's photo" in refused.json()["detail"]["message"]
+    assert parents_of(await get_person(client, twice["id"])) == {hassan["id"]}
+    assert parents_of(await get_person(client, ali["id"])) == set()
+
+
+async def test_a_merge_stopped_half_way_can_be_undone(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The disk full by the time their photo was copied: the two were one already."""
+    hassan = await create_person(client, "Hassan bin Ismail", gender="male")
+    ali = await create_person(client, "Ali bin Hassan")
+    twice = await create_person(client, "Ali Hassan")
+    assert (await link(client, hassan["id"], twice["id"], "parent")).status_code == 201
+    await give_photo(client, twice["id"], (90, 120, 200))
+
+    def full(*args: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(files, "store_photo", full)
+        failed = await client.post(f"/api/persons/{ali['id']}/merge", json={"other": twice["id"]})
+    assert failed.status_code == 500
+    assert "the disk is full" in failed.json()["detail"]["message"]
+
+    undone = await client.post("/api/history/undo")
+    assert undone.status_code == 200, undone.text
+    assert parents_of(await get_person(client, twice["id"])) == {hassan["id"]}
+    assert parents_of(await get_person(client, ali["id"])) == set()

@@ -1,5 +1,6 @@
 """ "Me" and What's missing's quick fixes, M12."""
 
+import asyncio
 from typing import Any
 
 import httpx
@@ -89,3 +90,40 @@ async def test_me_must_be_someone_real(client: httpx.AsyncClient) -> None:
     refused = await client.put("/api/family/me", json={"person": unknown["id"]})
     assert refused.status_code == 409
     assert refused.json()["detail"]["code"] == "not_a_person"
+
+
+async def test_birth_order_is_set_through_an_unknown_parent(client: httpx.AsyncClient) -> None:
+    umar = await create_person(client, "Umar")
+    hana = await create_person(client, "Hana")
+    await link(client, umar["id"], hana["id"], "sibling")  # an unknown parent joins them
+    [unknown] = (await client.get(f"/api/persons/{umar['id']}")).json()["parents"]
+    facts = (await client.get("/api/family/facts")).json()
+    assert [g["parents"] for g in facts["to_fill_in"]["no_birth_order"]] == [[]]
+
+    saved = await client.put(
+        f"/api/persons/{unknown['id']}/children/order",
+        json={"child_ids": [hana["id"], umar["id"]]},
+    )
+    assert saved.status_code == 200
+    facts = (await client.get("/api/family/facts")).json()
+    assert facts["to_fill_in"]["no_birth_order"] == []
+
+
+async def test_your_own_settings_wait_for_a_restore_to_finish(
+    client: httpx.AsyncClient,
+) -> None:
+    """A restore, and the family arriving on a relative's computer, put every setting in place at
+    once: one chosen as it does is written after, or it would be lost."""
+    ali = await create_person(client, "Ali bin Rosli")
+    transport = client._transport
+    assert isinstance(transport, httpx.ASGITransport)
+    history = transport.app.state.history  # type: ignore[attr-defined]
+    async with history.lock:  # as a restore holds it
+        choosing = [
+            asyncio.create_task(client.put("/api/family/me", json={"person": ali["id"]})),
+            asyncio.create_task(client.put("/api/kinship/settings", json={"language": "jv"})),
+        ]
+        done, _ = await asyncio.wait(choosing, timeout=1)
+        assert not done
+    assert [(await each).status_code for each in choosing] == [200, 200]
+    assert await me(client) == {"person": ali["id"]}

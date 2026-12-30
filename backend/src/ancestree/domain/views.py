@@ -196,6 +196,8 @@ class TrashEntry(BaseModel):
     deleted_at: datetime
     restore_until: datetime
     link_count: int
+    damaged: bool = False  # its record can't be read: said, but not to be restored
+    in_tree: bool = False  # back by another way, as with a relative's change: nor restored
 
 
 class RestoreResult(BaseModel):

@@ -9,9 +9,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, type ReactNode, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { createMemoryRouter, RouterProvider } from "react-router";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys } from "@/api/queries";
 import type { PersonDetail } from "@/api/types";
+import { GrowingText } from "@/components/ui/growing-text";
 import { until } from "@/viewer/looking";
 import { AddRelativeDialog } from "./AddRelativeDialog";
 import { type DateParts, DatePicker, dateInput, NO_DATE } from "./DatePicker";
@@ -63,6 +65,7 @@ let root: Root | undefined;
 let asked: { method: string; path: string; body: unknown }[] = [];
 let here = true; // whether Aina is in the tree
 let shown: PersonDetail = aina; // as the engine answers her
+let tooLong: Record<string, number> = {}; // what the engine refuses as she's saved, and its limit
 
 afterEach(() => {
   act(() => root?.unmount());
@@ -71,6 +74,7 @@ afterEach(() => {
   asked = [];
   here = true;
   shown = aina;
+  tooLong = {};
 });
 
 function answer() {
@@ -92,6 +96,14 @@ function answer() {
         );
       }
       return Response.json(shown);
+    }
+    if (path === "/api/persons/aina" && request.method === "PUT" && Object.keys(tooLong).length) {
+      const detail = Object.entries(tooLong).map(([field, most]) => ({
+        type: "string_too_long",
+        loc: ["body", ...field.split(".")],
+        msg: `String should have at most ${most} characters`,
+      }));
+      return Response.json({ detail }, { status: 422 });
     }
     if (path === "/api/persons/aina" && request.method === "PUT") {
       return Response.json({ person: { ...aina, ...body }, notices: [] });
@@ -229,6 +241,24 @@ describe("the panel's top", () => {
     const foot = button("Save").closest("div");
     expect(foot?.className).toContain("sticky");
     expect(foot?.contains(button("Cancel"))).toBe(true);
+  });
+
+  // Edit is under the name whichever tab is open, and the form is under Details: pressed from
+  // Relatives, it hid the buttons and showed no form.
+  it("shows the form when Edit is pressed from Relatives", async () => {
+    answer();
+    show(panel());
+    await until("Aina binti Hassan");
+    const relatives = [...document.querySelectorAll<HTMLElement>('[role="tab"]')].find((each) =>
+      each.textContent?.startsWith("Relatives"),
+    );
+    act(() => {
+      relatives?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+    });
+    await until("No parents recorded.");
+    act(() => button("Edit").click());
+    await until("Full name");
+    expect(button("Save")).toBeTruthy();
   });
 
   // Found by the journeys: after Undo of adding someone, the panel stayed open on them,
@@ -393,6 +423,104 @@ describe("Esc and the panel", () => {
   });
 });
 
+// The form was saved whole: a relative's change that came in while it was open, a note or a
+// nickname, was put back to what it had been, and nothing said so.
+describe("someone changed elsewhere while their form is open", () => {
+  it("keeps the other's changes, saving only what was changed here", async () => {
+    answer();
+    show(panel());
+    await wait(() => document.querySelector("h2") !== null);
+    act(() => button("Edit").click());
+    type(document.getElementById("occupation") as HTMLTextAreaElement, "Carpenter");
+    const birth = { ...aina.birth_date, value: { ...aina.birth_date?.value, year: 1951 } };
+    shown = {
+      ...aina,
+      nickname: "Joe",
+      notes: "Added by a relative.",
+      birth_date: birth,
+    } as PersonDetail;
+    await act(async () => button("Save").click());
+    await wait(() => asked.some((each) => each.method === "PUT"));
+    expect(asked.find((each) => each.method === "PUT")?.body).toMatchObject({
+      occupation: "Carpenter",
+      nickname: "Joe",
+      notes: "Added by a relative.",
+      birth_date: { year: 1951 },
+    });
+  });
+
+  it("keeps what was changed here, where both changed the same", async () => {
+    answer();
+    show(panel());
+    await wait(() => document.querySelector("h2") !== null);
+    act(() => button("Edit").click());
+    type(document.getElementById("nickname") as HTMLTextAreaElement, "Na");
+    shown = { ...aina, nickname: "Joe" };
+    await act(async () => button("Save").click());
+    await wait(() => asked.some((each) => each.method === "PUT"));
+    expect(asked.find((each) => each.method === "PUT")?.body).toMatchObject({ nickname: "Na" });
+  });
+});
+
+// Lost to the page as the panel opened from a search, or as Edit gave way to the form, the
+// keyboard began again from the top of the window.
+describe("the keyboard, where the panel's controls come and go", () => {
+  const settled = () => act(() => new Promise((done) => setTimeout(done, 20)));
+  const at = () => document.activeElement;
+
+  it("is in the panel as it opens, in the form for Edit, and in the panel after it", async () => {
+    answer();
+    show(panel());
+    await wait(() => document.querySelector("h2") !== null);
+    await settled();
+    const aside = document.querySelector("aside");
+    expect(at()).toBe(aside);
+    act(() => button("Edit").focus());
+    act(() => button("Edit").click());
+    await settled();
+    expect(at()).toBe(document.querySelector("form"));
+    act(() => button("Cancel").focus());
+    act(() => button("Cancel").click());
+    await settled();
+    expect(at()).toBe(aside);
+  });
+
+  it("is caught too when what had it is still closing as the panel opens", async () => {
+    answer();
+    // The second look comes when the test says: on a busy computer it had gone by already.
+    let look = () => {};
+    const soon = globalThis.setTimeout;
+    vi.stubGlobal("setTimeout", (run: () => void, ms?: number) => {
+      if (ms !== 400) return soon(run, ms);
+      look = run;
+    });
+    const search = document.createElement("button");
+    document.body.append(search);
+    show(panel());
+    search.focus();
+    await wait(() => document.querySelector("h2") !== null);
+    await settled();
+    expect(at()).toBe(search);
+    search.remove(); // as a dialog's box goes, once it has faded out
+    act(look);
+    expect(at()).toBe(document.querySelector("aside"));
+  });
+
+  it("stays where it is, when it's somewhere", async () => {
+    answer();
+    show(
+      <>
+        <button type="button">On the tree</button>
+        {panel()}
+      </>,
+    );
+    act(() => button("On the tree").focus());
+    await wait(() => document.querySelector("h2") !== null);
+    await settled();
+    expect(at()).toBe(button("On the tree"));
+  });
+});
+
 describe("Ctrl+Enter", () => {
   it("saves the form from any of its boxes", async () => {
     answer();
@@ -411,6 +539,144 @@ describe("Ctrl+Enter", () => {
     await wait(() => asked.some((each) => each.method === "PUT"));
     const saved = asked.find((each) => each.method === "PUT")?.body as { occupation: string };
     expect(saved.occupation).toBe("Guru");
+  });
+});
+
+// Only the name, the dates and the notes once had room for words: for the rest, Save did
+// nothing, and said nothing.
+describe("what the engine refuses, said where it is", () => {
+  const field = (id: string) => document.getElementById(id) as HTMLTextAreaElement;
+
+  async function save(refused: Record<string, number>) {
+    answer();
+    tooLong = refused;
+    show(panel());
+    await wait(() => document.querySelector("h2") !== null);
+    act(() => button("Edit").click());
+    type(field("occupation"), "Padi farmer, then imam");
+    await act(async () => button("Save").click());
+    await wait(() => document.querySelector('form [role="alert"]') !== null);
+  }
+
+  it("says it under the box, tied to it, and puts the keyboard there", async () => {
+    await save({ occupation: 200 });
+    const occupation = field("occupation");
+    expect(occupation.getAttribute("aria-invalid")).toBe("true");
+    const said = document.getElementById(occupation.getAttribute("aria-describedby") ?? "");
+    expect(said?.textContent).toBe("Too long: 200 characters at most.");
+    expect(document.activeElement).toBe(occupation);
+    expect(field("nickname").getAttribute("aria-invalid")).not.toBe("true");
+  });
+
+  it("opens a place folded away, to say it there", async () => {
+    await save({ "residence.address": 300 });
+    const place = document.querySelector('[aria-controls="residence-place"]');
+    expect(place?.getAttribute("aria-expanded")).toBe("true");
+    const address = document.querySelector('[aria-label="Where they live now: address"]');
+    expect(address?.getAttribute("aria-invalid")).toBe("true");
+    const said = document.getElementById(address?.getAttribute("aria-describedby") ?? "");
+    expect(said?.textContent).toBe("Too long: 300 characters at most.");
+  });
+
+  it("says anything else in a note, never nothing", async () => {
+    const said = vi.spyOn(toast, "error").mockReturnValue("");
+    answer();
+    tooLong = { something_new: 5 };
+    show(panel());
+    await wait(() => document.querySelector("h2") !== null);
+    act(() => button("Edit").click());
+    type(field("occupation"), "Padi farmer");
+    await act(async () => button("Save").click());
+    await wait(() => said.mock.calls.length > 0);
+    expect(said.mock.calls[0]?.[0]).toBe("Too long: 5 characters at most.");
+    said.mockRestore();
+  });
+});
+
+// Enter pressed twice, or held, sent the form each time: the same person added two or more times.
+describe("Enter pressed twice, or held", () => {
+  /** Enter as a held key gives it: again and again, too soon for the page to have drawn between. */
+  function enter(box: HTMLElement, times: number) {
+    act(() => {
+      for (let each = 0; each < times; each++) {
+        box.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+        );
+      }
+    });
+  }
+  const sent = () => asked.filter((each) => each.method === "POST").length;
+  /** Then once the page has drawn, the form on its way: again. Only then is it answered. */
+  async function enterAgain(box: HTMLElement, answered: () => void) {
+    await vi.waitFor(() => expect(sent()).toBeGreaterThan(0));
+    await act(() => new Promise((done) => setTimeout(done, 5)));
+    enter(box, 1);
+    await act(() => new Promise((done) => setTimeout(done, 20)));
+    expect(sent()).toBe(1);
+    await act(async () => answered());
+  }
+  /** What's sent is on its way until the answer this gives is called, however busy the computer. */
+  const slowly = () => {
+    const quick = globalThis.fetch;
+    let answered = () => {};
+    const waiting = new Promise<void>((done) => {
+      answered = done;
+    });
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const response = await quick(input);
+      if ((input as Request).method !== "GET") await waiting;
+      return response;
+    });
+    return answered;
+  };
+
+  it("adds someone new once", async () => {
+    answer();
+    const answered = slowly();
+    show(<PersonPanel personId={null} onSelect={nothing} onClose={nothing} onDelete={nothing} />);
+    await until("Add a person");
+    const name = document.querySelector<HTMLTextAreaElement>("#full_name");
+    if (!name) throw new Error("No name");
+    type(name, "Siti binti Ali");
+    enter(name, 3);
+    await enterAgain(name, answered);
+  });
+
+  it("presses no greyed-out button from a box that grows, as in any other box", () => {
+    const sent = vi.fn((event: { preventDefault: () => void }) => event.preventDefault());
+    const form = (greyed: boolean) => (
+      <form onSubmit={sent}>
+        <GrowingText aria-label="Town" />
+        <button type="submit" disabled={greyed}>
+          Save
+        </button>
+      </form>
+    );
+    const box = () => document.querySelector<HTMLElement>('[aria-label="Town"]');
+    show(form(true));
+    enter(box() as HTMLElement, 1);
+    expect(sent).not.toHaveBeenCalled();
+    act(() => root?.unmount());
+    show(form(false));
+    enter(
+      [...document.querySelectorAll<HTMLElement>('[aria-label="Town"]')].at(-1) as HTMLElement,
+      1,
+    );
+    expect(sent).toHaveBeenCalledOnce();
+  });
+
+  it("adds a relative once", async () => {
+    answer();
+    const answered = slowly();
+    show(
+      <AddRelativeDialog person={aina} relation="child" onClose={nothing} onOpenPerson={nothing} />,
+    );
+    await until("Add a child of Aina binti Hassan");
+    const name = document.querySelector<HTMLTextAreaElement>("#relative_name");
+    if (!name) throw new Error("No name");
+    type(name, "Iman binti Hafiz");
+    enter(name, 3);
+    await enterAgain(name, answered);
   });
 });
 

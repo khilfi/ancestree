@@ -103,16 +103,16 @@ def towns_around(places: Gazetteer, people: Iterable[MapPerson]) -> list[Town]:
         and located.lat is not None
         and located.lon is not None
     }
+
+    def theirs(entry: Entry) -> bool:
+        return (entry.lat, entry.lon) in points
+
     nearest: dict[Entry, float] = {}  # each with how far it is from the family's nearest place
     for lat, lon in points:
-        close = 0
-        for distance, entry in places.near(lat, lon, FAR_KM):
-            if (entry.lat, entry.lon) in points:
-                continue
-            counted = distance <= CLOSE_KM and close < NEAREST
-            close += counted
-            if counted or entry.population >= BIG:
-                nearest[entry] = min(distance, nearest.get(entry, distance))
+        close = [pair for pair in places.near(lat, lon, CLOSE_KM) if not theirs(pair[1])]
+        far = [pair for pair in places.near(lat, lon, FAR_KM, BIG) if not theirs(pair[1])]
+        for distance, entry in [*close[:NEAREST], *far]:
+            nearest[entry] = min(distance, nearest.get(entry, distance))
     chosen = sorted(
         nearest,
         key=lambda entry: (
@@ -159,6 +159,20 @@ async def family_map(
     written = {place.country for row in shown for place in (row.lives, row.born, row.died) if place}
     await asyncio.to_thread(places.load, [places.country_code(country) for country in written])
     find = _Finder(places, _pinned(pins), exact)
+    people = await asyncio.to_thread(_placed, rows, hidden, homes, find)
+    towns = await asyncio.to_thread(towns_around, places, people)
+    return FamilyMap(
+        people=sorted(people, key=lambda person: str(person.id)), pins=pins.pins, towns=towns
+    )
+
+
+def _placed(
+    rows: Iterable[Places],
+    hidden: Collection[str],
+    homes: Mapping[str, AtParents | None],
+    find: _Finder,
+) -> list[MapPerson]:
+    """Everyone with their places found: off the event loop, as a big family's takes a while."""
     people = []
     for row in rows:
         at = homes.get(row.id)
@@ -180,10 +194,7 @@ async def family_map(
                     id=UUID(row.id), lives=find(row.lives), born=find(row.born), died=find(row.died)
                 )
             )
-    towns = await asyncio.to_thread(towns_around, places, people)
-    return FamilyMap(
-        people=sorted(people, key=lambda person: str(person.id)), pins=pins.pins, towns=towns
-    )
+    return people
 
 
 def _homes(row: Places, kinds: Kinds) -> list[dict[str, Any]]:
@@ -288,7 +299,7 @@ async def put_pin(ctx: Context, pin: Pin) -> MapPins:
     if not (pin.town or pin.state):
         raise RuleError("no_place", "Say which town or state to put on the map.")
     key = pin_key(pin.place())
-    now = await asyncio.to_thread(read_pins, ctx.data_dir)
+    now = await asyncio.to_thread(read_pins, ctx.data_dir, surely=True)
     pins = MapPins(pins=[*(p for p in now.pins if pin_key(p.place()) != key), pin])
     await asyncio.to_thread(write_pins, ctx.data_dir, pins)
     return pins
@@ -297,7 +308,7 @@ async def put_pin(ctx: Context, pin: Pin) -> MapPins:
 async def remove_pin(ctx: Context, place: Place) -> MapPins:
     """Take a place's pin off the map: it's found in the gazetteer again, if it can be."""
     key = pin_key(place)
-    now = await asyncio.to_thread(read_pins, ctx.data_dir)
+    now = await asyncio.to_thread(read_pins, ctx.data_dir, surely=True)
     if not any(pin_key(pin.place()) == key for pin in now.pins):
         raise RuleError("no_pin", f"{_named(place)} isn't on the map by hand.")
     pins = MapPins(pins=[pin for pin in now.pins if pin_key(pin.place()) != key])

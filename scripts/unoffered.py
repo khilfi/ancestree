@@ -4,7 +4,8 @@ A release is offered to every install only once its signed `updates/latest.json`
 that push is forgotten, as 0.8.3's was for a night, no install hears of the release. Run each day
 and after every release by `.github/workflows/offer-check.yml`, this compares the newest
 release of the app with the version `latest.json` offers, and fails, so GitHub emails, when a
-release has waited unoffered for over 6 hours.
+release has waited unoffered for over 6 hours. So it does when what's on offer can't be had: a
+file it names is gone from its release, or isn't the one that was signed.
 
     python scripts/unoffered.py [the repository's folder]
 
@@ -69,6 +70,30 @@ def waiting(releases: list[Release], offered: str, now: datetime) -> tuple[bool,
     )
 
 
+def spoiled(releases: list[Release], latest: dict[str, Any], sums: str) -> str | None:
+    """What stops installs taking the update on offer, if anything: a file `latest.json` names
+    that its release hasn't got, or one whose SHA-256, as GitHub gives it, isn't the one in
+    `sums`, the signed SHA256SUMS.txt kept beside the offer."""
+    there = {
+        str(asset["browser_download_url"]): asset
+        for release in releases
+        for asset in release.get("assets", [])
+        if asset.get("state") == "uploaded"
+    }
+    signed = {name: total for total, name in (line.split() for line in sums.splitlines() if line)}
+    for system, offered in latest.get("platforms", {}).items():
+        address = str(offered["url"])
+        name = address.rpartition("/")[2]
+        why = None
+        if address not in there:
+            why = "isn't in its release on GitHub"
+        elif there[address].get("digest") not in (None, f"sha256:{signed.get(name)}"):
+            why = "isn't the file that was signed"
+        if why is not None:
+            return f"{name}, on offer to every install on {system}, {why}: none can update."
+    return None
+
+
 def releases_on_github() -> list[Release]:
     api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
     if not api.startswith(("https://", "http://127.0.0.1:")):
@@ -87,10 +112,16 @@ def releases_on_github() -> list[Release]:
 def main(argv: list[str] | None = None, now: datetime | None = None) -> int:
     given = sys.argv[1:] if argv is None else argv
     folder = Path(given[0] if given else ".")
-    offered = json.loads((folder / "updates" / "latest.json").read_text("utf-8"))["version"]
-    late, said = waiting(releases_on_github(), str(offered), now or datetime.now(UTC))
+    latest = json.loads((folder / "updates" / "latest.json").read_text("utf-8"))
+    offered = str(latest["version"])
+    sums = folder / "updates" / offered / "SHA256SUMS.txt"
+    releases = releases_on_github()
+    late, said = waiting(releases, offered, now or datetime.now(UTC))
     print(f"::error::{said}" if late else said)
-    return 1 if late else 0
+    wrong = spoiled(releases, latest, sums.read_text("utf-8") if sums.is_file() else "")
+    if wrong is not None:
+        print(f"::error::{wrong}")
+    return 1 if late or wrong else 0
 
 
 if __name__ == "__main__":

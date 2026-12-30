@@ -10,8 +10,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopUpdate } from "@/api/desktop";
+import { useDiscardGuard } from "@/features/person/useDiscardGuard";
 import { AboutSection } from "@/features/settings/AboutSection";
 import { until } from "@/viewer/looking";
+import { CouldNotLoad } from "./StartAdvice";
 import { UpdateBanner } from "./UpdateBanner";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -47,6 +49,15 @@ const NONE: DesktopUpdate = {
 
 let root: Root | undefined;
 let asked: string[] = [];
+
+/** A form that's part of the page, as the person form is, with something typed in it. */
+function Typed() {
+  const { question } = useDiscardGuard(
+    () => true,
+    () => {},
+  );
+  return <>a form{question}</>;
+}
 
 /** The engine's answers: `update` for its update address, or null for no desktop engine. */
 function answer(update: DesktopUpdate | null, health: object = HEALTH) {
@@ -101,6 +112,46 @@ describe("the banner", () => {
     expect(document.body.textContent).toContain("The map shows towns.");
 
     act(() => button("Restart to update").click());
+    await until("Restarting…");
+    expect(asked).toContain("POST /api/desktop/update/restart");
+  });
+
+  it("says why a new version couldn't be installed, there and in Settings, and offers it still", async () => {
+    answer({
+      ...NONE,
+      available: { version: "0.2.1", notes: "" },
+      problem: "Access is denied. (os error 5)",
+    });
+    await show(
+      <>
+        <UpdateBanner />
+        <AboutSection />
+      </>,
+      "It couldn't be installed: Access is denied. (os error 5)",
+    );
+    await until("Version 0.2.1 is ready, but couldn't be installed: Access is denied.");
+    expect(button("Restart to update").disabled).toBe(false);
+  });
+
+  it("asks first when a form on the page isn't saved, for the restart takes it away", async () => {
+    answer({ ...NONE, available: { version: "0.2.1", notes: "" } });
+    await show(
+      <>
+        <UpdateBanner />
+        <Typed />
+      </>,
+      "is ready: 0.2.1",
+    );
+    act(() => button("Restart to update").click());
+    await until("Discard your changes?");
+    expect(asked).not.toContain("POST /api/desktop/update/restart");
+    act(() => button("Keep editing").click());
+    expect(document.body.textContent).toContain("a form");
+    expect(asked).not.toContain("POST /api/desktop/update/restart");
+
+    act(() => button("Restart to update").click());
+    await until("Discard your changes?");
+    act(() => button("Discard").click());
     await until("Restarting…");
     expect(asked).toContain("POST /api/desktop/update/restart");
   });
@@ -168,5 +219,23 @@ describe("Settings → About", () => {
     answer(NONE, { ...HEALTH, database: "down" });
     await show(<AboutSection />, "Quit AncesTree from its icon by the clock");
     expect(document.body.textContent).not.toContain("Docker");
+  });
+
+  it("never speaks of Docker or a script in a release, whose engine was gone from the start", async () => {
+    vi.stubEnv("DEV", false); // as `vite build` writes it
+    answer(null, { ...HEALTH, database: "down" }); // before the engine said it's the desktop app's
+    const offline = new Error("Failed to fetch");
+    await show(
+      <>
+        <AboutSection />
+        <CouldNotLoad what="the family" error={offline} onRetry={() => {}} />
+      </>,
+      "Nothing is lost while it's stopped",
+    );
+    const words = document.body.textContent ?? "";
+    expect(words).not.toContain("Docker");
+    expect(words).not.toContain("dev.ps1");
+    expect(words.match(/Quit AncesTree from its icon by the clock/g)).toHaveLength(2);
+    vi.unstubAllEnvs();
   });
 });

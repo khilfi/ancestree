@@ -169,6 +169,18 @@ describe("the Layout menu's married-in families", () => {
     expect(again.filter(({ chosen }) => chosen).map(({ name }) => name)).toEqual(["Discs"]);
   });
 
+  it("changes nothing else, though another window has since", async () => {
+    answer();
+    await show();
+    settings = { centre: "hassan", colours: "generation", married_in: "fans" };
+    const discs = (await ways()).find(({ name }) => name === "Discs");
+    act(() => (discs?.item as HTMLElement | undefined)?.click());
+    for (let tries = 0; tries < 20 && saved.length === 0; tries++) {
+      await act(async () => new Promise((done) => setTimeout(done, 10)));
+    }
+    expect(saved).toEqual([{ centre: "hassan", colours: "generation", married_in: "discs" }]);
+  });
+
   it("shows Discs chosen where this computer chose it before", async () => {
     answer();
     settings = { centre: null, colours: "branch", married_in: "discs" };

@@ -14,10 +14,12 @@ carried out later through the app's own rules (services/returns.py).
   rows are (importing/matching.py).
 """
 
+import dataclasses
 from collections import defaultdict
 from collections.abc import Collection, Container, Mapping
 from dataclasses import dataclass
 from itertools import pairwise
+from os.path import commonprefix
 from typing import Any, Literal
 from uuid import UUID
 
@@ -55,6 +57,7 @@ _SPOUSE_WORDS = {
     SpouseStatus.WIDOWED: "married to {} (widowed)",
 }
 _EXCERPT = 160  # characters of a story shown in the review
+_BEFORE = 40  # of them, those before where a changed one parts from the tree's
 _LAST = 10_000  # where someone with no birth order goes
 # What people say about someone, as much as a sending brings, as the app takes it written
 # here (0.8.0): each piece's words and who wrote them, and the pieces about one person.
@@ -106,6 +109,8 @@ class SetDetail:
     person: str
     field: str  # as in PersonInput
     props: Props  # the properties that hold it, as they'll be
+    # The tree's, when compared: if they've changed since, they stay.
+    was: Props = dataclasses.field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
@@ -151,6 +156,8 @@ class Relink:
     kind: str | None  # a parent link's new kind; None: as it is
     status: SpouseStatus | None  # a marriage's new status; None: as it is
     swap: bool  # the parent becomes the child
+    # The tree's kind and status when compared: if either has changed since, it stays.
+    was: tuple[str | None, str | None] | None = dataclasses.field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -372,10 +379,22 @@ def with_said(text: str, said: list[Said]) -> str:
     return join_sources(join_said(story, said), sources)
 
 
-def _excerpt(text: str) -> str:
-    story, _ = split_sources(text)
-    flat = " ".join(story.split())
-    return flat if len(flat) <= _EXCERPT else flat[: _EXCERPT - 1].rstrip() + "…"
+def _excerpt(text: str, other: str = "") -> str:
+    """Some of a story for the review: its start; or, of one changed from `other`, from just
+    before where they part, or a change further on would seem none at all."""
+    flat, against = (" ".join(split_sources(each)[0].split()) for each in (text, other))
+    if flat == against:  # their Sources alone
+        flat, against = " ".join(text.split()), " ".join(other.split())
+    apart = len(commonprefix([flat, against]))
+    start = flat.rfind(" ", 0, apart - _BEFORE) + 1 if apart > _EXCERPT // 2 else 0
+    some = flat[start : start + _EXCERPT - 1].rstrip() if len(flat) - start > _EXCERPT else None
+    return ("…" if start else "") + (f"{some}…" if some else flat[start:])
+
+
+def _whole(text: str) -> str:
+    """The whole of a text the review shows only some of, for the keeper to read before it comes
+    in; "" for one it shows all of."""
+    return text.strip() if len(" ".join(text.split())) > _EXCERPT else ""
 
 
 def _ranked(orders: list[Any]) -> bool:
@@ -397,6 +416,9 @@ def _names(names: list[str]) -> str:
 # --- The comparison ----------------------------------------------------------------------------
 
 
+_TAKEN_OUT = "Taken out of the tree since, so what was changed about them is left out."
+
+
 class _Planner:
     def __init__(
         self,
@@ -407,18 +429,25 @@ class _Planner:
         sender: Sender | None = None,
     ) -> None:
         self.base = base
-        self.returned = returned
         self.tree = tree
+        self.returned = returned = self._as_they_are(returned)
         self.sender = sender
         self.answers = answers
         self.ids = dict(base.ids)
-        # Their links, the same shape as the base's: {id, type, source, target, kind, status}
-        self.links: dict[str, Props] = {
-            lid: link.model_dump(mode="json") for lid, link in returned.links.items()
-        }
         self.changes: list[ImportChange] = []
         self.questions: list[ImportQuestion] = []
         self.left_out: list[ImportLeftOut] = []
+        # Their links, the same shape as the base's: {id, type, source, target, kind, status}
+        self.links: dict[str, Props] = {}
+        for lid, sent in returned.links.items():
+            both = (str(sent.source), str(sent.target))
+            if all(end in returned.people for end in both):
+                self.links[lid] = sent.model_dump(mode="json")
+            else:  # the app never sends one
+                who = next((end for end in both if end in returned.people), None)
+                self.leave_out(
+                    self.name(who) if who else "A link", "", "Linked to someone who wasn't sent."
+                )
         self.second_look: list[ImportSecondLook] = []
         self.operations: dict[str, Operation] = {}
         self.look = Tree(list(tree.people.values()), tree.links, tree.kinds)
@@ -436,18 +465,37 @@ class _Planner:
 
     # --- Who is who ---
 
+    def _as_they_are(self, returned: Returned) -> Returned:
+        """What was sent, with nobody real in the tree, or as their changes started, called an
+        unknown parent: the app never does, and what's changed about one isn't looked at."""
+
+        def real(pid: str) -> bool:
+            known = self.tree.people.get(self.base.ids.get(pid, pid)) or self.base.people.get(pid)
+            return known is not None and not known.get("placeholder")
+
+        shammed = {
+            pid: person.model_copy(update={"placeholder": False})
+            for pid, person in returned.people.items()
+            if person.placeholder and real(pid)
+        }
+        return (
+            dataclasses.replace(returned, people=returned.people | shammed) if shammed else returned
+        )
+
     def tid(self, pid: str) -> str:
         """Someone of theirs, by their id in the tree."""
         return self.ids.get(pid, pid)
 
     def name(self, pid: str) -> str:
-        """Their name as sent; or as their changes started; or in the tree."""
+        """Their name in the tree, whatever they were called there: a change to it is a line of
+        its own, and no other line can say it's about someone else. Someone the tree doesn't
+        have, as sent; or as their changes started."""
+        if (props := self.tree.people.get(self.tid(pid))) is not None:
+            return str(props["full_name"])
         if (person := self.returned.people.get(pid)) is not None:
-            return person.full_name
-        if (record := self.base.people.get(pid)) is not None:
-            return str(record["full_name"])
-        props = self.tree.people.get(self.tid(pid))
-        return str(props["full_name"]) if props else "someone"
+            return "an unknown parent" if person.placeholder else person.full_name
+        record = self.base.people.get(pid)
+        return str(record["full_name"]) if record is not None else "someone"
 
     def gender(self, pid: str) -> Gender:
         if (person := self.returned.people.get(pid)) is not None:
@@ -463,6 +511,11 @@ class _Planner:
 
     def in_tree(self, pid: str) -> Props | None:
         return self.tree.people.get(self.tid(pid))
+
+    def both(self, whose: str, what: str) -> bool:
+        """Whether the computer says the keeper changed this too, before it took the keeper's
+        in beneath its own: a clash, though what it's compared with holds the keeper's."""
+        return f"{whose}:{what}" in self.returned.clashes
 
     def add(self, change: ImportChange, operation: Operation) -> None:
         self.changes.append(change)
@@ -596,7 +649,8 @@ class _Planner:
             if detail == "living" and after is None:
                 continue  # worked out from the dates
             known = then is not None
-            clash = known and held != was
+            clash = known and (held != was or self.both(pid, detail))
+            props = detail_props(detail, after)
             self.add(
                 ImportChange(
                     id=f"set:{tid}:{detail}",
@@ -611,7 +665,7 @@ class _Planner:
                     unsure=not known,
                     ticked=known and not clash,
                 ),
-                SetDetail(tid, detail, detail_props(detail, after)),
+                SetDetail(tid, detail, props, {key: now.get(key) for key in props}),
             )
 
     def _new_person(self, pid: str) -> None:
@@ -625,6 +679,13 @@ class _Planner:
         about = [
             f"b. {data.birth_date.year}" if data.birth_date and data.birth_date.year else "",
             shown(data.birth_place),
+            # The rest of what they hold, all of it: it comes in with them.
+            *(
+                f"{label}: {said}"
+                for name, label in _DETAILS.items()
+                if name not in ("full_name", "gender", "birth_date", "birth_place")
+                and (said := _said(values.get(name)))
+            ),
         ]
         self.add(
             ImportChange(
@@ -660,15 +721,15 @@ class _Planner:
             now = self.in_tree(pid)
             if now is not None:
                 self._details(pid, now, base.people[pid])
-            elif any(
-                self.values[pid].get(d) != _detail_or_none(base.people[pid], d)
-                for d in self.values[pid]
-            ):
-                self.leave_out(
-                    self.name(pid),
-                    "",
-                    "Taken out of the tree since, so what was changed about them is left out.",
+            elif (
+                any(
+                    self.values[pid].get(d) != _detail_or_none(base.people[pid], d)
+                    for d in self.values[pid]
                 )
+                or self._story_changed(pid)
+                or self._photo_versions(pid)[0] != self._photo_versions(pid)[1]
+            ):
+                self.leave_out(self.name(pid), "", _TAKEN_OUT)
         for pid in sorted(base.people.keys() - returned.people.keys()):
             if base.people[pid].get("placeholder"):
                 continue  # an unknown parent goes with its links, or is filled in
@@ -711,40 +772,44 @@ class _Planner:
             return self.parent_links.get((self.tid(a), self.tid(b)))
         return self.spouse_links.get(frozenset((self.tid(a), self.tid(b))))
 
-    def _children_of(self, links: Mapping[str, Props], parent: str) -> list[Props]:
-        return [
-            link
-            for link in links.values()
-            if link["type"] == "parent" and str(link["source"]) == parent
-        ]
+    @staticmethod
+    def _by_parent(links: Mapping[str, Props]) -> dict[str, list[Props]]:
+        """Each parent's links to their children."""
+        found: dict[str, list[Props]] = defaultdict(list)
+        for link in links.values():
+            if link["type"] == "parent":
+                found[str(link["source"])].append(link)
+        return found
 
     def _fill_ins(self) -> set[str]:
         """Unknown parents they filled in: gone from theirs, with a new parent standing where
         they stood for each of their children. Returns the links that stand for it."""
         base, returned = self.base, self.returned
-        new_links = sorted(self.links.keys() - base.links.keys())
+        started = self._by_parent(base.links)
+        # The parent links they made, by parent and by child, each in the order of their ids.
+        made_new = {lid: self.links[lid] for lid in sorted(self.links.keys() - base.links.keys())}
+        by_parent = self._by_parent(made_new)
+        by_child: dict[str, list[Props]] = defaultdict(list)
+        for link in made_new.values():
+            if link["type"] == "parent":
+                by_child[str(link["target"])].append(link)
         used: set[str] = set()
         for placeholder in sorted(base.people.keys() - returned.people.keys()):
             if not base.people[placeholder].get("placeholder"):
                 continue
-            theirs = self._children_of(base.links, placeholder)
+            theirs = started.get(placeholder, [])
             children = [str(link["target"]) for link in theirs if link["target"] in returned.people]
             if not children:
                 continue
             found: tuple[str, list[str]] | None = None
-            for lid in new_links:
-                link = self.links[lid]
+            for link in by_child.get(children[0], []):
                 parent = str(link["source"])
-                if link["type"] != "parent" or str(link["target"]) != children[0]:
-                    continue
                 if returned.people[parent].placeholder:
                     continue
                 made = [
-                    other
-                    for other in new_links
-                    if self.links[other]["type"] == "parent"
-                    and str(self.links[other]["source"]) == parent
-                    and str(self.links[other]["target"]) in children
+                    str(other["id"])
+                    for other in by_parent[parent]
+                    if str(other["target"]) in children
                 ]
                 if {str(self.links[other]["target"]) for other in made} == set(children):
                     found = (parent, made)
@@ -788,11 +853,12 @@ class _Planner:
         the links that stand for it."""
         base, returned = self.base, self.returned
         used: set[str] = set()
+        theirs = self._by_parent(self.links)
         for placeholder in sorted(returned.people.keys() - base.people.keys()):
             if not returned.people[placeholder].placeholder:
                 continue
             links = sorted(
-                self._children_of(self.links, placeholder),
+                theirs.get(placeholder, []),
                 key=lambda link: self._eldest_first(str(link["target"])),
             )
             used |= {str(link["id"]) for link in links}
@@ -859,6 +925,7 @@ class _Planner:
             )
             return
         kind = kind if link["type"] == "parent" else ""
+        clash = self.both(lid, "link")  # changed there, and taken out here
         self.add(
             ImportChange(
                 id=f"link:{lid}",
@@ -866,9 +933,10 @@ class _Planner:
                 row=None,
                 name=self.name(a),
                 detail=self._words(link["type"], a, b, kind, status),
+                clash=clash,
                 needs=self.needs_of(a, b),
                 blocked_by=self.blocked_of(a, b),
-                ticked=True,
+                ticked=not clash,
             ),
             AddLink(link["type"], self.tid(a), self.tid(b), kind, status, lid, link.get("order")),
         )
@@ -916,6 +984,7 @@ class _Planner:
                 return  # turned round in the tree already
             self.leave_out(pair, "", "Their link was changed, but it's no longer in the tree.")
             return
+        compared = (now.get("kind"), now.get("status"))
         if swap:
             label = self._kind_label(kind)
             self.add(
@@ -929,7 +998,7 @@ class _Planner:
                     after=f"{self.name(a)} is the parent ({label})",
                     ticked=True,
                 ),
-                Relink(str(now["id"]), None, None, swap=True),
+                Relink(str(now["id"]), None, None, swap=True, was=compared),
             )
         elif link["type"] == "parent":
             tree_kind = now.get("kind") or BIOLOGICAL
@@ -938,7 +1007,7 @@ class _Planner:
             if kind not in self.tree.kinds:
                 self.leave_out(pair, "", f"'{kind}' isn't a kind the app has, so it's left out.")
                 return
-            clash = tree_kind != was_kind
+            clash = tree_kind != was_kind or self.both(lid, "link")
             self.add(
                 ImportChange(
                     id=f"relink:{lid}",
@@ -951,13 +1020,13 @@ class _Planner:
                     clash=clash,
                     ticked=not clash,
                 ),
-                Relink(str(now["id"]), kind, None, swap=False),
+                Relink(str(now["id"]), kind, None, swap=False, was=compared),
             )
         else:
             tree_status = SpouseStatus(now.get("status") or SpouseStatus.MARRIED)
             if status == tree_status:
                 return
-            clash = tree_status != was_status
+            clash = tree_status != was_status or self.both(lid, "link")
             self.add(
                 ImportChange(
                     id=f"relink:{lid}",
@@ -970,39 +1039,39 @@ class _Planner:
                     clash=clash,
                     ticked=not clash,
                 ),
-                Relink(str(now["id"]), None, status, swap=False),
+                Relink(str(now["id"]), None, status, swap=False, was=compared),
             )
 
     # --- Birth order ---
 
-    def _blood_parents(self, links: Mapping[str, Props], child: str) -> frozenset[str]:
-        found = set()
-        for link in links.values():
-            if link["type"] != "parent" or str(link["target"]) != child:
+    def _blood_parents(self) -> dict[str, frozenset[str]]:
+        """Each child's birth parents, as they have them."""
+        found: dict[str, set[str]] = defaultdict(set)
+        for link in self.links.values():
+            if link["type"] != "parent":
                 continue
             definition = self.tree.kinds.get(link.get("kind") or BIOLOGICAL)
             if definition is not None and definition.blood:
-                found.add(str(link["source"]))
-        return frozenset(found)
+                found[str(link["target"])].add(str(link["source"]))
+        return {child: frozenset(parents) for child, parents in found.items()}
 
     def _orders(self) -> None:
         """Brothers and sisters put in a new birth order: a change for each family."""
         base, returned = self.base, self.returned
-        families: dict[frozenset[str], list[str]] = defaultdict(list)
+        families: dict[frozenset[str], list[str]] = defaultdict(list)  # everyone's children
+        changed: set[frozenset[str]] = set()  # those with someone in a new place
+        blood = self._blood_parents()
         for pid, person in returned.people.items():
-            if person.placeholder or person.birth_order is None:
+            parents = blood.get(pid)
+            if person.placeholder or not parents:
                 continue
-            if person.birth_order == (base.people.get(pid) or {}).get("birth_order"):
-                continue
-            if parents := self._blood_parents(self.links, pid):
-                families[parents].append(pid)
-        for parents in sorted(families, key=sorted):
+            families[parents].append(pid)
+            before = (base.people.get(pid) or {}).get("birth_order")
+            if person.birth_order is not None and person.birth_order != before:
+                changed.add(parents)
+        for parents in sorted(changed, key=sorted):
             children = sorted(
-                (
-                    pid
-                    for pid, person in returned.people.items()
-                    if not person.placeholder and self._blood_parents(self.links, pid) == parents
-                ),
+                families[parents],
                 key=lambda pid: (returned.people[pid].birth_order or _LAST, self.name(pid)),
             )
             if len(children) < 2:
@@ -1014,7 +1083,9 @@ class _Planner:
             then = {
                 pid: base.people[pid].get("birth_order") for pid in in_tree if pid in base.people
             }
-            clash = any(now[pid] != order for pid, order in then.items())
+            clash = any(
+                now[pid] != order or self.both(pid, "birth_order") for pid, order in then.items()
+            )
             tree_order = _in_order({pid: self.in_tree(pid) or {} for pid in in_tree}, in_tree)
             real = sorted(
                 (p for p in parents if not returned.people[p].placeholder),
@@ -1042,18 +1113,34 @@ class _Planner:
 
     # --- Stories and photos ---
 
+    def _story_sent(self, pid: str) -> str:
+        story = self.returned.stories.get(pid)
+        return _story_text(story.model_dump() if story is not None else None)
+
+    def _story_changed(self, pid: str) -> bool:
+        return self._story_sent(pid) != _story_text(self.base.stories.get(pid))
+
+    def _photo_versions(self, pid: str) -> tuple[int | None, int | None]:
+        """Someone's photo as the computer sent it, and as it started: None for no photo."""
+        person, then = self.returned.people[pid], self.base.people.get(pid) or {}
+        return (
+            person.photo_version if person.has_photo else None,
+            then.get("photo_version") if then.get("has_photo") else None,
+        )
+
     def _stories(self, *, words_only: bool = False) -> None:
         """Each story changed, apart from what people say about them, which is compared a
         piece of words at a time; from a viewer, only that."""
         base, returned = self.base, self.returned
         for pid in sorted(returned.stories.keys() | base.stories.keys()):
-            story = returned.stories.get(pid)
-            sent = _story_text(story.model_dump() if story is not None else None)
-            before = _story_text(base.stories.get(pid))
-            if sent == before or pid not in returned.people:
+            if not self._story_changed(pid) or pid not in returned.people:
                 continue  # unchanged, or goes with the person taken out
+            sent = self._story_sent(pid)
+            before = _story_text(base.stories.get(pid))
             tid = self.tid(pid)
             if pid not in self.new and tid not in self.tree.people:
+                if words_only:
+                    self.leave_out(self.name(pid), "", _TAKEN_OUT)
                 continue  # taken out of the tree since: said so with their details
             was = self.tree.stories.get(tid)
             text, said = without_said(sent)
@@ -1062,7 +1149,7 @@ class _Planner:
             self._said(pid, tid, said_then, said, said_tree)
             if words_only or text == then or tree == text:
                 continue
-            clash = pid not in self.new and tree != then
+            clash = pid not in self.new and (tree != then or self.both(pid, "story"))
             pictures = {}
             for picture in sorted(set(pictures_in(text)) - set(pictures_in(then))):
                 address = f"/api/persons/{pid}/media/{picture}"
@@ -1085,8 +1172,9 @@ class _Planner:
                     person=UUID(tid),
                     name=self.name(pid),
                     column="Life story",
-                    before=_excerpt(tree) if tree else "",
-                    after=_excerpt(text) if text else "",
+                    before=_excerpt(tree, text) if tree else "",
+                    after=_excerpt(text, tree) if text else "",
+                    whole=_whole(text),
                     detail=what,
                     clash=clash,
                     removes=not text,
@@ -1157,8 +1245,9 @@ class _Planner:
                     person=UUID(tid),
                     name=self.name(pid),
                     column="What people say",
-                    before=_excerpt(old.text) if old else "",
-                    after=_excerpt(new.text) if new else "",
+                    before=_excerpt(old.text, new.text if new else "") if old else "",
+                    after=_excerpt(new.text, old.text if old else "") if new else "",
+                    whole=_whole(new.text) if new else "",
                     detail=what,
                     by=words.writer,
                     clash=clash,
@@ -1169,20 +1258,21 @@ class _Planner:
             )
 
     def _photos(self) -> None:
-        base, returned = self.base, self.returned
+        returned = self.returned
         for pid in sorted(returned.people):
             person = returned.people[pid]
             if person.placeholder:
                 continue
-            then = base.people.get(pid) or {}
-            now_version = person.photo_version if person.has_photo else None
-            then_version = then.get("photo_version") if then.get("has_photo") else None
-            if now_version == then_version:
+            now_version, then_version = self._photo_versions(pid)
+            both = self.both(pid, "photo")
+            if now_version == then_version and not both:
                 continue
             tid = self.tid(pid)
+            if pid not in self.new and tid not in self.tree.people:
+                continue  # taken out of the tree since: said so with their details
             tree = self.tree.people.get(tid) or {}
             tree_version = tree.get("photo_version") if tree.get("has_photo") else None
-            clash = pid not in self.new and tree_version != then_version
+            clash = pid not in self.new and (tree_version != then_version or both)
             chosen = returned.photos.get(pid)
             if person.has_photo and chosen is not None:
                 self.add(
@@ -1191,7 +1281,7 @@ class _Planner:
                         kind="photo",
                         row=None,
                         person=UUID(tid),
-                        name=person.full_name,
+                        name=self.name(pid),
                         column="Photo",
                         detail="replaced" if tree_version is not None else "added",
                         clash=clash,
@@ -1213,7 +1303,7 @@ class _Planner:
                         kind="photo",
                         row=None,
                         person=UUID(tid),
-                        name=person.full_name,
+                        name=self.name(pid),
                         column="Photo",
                         detail="taken out",
                         clash=clash,

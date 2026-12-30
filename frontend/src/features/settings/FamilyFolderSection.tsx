@@ -1,10 +1,14 @@
 import { useRef, useState } from "react";
 import { Link } from "react-router";
 import { toast } from "sonner";
+import { useFamilies } from "@/api/desktop";
 import { ApiError } from "@/api/errors";
 import {
+  holdsTheFamily,
+  nothingNewReaches,
   sendsToTheKeeper,
   sendsWords,
+  stillToArrive,
   useAcceptOffer,
   useAdmit,
   useAllowHelper,
@@ -66,12 +70,13 @@ import { HowDoesThisWork } from "@/features/guide/HowDoesThisWork";
 import { type GuidePlace, guideAt } from "@/features/guide/places";
 import { ago } from "@/lib/ago";
 import { showError } from "@/lib/notify";
+import { printPage } from "@/lib/print";
 import { FolderReview } from "./FolderReview";
 
 const ROLES = {
   trusted: "Trusted: their changes come in unless they clash with yours or take something out",
   contributor: "Contributor: you look at each of their changes first",
-  viewer: "Viewer: they receive the family, and change nothing",
+  viewer: "Viewer: they receive the family, and can only add their words about people",
 } as const;
 
 /** AncesTree's guide online, for an invitation's words to someone without AncesTree yet, and
@@ -118,7 +123,9 @@ function InStep({ status }: { status: FamilyFolderStatus }) {
       {status.problem ? (
         <span className="font-medium text-warning">{status.problem}</span>
       ) : status.last_sync ? (
-        <span className="text-muted-foreground">In step · {ago(status.last_sync)}</span>
+        <span className="text-muted-foreground">
+          {holdsTheFamily(status) ? "In step ·" : "Last looked"} {ago(status.last_sync)}
+        </span>
       ) : (
         <span className="text-faint">Not in step yet</span>
       )}
@@ -164,7 +171,10 @@ function SignIn({ status }: { status: FamilyFolderStatus }) {
         says "Google hasn't verified this app": choose <strong>Advanced</strong>, then{" "}
         <strong>Go to AncesTree (unsafe)</strong>. Google says so of any app it hasn't checked.
       </p>
-      {status.problem && <p className="text-sm font-medium text-warning">{status.problem}</p>}
+      {/* In a family folder, the line above the panel says it (`InStep`). */}
+      {status.problem && (!status.setup || status.moving) && (
+        <p className="text-sm font-medium text-warning">{status.problem}</p>
+      )}
       <div className="flex flex-wrap items-center gap-3">
         <Button onClick={() => signIn.mutate(undefined, { onError: showError })} disabled={waiting}>
           {waiting ? "Waiting for Google…" : "Sign in with Google"}
@@ -498,7 +508,7 @@ function ComeBack() {
         }}
       >
         <p className="max-w-2xl text-muted-foreground">
-          Sign in with the Google account that started the family folder, and type the recovery code
+          Sign in with the Google account that holds the family folder, and type the recovery code
           from your sheet.
         </p>
         <div className="max-w-md space-y-1">
@@ -646,7 +656,9 @@ function Asking({ ask, keeper }: { ask: FolderAsking; keeper?: string }) {
     <li className="space-y-3 rounded-lg border border-warning-border bg-warning-soft/50 p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <div>
-          <div className="font-medium">{ask.name}</div>
+          <div className="font-medium">
+            <bdi>{ask.name}</bdi>
+          </div>
           <div className="text-xs text-faint">{ask.email || "Google account not known yet"}</div>
         </div>
         <div className="text-right">
@@ -776,11 +788,15 @@ function Members({
   const allow = useAllowHelper();
   const [leaving, setLeaving] = useState<FolderMember | null>(null);
   const [changing, setChanging] = useState<FolderMember | null>(null);
+  const unseen = changes.find((waiting) => waiting.device === leaving?.device);
   return (
     <>
       <ul className="divide-y divide-border text-sm">
         {members.map((member) => (
-          <li key={member.device} className="flex items-center justify-between gap-3 py-2">
+          <li
+            key={member.device}
+            className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2"
+          >
             <div className="min-w-0">
               <div className={member.role === "removed" ? "text-faint line-through" : ""}>
                 {member.name}
@@ -818,7 +834,7 @@ function Members({
                 </div>
               )}
             </div>
-            <div className="flex shrink-0 items-center gap-3">
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-x-3">
               <span className="text-xs text-muted-foreground">{ROLE_NAMES[member.role]}</span>
               {keeper && !member.you && member.role !== "removed" && (
                 <>
@@ -848,6 +864,12 @@ function Members({
               key. It keeps what it already has.
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {unseen && (
+            <p className="text-sm font-medium text-warning" role="status">
+              What it sent you is still waiting above, and goes unseen if you remove it now: review
+              it first if you want any of it.
+            </p>
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
@@ -862,8 +884,16 @@ function Members({
   );
 }
 
-function RecoverySheet({ code }: { code: string }) {
+/** The recovery code, once: to print or write down. It may be found years on, by someone who has
+ *  never opened AncesTree: so it says whose it is, what else it needs, and, on paper, what to do. */
+function RecoverySheet({ code, status }: { code: string; status: FamilyFolderStatus }) {
   const seen = useRecoverySeen();
+  const account = status.email ?? status.members?.find((member) => member.you)?.email;
+  const today = new Date().toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
   return (
     <AlertDialog open>
       <AlertDialogContent className="recovery-sheet">
@@ -872,21 +902,52 @@ function RecoverySheet({ code }: { code: string }) {
           <AlertDialogDescription asChild>
             <div className="space-y-3 text-sm text-muted-foreground">
               <p>
-                With this code, and the Google account that started the family folder, you can be
-                the family's keeper again on a new computer. Without it, no one can.
+                With this code, the Google account that holds the family folder, and the client's
+                file of the family's Google project, you can be the family's keeper again on a new
+                computer. Without the code, no one can keep this family folder again.
               </p>
               <p className="rounded-md bg-muted p-3 text-center font-mono text-lg tracking-wider text-foreground">
                 {code}
               </p>
-              <p>
-                Print this, or write the code down, and keep it apart from this computer. It won't
-                be shown again.
+              <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 [&_dd]:break-words [&_dd]:text-foreground">
+                <dt>Family</dt>
+                <dd>{status.family}</dd>
+                <dt>Google account</dt>
+                <dd>{account}</dd>
+                <dt>Google project</dt>
+                <dd>{status.project}</dd>
+                <dt>Date</dt>
+                <dd>{today}</dd>
+              </dl>
+              <p className="print:hidden">
+                Print this, or write it all down, and keep it apart from this computer. The code
+                won't be shown again.
               </p>
+              <div className="hidden space-y-2 print:block">
+                <p>To keep the family on another computer:</p>
+                <ol className="list-decimal space-y-1 pl-5">
+                  <li>Install AncesTree: {RELEASES}</li>
+                  <li>
+                    In Settings → You and your family → Family folder, choose the client's file, and
+                    sign in with the Google account above.
+                  </li>
+                  <li>
+                    Click "The family's keeper, on a new computer?", type the code, and click "Be
+                    the keeper again".
+                  </li>
+                </ol>
+                <p>
+                  If the client's file is lost, make another client in the same Google project. If
+                  the code or the Google account is lost, the family isn't lost with it: each
+                  relative's computer in the family folder has all of it, and can start a family
+                  folder of its own. Of two sheets for one family, only the newest code works.
+                </p>
+              </div>
             </div>
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <Button variant="outline" onClick={() => window.print()}>
+          <Button variant="outline" onClick={() => printPage()}>
             Print
           </Button>
           <AlertDialogAction onClick={() => seen.mutate(undefined, { onError: showError })}>
@@ -1010,7 +1071,7 @@ function ChangesWaiting({ changes }: { changes: FolderChanges[] }) {
     <Panel title={`Changes waiting (${changes.length})`} guide="changesWaiting">
       <p className="max-w-2xl text-sm text-muted-foreground">
         What relatives changed on their computers, for you to look at. Nothing comes in until you
-        bring it in; what you don't take goes back to them, with your note.
+        bring it in. What you don't take goes from their computer too: they're told, with your note.
       </p>
       <ul className="space-y-2">
         {changes.map((item) => (
@@ -1094,7 +1155,8 @@ function Move({ status }: { status: FamilyFolderStatus }) {
         <p className="max-w-2xl text-sm text-muted-foreground">
           Signed in as {status.email}, through <span className="font-mono">{status.project}</span>.
           Rebuild the family folder here: relatives' computers follow it. If the family's Google
-          project changed, send relatives the new invitation too, once they're asked for it.
+          project changed, send relatives the new invitation too, once they're asked for it. Your
+          recovery code stays the same: write the new account or project on its sheet.
         </p>
         <RebuildButton label="Rebuild it here" />
       </Panel>
@@ -1129,7 +1191,7 @@ function Move({ status }: { status: FamilyFolderStatus }) {
 const AFTERWARDS = {
   trusted: "Trusted: what you change here comes in by itself, as now",
   contributor: "Contributor: the new keeper looks at each of your changes first",
-  viewer: "Viewer: the family arrives here, and nothing changes it",
+  viewer: "Viewer: the family arrives here, and you can only add your words about people",
   leave: "Leave the family: this computer keeps the family as it is, its own",
 } as const;
 
@@ -1417,6 +1479,16 @@ function Keeper({ status }: { status: FamilyFolderStatus }) {
           <>
             You keep <strong>{status.family}</strong> until {offered.name} answers your offer.
           </>
+        ) : status.coming_back ? (
+          <>
+            You keep <strong>{status.family}</strong>. It's on its way back here, from its family
+            folder: change nothing until it has arrived.
+          </>
+        ) : status.lost || status.moving ? (
+          <>
+            You keep <strong>{status.family}</strong>. What you change reaches the family's other
+            computers once the family folder is rebuilt, or found again.
+          </>
         ) : (
           <>
             You keep <strong>{status.family}</strong>. What you change reaches every computer below
@@ -1424,7 +1496,8 @@ function Keeper({ status }: { status: FamilyFolderStatus }) {
           </>
         )}
       </p>
-      <InStep status={status} />
+      {/* While it moves, the folder isn't in the account it moves to: not one that's gone. */}
+      {!(status.moving && status.lost) && <InStep status={status} />}
       {offered && (
         <Offered
           offer={offered}
@@ -1434,7 +1507,7 @@ function Keeper({ status }: { status: FamilyFolderStatus }) {
           }
         />
       )}
-      {status.lost && (
+      {status.lost && !status.moving && (
         <Panel
           title={
             status.trouble === "foreign"
@@ -1509,7 +1582,9 @@ function Answers({ answers }: { answers: FolderAnswer[] }) {
           {answer.note && <p className="whitespace-pre-line">“{answer.note}”</p>}
           {answer.left_out.length > 0 && (
             <>
-              <p className="text-muted-foreground">Not taken, so no longer shown here:</p>
+              <p className="text-muted-foreground">
+                Not taken: here too, these are now as the keeper has them.
+              </p>
               <ul className="list-disc space-y-0.5 pl-5 text-muted-foreground">
                 {answer.left_out.map((line) => (
                   <li key={line}>{line}</li>
@@ -1536,7 +1611,8 @@ const ROLE_HERE: Record<string, string> = {
   trusted:
     "What you change here goes to the keeper, and comes in by itself unless it clashes with theirs or takes something out.",
   contributor: "What you change here goes to the keeper, who looks at it first.",
-  viewer: "The family arrives here, and can't be changed on this computer.",
+  viewer:
+    "The family arrives here. Only your words about people can be added on this computer: they go to the keeper, who looks at them first.",
 };
 
 /** The keeper gave this computer another role: said until its owner has seen so. */
@@ -1613,13 +1689,28 @@ function Relative({ status }: { status: FamilyFolderStatus }) {
     <div className="space-y-5">
       <p className="text-sm">
         {status.role === "removed" ? (
-          <>This computer was removed from the family: nothing new reaches it.</>
+          <>
+            This computer was removed from the family: nothing new reaches it. The family stays here
+            as it was. To change it as your own, leave the family folder; to be in the family again,
+            leave it, then ask your keeper for the invitation.
+          </>
+        ) : stillToArrive(status) ? (
+          <>
+            <strong>{status.family || "Your family"}</strong> is on its way here, from its keeper
+            {keeper ? `, ${keeper.name}` : ""}. Leave AncesTree running until it has arrived.
+            {sendsToTheKeeper(status) && " It can be changed here then."}
+          </>
+        ) : nothingNewReaches(status) ? (
+          <>
+            <strong>{status.family || "Your family"}</strong> arrived here from its keeper
+            {keeper ? `, ${keeper.name}` : ""}, but nothing new reaches this computer now.
+          </>
         ) : (
           <>
             <strong>{status.family || "Your family"}</strong> arrives here from its keeper
             {keeper ? `, ${keeper.name}` : ""}, and is kept in step while AncesTree is on.{" "}
             {sendsToTheKeeper(status)
-              ? "What you change here goes to the keeper, who looks at it first. Until then, you see it here."
+              ? `${ROLE_HERE[status.role ?? ""] ?? ROLE_HERE.contributor} Until then, you see it here.`
               : sendsWords(status)
                 ? "Only your words about people can be added here: they go to the keeper, who looks at them first."
                 : "It can't be changed on this computer."}
@@ -1631,7 +1722,7 @@ function Relative({ status }: { status: FamilyFolderStatus }) {
       <RoleNote status={status} />
       {(sendsToTheKeeper(status) || sendsWords(status)) && <Sending status={status} />}
       {(status.answers ?? []).length > 0 && <Answers answers={status.answers ?? []} />}
-      <InStep status={status} />
+      {status.role !== "removed" && <InStep status={status} />}
       {status.helping && <Helping status={status} helping={status.helping} />}
       <Panel title="The family's computers" guide="yourComputer">
         <Members members={members} keeper={false} />
@@ -1705,9 +1796,19 @@ function ProjectNeeded({ status }: { status: FamilyFolderStatus }) {
 export function FamilyFolderSection() {
   const folder = useFamilyFolder();
   const status = folder.data;
+  const example = useFamilies().data?.families.some((family) => family.open && family.example);
   let body: React.ReactNode;
   if (!status) {
     body = <p className="text-sm text-faint">{folder.isError ? "Can't be reached." : "…"}</p>;
+  } else if (example && !status.setup) {
+    // The engine refuses one in the example family: said before an invitation is pasted.
+    body = (
+      <p className="max-w-2xl text-sm">
+        This is the example family, made up to look around in, so it has no family folder. To join
+        your family's, or start one, first open a family of your own, from this one's name at the
+        top.
+      </p>
+    );
   } else if (status.broken || status.replaced) {
     body = <Stuck status={status} />;
   } else if (!status.available) {
@@ -1765,7 +1866,7 @@ export function FamilyFolderSection() {
         </p>
       </div>
       {body}
-      {status?.recovery_code && <RecoverySheet code={status.recovery_code} />}
+      {status?.recovery_code && <RecoverySheet code={status.recovery_code} status={status} />}
     </section>
   );
 }

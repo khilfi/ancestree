@@ -6,35 +6,55 @@ checksum, every path, every link; and everything a save would check: every date 
 read as the app reads them, no loop of parents, no one with three birth parents. A family
 that fails is refused with a sentence, and nothing is replaced. Then everything as it is now
 is backed up, the folders are swapped, and the database is replaced in one transaction. If
-that fails, the folders are swapped back: a restore happens completely or not at all.
+that fails, the folders are swapped back: a restore happens completely or not at all. One that
+a crash or a power cut stops is finished, or put back, as the app next starts (`settle_restore`).
 """
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import json
+import logging
 import re
 import shutil
 import tempfile
-from collections.abc import Callable
+import zlib
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
+from math import isfinite
 from pathlib import Path
 from typing import IO, Any, LiteralString
-from zipfile import BadZipFile, ZipFile
+from uuid import UUID
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 from neo4j import AsyncManagedTransaction as Tx
-from pydantic import BaseModel, ValidationError
+from neo4j.exceptions import ClientError
+from pydantic import BaseModel, ValidationError, field_validator
 
 from ancestree.domain.exports import BackupRestored
 from ancestree.domain.links import Link, family_refusal
-from ancestree.domain.relationship import BIOLOGICAL
+from ancestree.domain.plain import plainly
+from ancestree.domain.relationship import BIOLOGICAL, SpouseStatus
 from ancestree.exchange.backup import ARCHIVE_FORMAT, DATA_FOLDERS, create_backup
 from ancestree.migrations.runner import load_migrations
-from ancestree.repo.mapping import unreadable
-from ancestree.services.context import Context, read, write
-from ancestree.storage.files import clean_photos
+from ancestree.repo.kinds import kind_from_props
+from ancestree.repo.mapping import person_from_props, unreadable
+from ancestree.services.context import Context, folders_still, read, write
+from ancestree.storage.files import (
+    bytes_when_free,
+    clean_photos,
+    files_under,
+    moved,
+    not_the_familys,
+    shared_from,
+    taken_away,
+    write_json,
+)
+
+log = logging.getLogger("uvicorn.error")
 
 _TIMES = ("created_at", "updated_at")  # stored as date-times, written as ISO 8601 text
 _LINK_TYPES = ("PARENT_OF", "SPOUSE_OF")
@@ -63,6 +83,10 @@ class ArchiveError(Exception):
     """This archive can't be restored. Nothing was changed."""
 
 
+class ChangedMeanwhileError(ArchiveError):
+    """What's here changed while the archive was being made ready. Nothing was replaced."""
+
+
 class _Manifest(BaseModel):
     format: int
     app_version: str
@@ -71,6 +95,13 @@ class _Manifest(BaseModel):
     counts: dict[str, int]
     sha256: dict[str, str]
     family: dict[str, str] | None = None  # which family, of several on a computer (0.4.0)
+
+    @field_validator("created_at")
+    @classmethod
+    def _in_a_zone(cls, made: datetime) -> datetime:
+        """AncesTree always writes the zone. One without is taken as UTC: backups are listed
+        by when they were made, and a time with no zone can't be put in order with the rest."""
+        return made if made.tzinfo else made.replace(tzinfo=UTC)
 
 
 @dataclass(frozen=True)
@@ -89,22 +120,33 @@ class ArchiveInfo:
 # to fill the disk or the memory as it's read (a "zip bomb") is refused before it can.
 MOST_MANIFEST = 16 * 1024 * 1024  # bytes: a checksum for each of the files below
 MOST_GRAPH = 512 * 1024 * 1024  # bytes: graph.json, read into memory
-MOST_FILE = 256 * 1024 * 1024  # bytes: each photo, story or setting
 MOST_FILES = 200_000
-MOST_TOTAL = 64 * 1024 * 1024 * 1024  # bytes, unpacked
+# Bytes, unpacked: all of them, or one alone, as a family's film may be long. They go straight
+# to the disk, a little at a time.
+MOST_TOTAL = 64 * 1024 * 1024 * 1024
+
+
+# What reading a file inside a damaged archive raises.
+_DAMAGED = (BadZipFile, EOFError, zlib.error)
+
+
+def _as_made(info: ZipInfo) -> bool:
+    """Whether a file is packed as AncesTree packs them: not locked with a zip's own password,
+    nor packed in another way."""
+    return info.compress_type in (ZIP_STORED, ZIP_DEFLATED) and not info.flag_bits & 0x1
 
 
 def _manifest(archive: ZipFile, name: str) -> _Manifest:
     try:
         info = archive.getinfo("manifest.json")
-        if info.file_size > MOST_MANIFEST:
+        if info.file_size > MOST_MANIFEST or not _as_made(info):
             raise ArchiveError(f"{name} isn't an AncesTree backup archive.")
         with archive.open(info) as source:
             text = source.read(MOST_MANIFEST + 1)
         if len(text) > MOST_MANIFEST:
             raise ArchiveError(f"{name} isn't an AncesTree backup archive.")
         manifest = _Manifest.model_validate_json(text)
-    except (KeyError, ValidationError, ValueError) as error:
+    except (KeyError, ValidationError, ValueError, *_DAMAGED) as error:
         raise ArchiveError(f"{name} isn't an AncesTree backup archive.") from error
     if len(manifest.sha256) > MOST_FILES:
         raise ArchiveError(f"{name} holds more files than any AncesTree backup.")
@@ -119,13 +161,15 @@ def _family_id(found: object) -> str | None:
     return found if isinstance(found, str) and re.fullmatch(r"[0-9a-f]{16}", found) else None
 
 
-def read_info(path: Path) -> ArchiveInfo:
-    """What an archive holds, from its manifest. Quick: the files aren't checked here."""
+def read_info(path: Path, name: str | None = None) -> ArchiveInfo:
+    """What an archive holds, from its manifest. Quick: the files aren't checked here. `name`:
+    what a refusal calls it, when its file's own name is one only the app knows."""
+    name = name or path.name
     try:
         with ZipFile(path) as archive:
-            manifest = _manifest(archive, path.name)
+            manifest = _manifest(archive, name)
     except (BadZipFile, OSError) as error:
-        raise ArchiveError(f"{path.name} isn't an AncesTree backup archive.") from error
+        raise ArchiveError(f"{name} isn't an AncesTree backup archive.") from error
     family = manifest.family or {}
     return ArchiveInfo(
         made_at=manifest.created_at,
@@ -154,9 +198,11 @@ def _copy_checked(archive: ZipFile, name: str, expected: str, target: Path | Non
         info = archive.getinfo(name)
     except KeyError as error:
         raise ArchiveError(f"The archive is missing {name}.") from error
-    most = MOST_FILE if target else MOST_GRAPH
+    most = MOST_TOTAL if target else MOST_GRAPH
     if info.file_size > most:
         raise ArchiveError(f"The archive's {name} is larger than any AncesTree backup holds.")
+    if not _as_made(info):
+        raise ArchiveError(f"The archive is damaged: {name} can't be read.")
     digest = hashlib.sha256()
     kept = bytearray()
     read = 0
@@ -173,7 +219,7 @@ def _copy_checked(archive: ZipFile, name: str, expected: str, target: Path | Non
                     out.write(chunk)
                 else:
                     kept += chunk
-    except BadZipFile as error:
+    except _DAMAGED as error:
         raise ArchiveError(f"The archive is damaged: {name} can't be read.") from error
     if digest.hexdigest() != expected:
         raise ArchiveError(f"The archive is damaged: {name} doesn't match its checksum.")
@@ -185,6 +231,40 @@ def _rows_of(graph: dict[str, Any], key: str) -> list[Any]:
     if not isinstance(rows, list):
         raise ArchiveError(f"The archive's graph.json has no {key.replace('_', ' ')}.")
     return rows
+
+
+def _unshowable(person: dict[str, Any]) -> str | None:
+    """Why someone can't be read as the app reads them, or None: one such person would stop
+    the whole tree from being shown."""
+    name = person["full_name"][:200] or "Someone"
+    try:
+        person_from_props(person)
+    except ValidationError as error:
+        part = ".".join(str(step) for step in error.errors()[0]["loc"])
+        return f"{name}'s record can't be read ({part})"
+    except (ValueError, TypeError, AttributeError) as error:
+        return f"{name}'s record can't be read ({error})"
+    if not all(_a_place(person.get(key)) for key in ("layout_x", "layout_y")):
+        return f"where {name} was put on the tree can't be read"
+    return None
+
+
+def _a_place(value: object) -> bool:
+    """Where someone was dragged to on the tree: a number, or none."""
+    return value is None or (
+        isinstance(value, int | float) and not isinstance(value, bool) and isfinite(value)
+    )
+
+
+def _link_reads(props: dict[str, Any]) -> bool:
+    """Whether a link's own id, status and order are as the app reads them."""
+    order = props.get("order")
+    try:
+        UUID(props["id"])
+        SpouseStatus(props.get("status") or SpouseStatus.MARRIED)
+    except ValueError:
+        return False
+    return order is None or (type(order) is int and abs(order) < 2**31)
 
 
 def _check_graph(graph: Any) -> None:
@@ -226,6 +306,11 @@ def _check_graph(graph: Any) -> None:
     for person in people:
         if (problem := unreadable(person)) is not None:
             raise fail(problem)
+        if (problem := _unshowable(person)) is not None:
+            raise fail(problem)
+    for link in links:
+        if not _link_reads(link["properties"]):
+            raise fail(f"link {link['properties']['id']} can't be read")
     blood = {kind["key"] for kind in kinds if isinstance(kind, dict) and kind.get("blood")}
     family = [
         Link(
@@ -242,8 +327,9 @@ def _check_graph(graph: Any) -> None:
         raise fail(problem)
 
 
-def _stage(path: Path, staging: Path) -> tuple[dict[str, Any], _Manifest]:
-    """Unpack and check the whole archive into `staging`. Changes nothing else."""
+def _stage(path: Path, staging: Path, here: Path | None = None) -> tuple[dict[str, Any], _Manifest]:
+    """Unpack and check the whole archive into `staging`. Changes nothing else. `here`: the
+    family's folder now, whose photos that are as the archive has them aren't unpacked again."""
     latest = max(migration.version for migration in load_migrations())
     try:
         with ZipFile(path) as archive:
@@ -263,10 +349,31 @@ def _stage(path: Path, staging: Path) -> tuple[dict[str, Any], _Manifest]:
                     continue
                 target = _target(staging, name)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                _copy_checked(archive, name, expected, target)
+                if here is None or not shared_from(_target(here, name), expected, target):
+                    _copy_checked(archive, name, expected, target)
     except (BadZipFile, OSError) as error:
+        if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+            raise ArchiveError(
+                f"There isn't enough room on this computer's disk to unpack {path.name}. "
+                "Nothing was changed."
+            ) from error
         raise ArchiveError(f"{path.name} can't be read as a backup archive.") from error
-    return _parsed(graph_bytes), manifest
+    graph = _parsed(graph_bytes)
+    # What the backup doesn't have, it says so: no settings kept, or nobody's photo or story in
+    # their folder. A file or folder that isn't there is taken for one lost (familyfolder).
+    settings = staging / "settings" / "app.json"
+    if not settings.exists():
+        write_json(settings, {})
+    for person in graph["people"]:
+        if not person.get("placeholder") and safe_parts([person["id"]]):  # they have none
+            (staging / "people" / person["id"]).mkdir(parents=True, exist_ok=True)
+    if manifest.schema_version == latest:  # an older one's kinds are brought up to date after
+        try:
+            for kind in graph["relationship_kinds"]:
+                kind_from_props(kind)
+        except (KeyError, ValueError, TypeError) as error:
+            raise ArchiveError("The archive's relationship kinds can't be read.") from error
+    return graph, manifest
 
 
 def _parsed(graph_bytes: bytes) -> dict[str, Any]:
@@ -304,6 +411,120 @@ def check_archive(path: Path) -> ArchiveInfo:
     return read_info(path)
 
 
+class _Restoring(BaseModel):
+    """A restore under way, in RESTORING, for the next start if this one is cut short."""
+
+    stamp: str
+    schema_version: int
+    had: list[str]  # which of the folders were there before
+
+
+RESTORING = ".restoring.json"
+
+
+def _staging(data_dir: Path, stamp: str) -> Path:
+    return data_dir / f".restore-{stamp}"
+
+
+def _previous(data_dir: Path, stamp: str) -> Path:
+    return data_dir / f".replaced-{stamp}"
+
+
+async def settle_restore(ctx: Context) -> bool:
+    """As the app starts: a restore that a crash or a power cut stopped after the folders
+    began to move. If the database was replaced, what's left of it is done; if not, everything
+    as it was is put back, so the family's files are never one backup's and its tree
+    another's. Whether there was one."""
+    settled = await _settled(ctx)
+    await asyncio.to_thread(_clear_unpacked, ctx.data_dir)
+    return settled
+
+
+def _clear_unpacked(data_dir: Path) -> None:
+    """What a restore stopped before the folders began to move leaves: copies from the archive
+    alone, as big as the family."""
+    for staging in data_dir.glob(".restore-*"):
+        _remove(staging)
+    for left in [*data_dir.glob(".replaced-*"), *data_dir.glob(f".{RESTORING}.*.tmp")]:
+        with contextlib.suppress(OSError):  # one with anything of the family's in it stays
+            left.rmdir() if left.is_dir() else left.unlink()
+
+
+async def _settled(ctx: Context) -> bool:
+    path = ctx.data_dir / RESTORING
+    if not path.exists():
+        return False
+    try:
+        restoring = _Restoring.model_validate_json(bytes_when_free(path))
+    except ValueError:  # cut short as it was written: before anything had moved
+        taken_away(path)
+        return False
+    previous = _previous(ctx.data_dir, restoring.stamp)
+    staging = _staging(ctx.data_dir, restoring.stamp)
+    if await read(ctx, lambda tx: _restored(tx, restoring.stamp)):
+        await _catch_up(ctx, restoring.schema_version)
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(clean_photos, ctx.data_dir)
+        await asyncio.to_thread(_remove, previous)
+        taken_away(path)
+    elif await asyncio.to_thread(_used_since, ctx.data_dir, path):
+        # An earlier version, put back after this one, passes over it and goes on from there:
+        # what was saved since is the family's, and what the restore replaced stays beside it.
+        log.error("A restore was cut short, and the family changed since: %s is kept", previous)
+        taken_away(path)
+    else:
+        try:
+            await asyncio.to_thread(_put_back, ctx.data_dir, staging, previous, restoring.had)
+        except OSError as error:
+            # What was there stays in `previous`, for someone to put back by hand: not at a
+            # later start, over what's been written since.
+            log.error("What a restore replaced couldn't be put back from %s: %s", previous, error)
+            taken_away(path)
+            return True
+        taken_away(path)
+    return True
+
+
+def _used_since(data_dir: Path, marker: Path) -> bool:
+    """Whether anything in the folders was written after a restore was stopped. What came from
+    its archive was written before it moved anything, and it writes nothing more there until
+    the database is replaced; the minute is for a save that was under way as it did."""
+    stopped = marker.stat().st_mtime + 60
+    return any(
+        file.stat().st_mtime > stopped
+        for name in DATA_FOLDERS
+        for file in files_under(data_dir / name)
+        if not not_the_familys(Path(file.path))
+    )
+
+
+def _put_back(data_dir: Path, staging: Path, previous: Path, had: list[str]) -> None:
+    """The folders as they were before the restore. What it had put there goes to `staging`,
+    with the rest of what came from the archive."""
+    staging.mkdir(exist_ok=True)
+    for name in DATA_FOLDERS:
+        live = data_dir / name
+        if name in had and not (previous / name).exists():
+            continue  # never moved
+        if live.exists():
+            moved(live, staging / f"{name}-put-back")
+        if name in had:
+            moved(previous / name, live)
+
+
+async def _stamp(tx: Tx, stamp: str) -> None:
+    """In the transaction that replaces everything: which restore it was, so it's there only
+    if that was saved."""
+    await tx.run("MERGE (r:Restore) SET r.stamp = $stamp", stamp=stamp)
+
+
+async def _restored(tx: Tx, stamp: str) -> bool:
+    found = await (
+        await tx.run("MATCH (r:Restore {stamp: $stamp}) RETURN count(r) > 0 AS done", stamp=stamp)
+    ).single()
+    return bool(found and found["done"])
+
+
 def _swap_in(data_dir: Path, staging: Path, previous: Path) -> Callable[[], None]:
     """Put the staged folders in place of the live ones, which move to `previous`.
     Returns how to put everything back."""
@@ -314,16 +535,16 @@ def _swap_in(data_dir: Path, staging: Path, previous: Path) -> Callable[[], None
         for folder in reversed(made):
             shutil.rmtree(folder, ignore_errors=True)
         for source, target in reversed(moves):
-            target.rename(source)
+            moved(target, source)
 
     try:
         for name in DATA_FOLDERS:
             live = data_dir / name
             if live.exists():
-                live.rename(previous / name)
+                moved(live, previous / name)
                 moves.append((live, previous / name))
             if (staging / name).exists():
-                (staging / name).rename(live)
+                moved(staging / name, live)
                 moves.append((staging / name, live))
             else:
                 live.mkdir()
@@ -409,24 +630,33 @@ def _remove(folder: Path) -> None:
     shutil.rmtree(folder, ignore_errors=True)
 
 
-async def _anyone(tx: Tx) -> bool:
+async def anyone(tx: Tx) -> bool:
+    """Whether there's anyone in the tree."""
     found = await (await tx.run("MATCH (p:Person) RETURN count(p) > 0 AS anyone")).single()
     return bool(found and found["anyone"])
 
 
-async def restore_archive(ctx: Context, path: Path, *, backup_first: bool = True) -> BackupRestored:
+@folders_still()  # a photo or a story saved meanwhile waits, and goes to who's there then
+async def restore_archive(
+    ctx: Context,
+    path: Path,
+    *,
+    backup_first: bool = True,
+    still: Callable[[], Awaitable[bool]] | None = None,
+) -> BackupRestored:
     """Replace everything with what the archive at `path` holds. Everything as it was is
     backed up first, with the other backups, unless it can always be had again: a relative's
     family, as the family folder brings it once it has first arrived. An empty tree has
-    nothing to keep, so it isn't backed up."""
+    nothing to keep, so it isn't backed up. `still`: asked last of all, whether everything here
+    is as it was when the archive was made from it; if not, nothing is replaced."""
     stamp = datetime.now().strftime("%Y-%m-%dT%H-%M-%S-%f")
-    staging = ctx.data_dir / f".restore-{stamp}"
-    previous = ctx.data_dir / f".replaced-{stamp}"
-    done = False
+    staging = _staging(ctx.data_dir, stamp)
+    previous = _previous(ctx.data_dir, stamp)
+    marker = ctx.data_dir / RESTORING
     backup_name = ""
     try:
-        graph, manifest = await asyncio.to_thread(_stage, path, staging)
-        if backup_first and await read(ctx, _anyone):
+        graph, manifest = await asyncio.to_thread(_stage, path, staging, ctx.data_dir)
+        if backup_first and await read(ctx, anyone):
             try:
                 backup = await create_backup(
                     ctx.driver, ctx.database, ctx.data_dir, ctx.backups, ctx.family
@@ -434,28 +664,54 @@ async def restore_archive(ctx: Context, path: Path, *, backup_first: bool = True
             except OSError as error:
                 raise ArchiveError(
                     f"Nothing was restored: everything as it is now couldn't be backed up first "
-                    f"to {ctx.backups} ({error.strerror or error})."
+                    f"to {ctx.backups}: {plainly(error)}."
                 ) from error
             backup_name = backup.path.name
+        if still is not None and not await still():
+            raise ChangedMeanwhileError("Something here changed meanwhile: nothing was restored.")
         previous.mkdir()
-        undo = await asyncio.to_thread(_swap_in, ctx.data_dir, staging, previous)
+        restoring = _Restoring(
+            stamp=stamp,
+            schema_version=manifest.schema_version,
+            had=[name for name in DATA_FOLDERS if (ctx.data_dir / name).exists()],
+        )
+
+        async def replace(tx: Tx) -> None:
+            await _replace_graph(tx, graph)
+            await _stamp(tx, stamp)
+
+        await asyncio.to_thread(write_json, marker, restoring.model_dump())
         try:
-            await write(ctx, lambda tx: _replace_graph(tx, graph))
-            await _catch_up(ctx, manifest.schema_version)
-        except BaseException:
-            await asyncio.to_thread(undo)
+            undo = await asyncio.to_thread(_swap_in, ctx.data_dir, staging, previous)
+        except ArchiveError:  # all put back. Stopped any other way, as by AncesTree closing,
+            marker.unlink(missing_ok=True)  # they may be moving still: for the next start
             raise
-        done = True
+        try:
+            await write(ctx, replace)
+        except BaseException as error:
+            # Saved all the same, if only the answer was lost? With no answer to that either,
+            # it's settled at the next start.
+            if not await read(ctx, lambda tx: _restored(tx, stamp)):
+                await asyncio.to_thread(undo)
+                marker.unlink(missing_ok=True)
+                if isinstance(error, (ClientError, OverflowError, TypeError, ValueError)):
+                    raise ArchiveError(
+                        f"{path.name} holds something AncesTree can't keep, so nothing was changed."
+                    ) from error
+                raise
+        # From here on, everything is the backup's.
+        await _catch_up(ctx, manifest.schema_version)
         # What the backup brings back loses its camera's metadata too (0.4.2): one made before
         # holds the photos as they were.
         with contextlib.suppress(OSError):
             await asyncio.to_thread(clean_photos, ctx.data_dir)
+        await asyncio.to_thread(_remove, previous)  # kept in the backup just made
+        marker.unlink(missing_ok=True)
     finally:
-        await asyncio.to_thread(_remove, staging)  # only copies from the archive, if anything
-        if done:
-            await asyncio.to_thread(_remove, previous)  # kept in the backup just made
-        elif previous.exists() and not any(previous.iterdir()):
-            previous.rmdir()
+        if not marker.exists():  # or the next start settles it (`settle_restore`)
+            await asyncio.to_thread(_remove, staging)  # only copies from the archive
+            with contextlib.suppress(OSError):
+                previous.rmdir()  # empty, unless what was there couldn't be put back
     return BackupRestored(
         made_at=manifest.created_at,
         people=sum(1 for person in graph["people"] if not person.get("placeholder")),

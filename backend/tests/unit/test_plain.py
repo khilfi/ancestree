@@ -11,6 +11,7 @@ import pytest
 from ancestree.config import WhichFamily
 from ancestree.domain.dates import DateParseError
 from ancestree.domain.plain import plainly
+from ancestree.exchange.backup import _GoneError
 from ancestree.maps.packs import PACKS, Pack, PackStore
 from ancestree.services import elsewhere
 from ancestree.services.context import Context, RuleError
@@ -30,6 +31,7 @@ KEY_FILE = r"C:\Users\someone\AppData\Roaming\AncesTree\copies.key"
             "unexpected",
         ),
         (DateParseError("There's no month 13."), "There's no month 13."),
+        (_GoneError(errno.ENOENT, "No such file or directory", KEY_FILE), "isn't there any more"),
     ],
 )
 def test_errors_are_said_plainly(error: BaseException, said: str) -> None:

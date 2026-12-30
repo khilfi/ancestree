@@ -23,6 +23,7 @@ permissions:
 jobs:
   versions:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       from: ${{ steps.pick.outputs.from }}
       to: ${{ steps.pick.outputs.to }}

@@ -10,6 +10,8 @@ import pytest
 from neo4j import AsyncDriver
 
 from ancestree.config import Settings
+from ancestree.repo.people import searchable
+from ancestree.repo.places import read_places
 from ancestree.seed.loader import load_seed
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -184,3 +186,57 @@ async def test_the_familys_countries_are_said_for_the_maps_list(
     berlin = {"town": "Berlin", "country": "Germany"}
     await ok(await client.patch(f"/api/persons/{ids['Ali bin Rosli']}", json={"residence": berlin}))
     assert await ok(await client.get("/api/map/countries/family")) == {"countries": ["de", "my"]}
+
+
+class _Watched:
+    """A transaction that keeps what each query answers, to count it."""
+
+    def __init__(self, tx: Any) -> None:
+        self.tx = tx
+        self.rows: list[Any] = []
+
+    async def run(self, query: Any, **parameters: Any) -> Any:
+        return _WatchedResult(await self.tx.run(query, **parameters), self.rows)
+
+
+class _WatchedResult:
+    def __init__(self, result: Any, rows: list[Any]) -> None:
+        self.result = result
+        self.rows = rows
+
+    async def data(self) -> Any:
+        found = await self.result.data()
+        self.rows += found
+        return found
+
+    async def single(self, strict: bool = False) -> Any:
+        found = await self.result.single(strict=strict)
+        self.rows.append(found.data())
+        return found
+
+
+async def test_the_map_and_search_read_only_what_they_show_in_one_record(
+    client: httpx.AsyncClient, driver: AsyncDriver, settings: Settings
+) -> None:
+    """Everyone is read for each: a record each, with their notes and times and their parents'
+    again, took the map two seconds with 2,000 people."""
+    ids = await family(client, driver, settings)
+    await driver.execute_query(
+        "MATCH (p:Person {id: $id}) SET p.notes = 'Plays the gambus'",
+        id=ids["Ali bin Rosli"],
+        database_=settings.neo4j_database,
+    )
+
+    async with driver.session(database=settings.neo4j_database) as session:
+        for reads in (read_places, searchable):
+
+            async def watched(tx: Any, reads: Any = reads) -> tuple[Any, list[Any]]:
+                seen = _Watched(tx)
+                return await reads(seen), seen.rows
+
+            found, rows = await session.execute_read(watched)
+            assert len(found) == len(ids), reads.__name__
+            assert len(rows) == 1, f"{reads.__name__} answers {len(rows)} records"
+            answered = str(rows)
+            assert "gambus" not in answered, reads.__name__
+            assert "DateTime" not in answered, reads.__name__

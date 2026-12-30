@@ -95,10 +95,10 @@ describe("downloads that say where they went", () => {
       { what: "export", name: "ancestree-keluarga-contoh-2026-10-17.html" },
       "/api/exports/ancestree-keluarga-contoh-2026-10-17.html",
       "ancestree-keluarga-contoh-2026-10-17.html",
-      "It opens in any browser: send it as a file.",
+      "Send it as a file.",
     );
     const [, options] = toasts.success.mock.calls[0] ?? [];
-    expect(options.description).toBe("It opens in any browser: send it as a file.");
+    expect(options.description).toBe("Send it as a file.");
   });
 
   it("saves the tree's picture through the engine too", async () => {

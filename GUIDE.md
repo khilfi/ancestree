@@ -36,7 +36,7 @@ The guide is inside AncesTree too, for the version you have, without the interne
 
 *Part 3: The family folder*: [keeping in step](#keeping-in-step), [signing in to Google](#signing-in-to-google)
 
-18. [For relatives: join your family](#18-for-relatives-join-your-family)
+18. [For relatives: join your family](#18-for-relatives-join-your-family): [if the keeper is gone](#if-the-keeper-is-gone)
 19. [For the keeper: start and look after the family folder](#19-for-the-keeper-start-and-look-after-the-family-folder): [your family's Google project](#your-familys-google-project)
 
 *Part 4: Look after AncesTree*
@@ -125,7 +125,7 @@ flowchart LR
 | *The recovery code* | The keeper's code, kept on paper. With it, the keeper can keep the family on a new computer. Without it, no one can. |
 | **Contributor**, **Trusted**, **Viewer** | What a relative's computer may do, which the keeper chooses: see [What your computer may do](#what-your-computer-may-do). |
 | *A backup* | A copy of the whole family, made each day by itself, to go back to if something goes wrong. |
-| *A view-only copy* | The whole family in one file, for relatives on phones and computers without AncesTree. Nothing in it can be changed. |
+| *A view-only copy* | The whole family in one file, for relatives on Android phones and computers without AncesTree. Nothing in it can be changed. |
 | *A married-in family* | The family of someone who married into yours: their parents, brothers and sisters. |
 
 ## 2. Install AncesTree
@@ -137,7 +137,7 @@ flowchart LR
   - the internet, the first time AncesTree starts. It fetches about 330 MB once;
   - to join your family: a Google account, which you tell your keeper, and the invitation your keeper sends you.
 
-Phones and tablets can't install AncesTree. Your keeper can send you a copy to look at instead (see [Copies for phones](#16-copies-for-phones-and-other-files)).
+Phones and tablets can't install AncesTree. Your keeper can send you a copy to look at instead, which opens on an Android phone or tablet but not on an iPhone or iPad (see [Copies for phones](#16-copies-for-phones-and-other-files)).
 
 To check that a download is the one AncesTree's maintainer released, see *Checking a download* in [SECURITY.md](SECURITY.md). It's for the careful, and not needed to install.
 
@@ -163,9 +163,9 @@ It goes to your **Downloads** folder.
    <!-- picture: guide/windows-1-protected.png (Windows protected your PC) -->
 3. Click **Run anyway**.
    <!-- picture: guide/windows-2-run-anyway.png (the same, with Run anyway) -->
-4. The installer opens. Click **Next**, then **Install**. It installs AncesTree for you alone, so it doesn't ask for an administrator's password.
+4. The installer opens. Click **Next** on each page, or **Install** where it says so, and leave what's on them as it is. It installs AncesTree for you alone, so it doesn't ask for an administrator's password.
    <!-- picture: guide/windows-3-installer.png (the installer's first page) -->
-5. At the end, keep **Run AncesTree** ticked, and click **Finish**. Tick **Create desktop shortcut** too if you'd like an icon on your desktop.
+5. When it has finished installing, click **Next** once more. On the last page, keep **Run AncesTree** ticked, and click **Finish**. Tick **Create desktop shortcut** too if you'd like an icon on your desktop.
    <!-- picture: guide/windows-4-finish.png (the last page, Run AncesTree ticked) -->
 
 AncesTree starts. Go on to [The first start](#3-the-first-start).
@@ -199,7 +199,7 @@ AncesTree starts, and from then on opens like any other app. Go on to [The first
 
 - *What it's for:* AncesTree's first start on a computer. It fetches the database it keeps the family in, then asks about your family.
 - *Who does it:* everyone, once on each computer.
-- *Before you start:* the internet, for about 330 MB.
+- *Before you start:* the internet, for about 330 MB, and about 1 GB free on the computer's disk.
 
 1. AncesTree starts by itself after installing. The window says how far it has got: it fetches the database, and the Java the database runs on, and checks each before it's used. This happens only once, and takes a minute or two on a good connection.
    <!-- picture: guide/first-start.png (the window while it fetches its database) -->
@@ -211,7 +211,7 @@ AncesTree starts, and from then on opens like any other app. Go on to [The first
 
 After this, AncesTree opens in a few seconds.
 
-*If it doesn't work:* if AncesTree says **AncesTree needs the internet this once, to fetch its database**, connect to the internet: it tries again by itself.
+*If it doesn't work:* if AncesTree says **AncesTree needs the internet this once, to fetch its database**, connect to the internet: it tries again by itself. If something else is in the way, such as a full disk, it says what: put that right, and it carries on by itself.
 
 ## 4. Opening and closing AncesTree
 
@@ -242,7 +242,7 @@ The icon's menu (right-click the icon):
 
 The pictures in this part show a made-up family, *Keluarga Contoh*: [the example family](#the-example-family), which you can open yourself. Your own family appears in their place.
 
-Everyone can do what this part shows, but where it says *for the keeper*. On a relative's computer, what you change waits for the keeper, who looks at it before it reaches the rest of the family (see [Your changes](#your-changes)). On a computer let in as a **Viewer**, nothing can be changed.
+Everyone can do what this part shows, but where it says *for the keeper*. On a relative's computer, what you change waits for the keeper, who looks at it before it reaches the rest of the family (see [Your changes](#your-changes)). On a computer let in as a **Viewer**, nothing can be changed, but you can add your own words about someone (see [What people say](#what-people-say)).
 
 ## 5. A tour of the window
 
@@ -280,7 +280,7 @@ On the tree, the timeline and the map, **Show everyone**, or **F**, shows everyt
 
 *With the keyboard:* press **Tab** to go from one button to the next, and **Shift+Tab** to go back. The one you're on has a blue ring around it, and shows the same few words as pointing at it does. Press **Enter** to click it. **Esc** closes what's on top, and only that: a menu or a box first, then a card on the tree, then a panel such as **Family facts** or someone's panel. In a form, it's **Cancel**. As a box or a card closes, you're back on the button that opened it.
 
-Undo works for almost everything: adding, changing, linking and removing people. Press **Ctrl+Z** to undo and **Ctrl+Y** to redo. Undo reaches back to when AncesTree last started. An undo is done whole or not at all: if part of it can't be put back, nothing is, and it says why.
+Undo works for almost everything: adding, changing, linking and removing people. Press **Ctrl+Z** to undo and **Ctrl+Y** to redo. Undo reaches back to when AncesTree last started, through your last 100 changes. It starts afresh when everything here is replaced or put back at once: when a backup is restored, when an earlier import is taken back, and, on a relative's computer, each time a newer family arrives from the keeper. An undo is done whole or not at all: if part of it can't be put back, nothing is, it says why, and Undo starts afresh.
 
 *Notes:* after a change, one note at the bottom right says what was done; while someone's panel is open beside the tree, the timeline or the map, at the foot of the view beside it, clear of the panel, and on the map clear of the place list too, where there's the room. On the tree, the person you've chosen and their **+** buttons move up, clear of it. Anything worth a second look is inside it, such as someone who may be in the tree already, each with its own button, and its **Undo** or **Open** stays beside it. Point at a note to keep it there.
 
@@ -314,7 +314,7 @@ It opens close enough to read the names, around the oldest ancestor: in a big fa
 
 - a solid line joins a child to a birth parent; a dashed line, to an adoptive or foster parent;
 - a double line joins a married couple; it's dashed when they divorced;
-- children hang from a small dot between their two parents: a couple's adopted and foster children too, by a dashed line. Two parents who aren't a couple each have a line of their own.
+- children hang from a small dot between their two parents: a couple's adopted and foster children too, by a dashed line. Birth parents with no marriage recorded are joined by a single pale line; an adoptive or foster parent who isn't married to the child's other parent has a line of their own.
 
 Names sit on a soft background of their own, so a line passes behind a name, never across it. The lines from a family who married in find their way around names where they can.
 
@@ -323,7 +323,7 @@ Names sit on a soft background of their own, so a line passes behind a name, nev
 - **Rings** (or the name of the layout you're using) changes how the tree is laid out.
 - **Filter** shows only some of the family.
 - **Colour by branch** chooses what the colours mean.
-- **Fold all** and **Unfold all** hide and show families who married in.
+- **Fold all** and **Unfold all** hide and show families who married in. To hide or show one of them, click the small **−**, or the number, such as *+12*, beside the person who married in: the number is how many are folded away.
 - **Centre:** chooses which family is in the middle.
 - **−**, **+** and **Show everyone**, at the right, zoom in and out, and frame the whole family, its rings and their names too.
 
@@ -418,7 +418,7 @@ To close the panel, click **×** at its top right, or press **Esc** once nothing
 
 ## 8. Adding and changing people
 
-On a relative's computer, what you add and change waits for your keeper, who looks at it before it reaches the rest of the family. It shows on your computer straight away. See [Your changes](#your-changes). If your keeper let your computer in as a **Viewer**, nothing can be changed on it.
+On a relative's computer, what you add and change waits for your keeper, who looks at it before it reaches the rest of the family. It shows on your computer straight away. See [Your changes](#your-changes). If your keeper let your computer in as a **Viewer**, nothing here can be changed on it.
 
 ### Adding someone new
 
@@ -446,14 +446,14 @@ They appear on the tree, not yet linked to anyone, with **+ Parent**, **+ Spouse
 
 <img src="guide/app-person-edit.png" alt="The Edit form" width="440">
 
-*Nothing typed is lost without a question:* if you've changed something, **Cancel** and **Esc** ask **Discard your changes?** first, and so does going to another person or view, or closing the window. **Keep editing**, or **Esc** again, goes back to the form as you left it; **Discard** throws the changes away. The same goes for adding someone new.
+*Nothing typed is lost without a question:* if you've changed something, **Cancel** and **Esc** ask **Discard your changes?** first, and so does going to another person or view. **Keep editing**, or **Esc** again, goes back to the form as you left it; **Discard** throws the changes away. The same goes for adding someone new, for **Restart to update** in the bar at the top, and for opening another family. Closing AncesTree's window keeps the form as it is for when you open it again, but **Quit AncesTree** doesn't ask: save first.
 
 ### The details
 
-- *Name:* their **Full name**, **Nickname** (for example *Pak Mat*), **Title** (for example *Haji* or *Dato'*), **Gender**, **Living or deceased**, and **Name in Jawi**. Leave **Living or deceased** on **Work it out from the dates** if you're not sure.
+- *Name:* their **Full name**, **Nickname** (for example *Pak Mat*), **Title** (for example *Haji* or *Dato'*), **Gender**, **Living or deceased**, and **Name in Jawi**. Leave **Living or deceased** on **From the dates** if you're not sure.
 - *Now:* **Where they live now**, the place the map shows, and their **Occupation**.
 - *Birth:* the **Date**, and **Where they were born**.
-- *Death:* only for someone who has died. Choose **Deceased** beside their name, and it opens: the **Date**, and **Buried at**, such as *Tanah Perkuburan Islam Kg. Baru*. Where someone died isn't asked for or shown anywhere: one saved before 0.8.2 is kept, but shown nowhere, and left out of everything you send. If someone marked living has any of it filled in, it stays, with a note to choose **Deceased** or clear it.
+- *Death:* only for someone who has died. Choose **Deceased** beside their name, and it opens: the **Date**, and **Buried at**, such as *Tanah Perkuburan Islam Kg. Baru*. Where someone died isn't asked for or shown anywhere: one saved before 0.8.2 is kept, but shown nowhere, and left out of everything you send. If someone marked living has any of it filled in, it stays, with a note to choose **Deceased** or clear it. A place of death saved before 0.8.2 for someone living is asked about when you save them: it's most likely where they live.
 - *Notes:* a few short notes. Write longer things in their [life story](#9-life-stories).
 
 *Dates:* type the date as you'd say it. What AncesTree understood shows beside it, so you can see it read the day and month the right way round:
@@ -461,9 +461,10 @@ They appear on the tree, not yet linked to anyone, with **+ Parent**, **+ Spouse
 | Type | It understands |
 |---|---|
 | 12/3/1950, 12-3-1950 or 12.3.1950 | 12 March 1950: the day first, as in Malaysia |
+| 12 March 1950, 12-Mar-1950 or 12hb Mac 1950 | 12 March 1950 |
 | March 1950, Mac 1950 or 3/1950 | March 1950 |
-| 1950 | 1950: a year alone is enough |
-| about 1950, c. 1950, sekitar 1950 or kira-kira 1950 | about 1950 |
+| 1950 or tahun 1950 | 1950: a year alone is enough |
+| about 1950, c. 1950, sekitar 1950, kira-kira 1950 or lebih kurang 1950 | about 1950 |
 | before 1960 or sebelum 1960; after 1945 or selepas 1945 | before 1960; after 1945 |
 | 1950–1955, between 1950 and 1955, or antara 1950 dan 1955 | between 1950 and 1955 |
 | 1950s or tahun 1950-an | between 1950 and 1959 |
@@ -474,19 +475,19 @@ Month names work in English and Malay, in full or short: *Ogos*, *Dis*, *Sept*. 
 
 *Short years:* wherever someone's years are shown short, under them on the tree, in the **Relatives** tab, on the timeline and in search, a date that isn't certain says so: *b. c. 1920* for about 1920, *b. before 1950*, *d. after 1990*, and *b. 1976–1978* for between them, as you'd type them.
 
-*Places:* each place is one line, with its sign: a house for where they live, a cradle for where they were born. The line says what's there, such as *Kajang, Selangor · at its town*. Click it to open it; one opens at a time. To fill a place in from another, click **Same as where they live**, **Same as where they were born**, or **Same as their parents'** (or their mother's or father's, where the parents live apart).
+*Places:* each place is one line, with its sign: a house for where they live, a baby for where they were born. The line says what's there, such as *Kajang, Selangor · at its town*. Click it to open it; one opens at a time. To fill a place in from another, click **Same as where they live**, **Same as where they were born**, or **Same as their parents'** (or their mother's or father's, where the parents live apart).
 
 In a place, type the **Address** in one line, as you'd write it on an envelope: *No. 12, Jalan Melati 3, 43000 Kajang*. A postcode alone will do, or just the town. As you type, AncesTree suggests where it is from the places of the country below it, which starts as Malaysia: *Kajang · Hulu Langat · Selangor · 43000 · Malaysia*. For a place in another country, change the country first. Click a suggestion to fill in the **Town**, **District**, **State** and **Postcode**. Everything stays yours to change, and an address with no suggestion is kept as you typed it.
 
-*Where it is on the map:* nobody has to place it. AncesTree puts it there from the address, with no internet, as exactly as it knows the place, and says under **On the map** that it's **About here**, at the town or the postcode's area it found, with **Confirm** beside it. A small map shows where it went: **Looks right** confirms it. If it's wrong, drag the pin, or click the right spot, on that small map, which confirms it too. Once confirmed, it says **Confirmed** · on the map as a pin, and nothing moves it again by itself. Or paste where it is into the box beneath: numbers such as *3.0006, 101.7869*, or a link from Google Maps, Apple Maps or OpenStreetMap on your phone. To put a pin before you know the address, click **Place on the map**: the town, district, state and postcode are filled in from the nearest place known, for you to keep or change.
+*Where it is on the map:* nobody has to place it. AncesTree puts it there from the address, with no internet, as exactly as it knows the place, and says under **On the map** that it's **About here**, at the town or the postcode's area it found, with **Confirm** beside it. A small map shows where it went: **Looks right** confirms it. If it's wrong, drag the pin, or click the right spot, on that small map, which confirms it too. Once confirmed, it says **Confirmed** · on the map as a pin, and nothing moves it again by itself. Or paste where it is into the box beneath: numbers such as *3.0006, 101.7869*, or a link from Google Maps, Apple Maps or OpenStreetMap. The short link a phone's **Share** gives doesn't say where by itself: open it first, then copy the link the map shows, or its numbers. To take a wrong pin off, click **Forget where it is**. To put a pin before you know the address, click **Place on the map**: the town, district, state and postcode are filled in from the nearest place known, for you to keep or change.
 
 People at one address share one pin: put it right for one of them, and it moves for everyone who lives there. If you change the address of a pin you put by hand, AncesTree asks whether to **Keep it there** or **Place it from the address**.
 
-*Not found without the internet:* where AncesTree knows nothing of an address, it offers to **Look it up online once**. It says first exactly what it will send, the address and its country, to Photon, a search of OpenStreetMap, which also sees your computer's internet address. Nothing else about your family goes, and nothing is ever looked up as you type. What it finds is for you to check on the small map. To have it never offered, or to stop being asked each time, see **Online address lookup** in [The map's detail](#the-maps-detail).
+*Not found without the internet:* where AncesTree knows nothing of an address, or what it suggests isn't the right place, it offers to **Look it up online once**. It says first exactly what it will send, the address and its country, to Photon, a search of OpenStreetMap, which also sees your computer's internet address. Nothing else about your family goes, and nothing is ever looked up as you type. What it finds is for you to check on the small map. To have it never offered, or to stop being asked each time, see **Online address lookup** in [The map's detail](#the-maps-detail).
 
 Suggestions come from the places on your computer, with no internet: to begin with, every town and kampung in Malaysia, Indonesia, Singapore and Brunei, and the bigger towns elsewhere; the world's postcodes once the map has fetched the world's map; and a country's every village, estate and postcode once it's downloaded. If a country's aren't on your computer yet, the form says so, with a button to download its map and places (see [The map's detail](#the-maps-detail)).
 
-Every box in the form grows as you type, so a long name or address shows whole. **Enter** still saves.
+Every box in the form grows as you type, so a long name or address shows whole. **Enter** still saves, but in **Short notes**, where it starts a new line.
 
 *Asked before saving:* if someone has an address where they were born and none where they live, AncesTree asks **Is that where they live?** first. **Move it to Where they live** moves the address and its pin there, and keeps the town where they were born. **Save as it is** saves it as you wrote it. **Keep editing**, or **Esc**, goes back to the form, saving nothing.
 
@@ -522,7 +523,7 @@ A new brother or sister shares the parents already recorded. If none are recorde
 
 To link nobody after all, press **Esc**, or click the × at the card's corner.
 
-To change or remove a link, click the line between the two people, or use the **…** button beside a relative in the **Relatives** tab. There you can change the kind of link (for example to adoptive), change a marriage to **Divorced** or **Widowed**, or click **Remove link**. Removing a link keeps both people.
+To change or remove a link, click the line between the two people, or use the **…** button beside a relative in the **Relatives** tab. There you can change the kind of link (for example to adoptive), change a marriage to **Divorced** or **Widowed**, or click **Remove link** (**Remove**, on the line). Removing a link keeps both people. Two parents of the same children who aren't recorded as married have a line between them too: click it, then **Record them as married**, if they were.
 
 ### Birth order
 
@@ -544,7 +545,7 @@ An order you set stays when a child is added later. The new child takes their pl
 4. Drag the photo and use **Zoom** to fit their face in the circle.
 5. Click **Save photo**.
 
-To crop it again later, click the circle and **Adjust crop**. **Remove** takes the photo off. AncesTree keeps a photo without what the camera wrote into it, such as where it was taken, so that never travels with the family.
+To crop it again later, click the circle and **Adjust crop**. **Remove** takes the photo off, but the photo itself stays in the person's folder, as an earlier one does when you choose another: in the family's backups, and on its other computers. AncesTree keeps a photo without what the camera wrote into it, such as where it was taken, so that never travels with the family.
 
 *If it doesn't work:* a photo over 20 MB won't go in. Make a smaller copy of it, and choose that.
 
@@ -556,7 +557,7 @@ To crop it again later, click the circle and **Adjust crop**. **Remove** takes t
 1. Click them on the tree, then **More** under their name, then **Move to Trash**.
 2. Click **Move to Trash** again to confirm.
 
-Everything can be brought back, photo included, for 30 days: click **Undo** at once, or open **Settings → Trash** and click **Restore** beside them.
+Everything can be brought back, photo included, for 30 days: click **Undo** at once, or open **Settings → Trash** and click **Restore** beside them. Someone brought back another way, as by a relative's change, stays listed there without **Restore**, marked "In the tree again". After 30 days they go from the Trash for good. What was made before still has them: backups, until they run out, and any copy or file you've given someone.
 
 Their links come back with them, checked as a new link is. One that the tree's rules now refuse stays out, and AncesTree says which and why: say, if they'd become their own ancestor, or a child they're a birth parent of has been given two other birth parents since.
 
@@ -570,8 +571,11 @@ Their links come back with them, checked as a new link is. One that the tree's r
 Only birth links count as blood, for the tree's lineage and the relationship finder.
 
 1. Open **Settings → Kinship → Relationship kinds**.
-2. Click **Add kind**, and type what the parent and the child are called, in English and, if you like, Malay and Javanese.
-3. Choose whether it's **Offered** when linking, and whether such children sit under that parent on the tree (**In the tree**).
+2. Click **Add kind**, and type its name, then what the parent and the child are called, in English and, if you like, Malay and Javanese.
+3. Choose whether such children sit under that parent in the tree: **Place these children under this parent in the tree**.
+4. Click **Add kind** at the foot of the window.
+
+In the list, **In the tree** changes that later, and **Offered**, turned off, hides a kind when linking: the links that use it stay.
 
 Once you've typed something in a kind, **Cancel**, **Esc** and **×** ask **Discard your changes?** first.
 
@@ -611,7 +615,7 @@ AncesTree offers it where someone may be in the tree twice, with the two already
 
 *Writing:*
 - The buttons above the story make text bold or italic, add headings, lists and links.
-- **Add a picture** puts a photo inside the story, with a caption. You can also drag a picture into the story.
+- **Add a picture** puts a photo inside the story, with a caption. You can also drag a picture into the story. AncesTree keeps a smaller copy of it, at most 1,600 pixels each way: keep the original of a certificate or letter somewhere safe yourself.
 - Under the story, **The parts of their life**: notable accomplishments; early life, middle life and later life; character and mannerisms; sayings and quotes; a message to the next generations; life values kept for life; hobbies; hidden talents, the useless ones too; and free notes. Click one to open it. Fill in only those you want: an empty one doesn't show when it's read.
 - A list, such as **Hobbies**, takes one a line: **Enter** starts the next. **Add a saying** takes what they used to say, with when or to whom, if known. Early, middle and later life can each have a picture.
 - Last, **Sources** lists where it came from: "Birth certificate, 1938", or "A talk with Nenek". Click **Add a source** for each.
@@ -630,7 +634,7 @@ The **Life story** tab in their panel shows the story's opening and which parts 
 - *Who does it:* anyone in the family, on any computer of the family, a viewer's too. Everyone can read them.
 
 1. Open their life story, and click **Add your words** under **What people say about** them, near the bottom of the page.
-2. Write what you remember, and click **Save**.
+2. Write what you remember, and click **Save**. Closing the story before that asks **Discard your changes?** first.
 
 They're signed with your name under **Me** (see [Me](#11-me-telling-ancestree-who-you-are)), or, if you haven't chosen yourself there, your computer's name in the family folder, or *Written on this computer*, and today's date. Words written on another computer show its name beside the writer's, such as *Nor binti Hassan (Nor's laptop)*, so you can always tell where they came from.
 
@@ -641,7 +645,7 @@ They're signed with your name under **Me** (see [Me](#11-me-telling-ancestree-wh
 - On a relative's computer, your words go to the keeper first, as other changes do. A trusted computer's come in by themselves, and so does taking your own words back. From a viewer's computer, your words are all that goes, and they always wait for the keeper.
 - They show in a view-only copy, and on the printed page.
 
-*Where it's kept:* everything is in one file, `biography.md` in the person's folder: the story, then each part under its own heading (such as `## Early life`), then what people say under `## What people say`, each a quote with who wrote it and when, then the sources. Notepad and Obsidian open it as before. A story written before shows as their story, as it was. Only the words after the last `## What people say` are anyone's: one written into the story itself becomes `### What people say` when it's saved.
+*Where it's kept:* everything is in one file, `biography.md` in the person's folder: the story, then each part under its own heading (such as `## Early life`), then what people say under `## What people say`, each a quote with who wrote it and when, then the sources. Notepad and Obsidian open it as before. If it's changed there while you're writing it in AncesTree too, AncesTree asks which to keep: **Keep my version**, or **Use the file's version**. A story written before shows as their story, as it was. Only the words after the last `## What people say` are anyone's: one written into the story itself becomes `### What people say` when it's saved.
 
 ## 10. How are two people related?
 
@@ -734,11 +738,13 @@ A town the map doesn't know is placed at the middle of its state or country, und
 1. Click **Put it on the map** beside it.
 2. Click the right spot on the map.
 
+It's then listed under **Put on the map by hand**, at the foot of the list: click the × beside it there to take it off again.
+
 ### The map's detail
 
 - *What it's for:* any country close up, as OpenStreetMap draws it, and its every town, village and postcode, kept on your computer.
 - *Who does it:* everyone, on their own computer.
-- *Before you start:* the internet. The world's map, with its towns and postcodes, is about 67 MB; a country from under 1 MB to 1.4 GB: Malaysia about 157 MB, Indonesia about 708 MB.
+- *Before you start:* the internet. The world's map, with its towns and postcodes, is about 67 MB; a country is from under 1 MB to 1.4 GB: Malaysia about 158 MB, Indonesia about 709 MB. Four are far bigger, and come in parts: the United States 8.2 GB, Canada 7.3 GB, Russia 7.2 GB and China 3 GB for the whole of each.
 
 The first time you open the map, AncesTree fetches the world's map from OpenStreetMap by itself, once, with the world's towns of 500 people or more and its postcodes. For a country close up:
 
@@ -748,7 +754,7 @@ The first time you open the map, AncesTree fetches the world's map from OpenStre
 
 A country brings its map and its places: every town, village and kampung, and the places people say they lived or were born at, such as estates, camps and hospitals, with its postcodes, so each is found on the map.
 
-The biggest countries come in parts, one for each state or province: the United States, Canada, China and Russia. **Download** beside the country brings all of it. To fetch only one state, open the list of its states beneath it, and click **Download** beside that one: the country's places come with it.
+The biggest countries come in parts, one for each state or province: the United States, Canada, China and Russia. **Download** beside the country brings all of it; one state alone is 1.4 GB at most. To fetch only one state, open the list of its states beneath it, and click **Download** beside that one: the country's places come with it.
 
 Each part is checked before it's used, and kept on your computer, so the map looks nothing up online as you use it. **Remove** takes a country off again, its places with it.
 
@@ -806,8 +812,8 @@ Click **More** in the top bar: its first two are what AncesTree makes for others
 
 | Choice | What you get |
 |---|---|
-| **View-only copy…** | The whole family in one file, to give to relatives on phones, tablets or computers without AncesTree. It opens in any web browser, and nothing in it can be changed. |
-| **Picture of the tree** | The tree as it looks now, to print: point at it, then click **PNG**, a picture, or **SVG**, which stays sharp at any size. Away from the tree, it offers **Open the tree** first. |
+| **View-only copy…** | The whole family in one file, to give to relatives without AncesTree. It opens in the web browser of a computer, or of an Android phone or tablet, and nothing in it can be changed. iPhones and iPads can't open it. |
+| **Picture of the tree** | The tree as it looks now, to print: point at it, then click **PNG**, a picture, or **SVG**, which stays sharp at any size: choose it for a big tree, whose names a PNG makes too small to read. Away from the tree, it offers **Open the tree** first. |
 
 Each goes to your **Downloads** folder, and AncesTree says so, with its name: click **Show in folder** to see it there.
 
@@ -815,25 +821,27 @@ To move the family to another computer, use a backup: see [Moving the family to 
 
 ### A copy for phones
 
-- *What it's for:* the whole family in one file, for relatives on phones, tablets or computers without AncesTree.
+- *What it's for:* the whole family in one file, for relatives on Android phones and tablets, or on computers without AncesTree.
 - *Who does it:* everyone.
 
 1. Click **More**, then **View-only copy…**. In a very wide window, click **Export**, then **View-only copy…**.
 2. Give it a **Title**, such as the family's name.
 3. For copies that go beyond close family, choose **Hide their details** under **Living people**. Living people's day and month of birth, places, notes and life stories are then left out. Everyone else's places show to their town: no one's house address, postcode or exact pin, as someone living may live where a relative who has died lived.
-4. If you like, tick **Lock the copy with a password**, and type one. Tell them the password by phone, not with the file.
+4. If you like, tick **Lock the copy with a password**, and type one of 10 characters or more. Tell them the password by phone, not with the file.
 5. Click **Make the copy**.
 
 <img src="guide/app-view-only-copy.png" alt="Making a view-only copy" width="544">
 
 Send the file by WhatsApp, email or a USB stick. A copy is the family as it is today. It never changes; to update someone, send them a new copy.
 
-*If it doesn't work:* on an Android phone, open the file with Chrome. iPhones and iPads can't open it: they show the file without running it.
+To send you a correction, or people to add, a relative with a copy clicks **More** in it, then **Import template**, fills it in with Excel and sends it to you. You bring it in as in [Bringing people in from a spreadsheet](#17-bringing-people-in-from-a-spreadsheet).
+
+*If it doesn't work:* on an Android phone, open the file with Chrome. iPhones and iPads can't open it: they show the file without running it. Someone with one can open it on a computer, or you can send them a **Picture of the tree** instead.
 
 ## 17. Bringing people in from a spreadsheet
 
 - *What it's for:* people from an Excel spreadsheet: a branch a cousin typed up, or corrections.
-- *Who does it:* mostly the keeper. On a relative's computer, it waits for the keeper like any change.
+- *Who does it:* the keeper. A relative can fill in the template and send it to the keeper: **Settings → Import** on their computer has the template, and doesn't bring a file in.
 - *Before you start:* Excel, or another program that saves CSV files.
 
 1. Open **Settings → Import**.
@@ -845,11 +853,15 @@ Send the file by WhatsApp, email or a USB stick. A copy is the family as it is t
 
 ![Importing from a spreadsheet](guide/app-settings-import.png)
 
-AncesTree makes a backup first. **Undo** takes the whole import back. Later, **Take back…** under **Earlier imports** does the same.
+AncesTree makes a backup first. **Undo** takes the whole import back. Later, **Take back…** under **Earlier imports** does the same: the people it added go to the Trash, and **Undo** and **Redo** start afresh.
+
+*If it doesn't work:* if AncesTree says the file is an Excel workbook, open it in Excel and save it again as **CSV UTF-8**, then choose the new file.
+
+*Before you save it:* a CSV holds one sheet, the one that's open, so save each branch's sheet as a file of its own. In merged cells, only the first row keeps what they say: write the parents in each child's row. Choose **CSV UTF-8**, not plain **CSV**, which turns Jawi, Chinese and Tamil into question marks. Leave a cell empty where you don't know.
 
 *Addresses:* the template has **Address**, **Postcode** and **District** columns, after **Lives in**: the district for a place with no postcode. AncesTree puts everyone it brings in with an address on the map, with no internet, as part of the import, and says before you import how many it found at their postcode's area, how many at their town, and how many it couldn't place. For someone already in the tree, an address written differently is shown as a change, unticked, for you to tick if it's right.
 
-*Dates and places:* dates are read as they're typed: *12/3/1950*, *3/1950*, *c. 1950*, *before 1900*, *1910-1915*, or a decade, *1950s*. A place is *Town, state*, with the country last when it isn't Malaysia, and each part is read for what the map knows it as. A state written alone is the state; *Melaka*, *Kuala Lumpur*, *Putrajaya* and *Labuan* alone are also the town of that name. Then: in *Taman Melati, Gombak*, Gombak is a place in Malaysia, not a country; a town of Singapore, Brunei or Thailand written alone, such as *Pattani*, is in its country. A postcode Excel has taken the leading zero from, *1000* for *01000*, isn't a change.
+*Dates and places:* dates are read as they're typed, the day first: *12/3/1950*, *12-Mar-1950*, *3/1950*, *c. 1950*, *before 1900*, *1910-1915*, or a decade, *1950s*. A place is *Town, state*, with the country last when it isn't Malaysia, and each part is read for what the map knows it as. A state written alone is the state; *Melaka*, *Kuala Lumpur*, *Putrajaya* and *Labuan* alone are also the town of that name. Then: in *Taman Melati, Gombak*, Gombak is a place in Malaysia, not a country; a town of Singapore, Brunei or Thailand written alone, such as *Pattani*, is in its country. A postcode Excel has taken the leading zero from, *1000* for *01000*, isn't a change. A date whose day and month Excel may have turned round is shown unticked, saying so.
 
 *Where on the map:* **Location** is where they live as a phone's map gives it, such as `2.9927, 101.7909`. In Google Maps, press and hold the spot, then copy the numbers it shows. A location puts them on the map exactly there, as a pin, as if you'd placed it by hand.
 
@@ -879,10 +891,16 @@ At the top of the window, beside the family's name, AncesTree says how the famil
 |---|---|
 | **In step** · 2 minutes ago | All's well: the family is in step with everyone's. |
 | **Keeping in step…** | AncesTree is keeping in step just now. |
-| **Offline** · in step 3 hours ago | There's no internet. AncesTree tries again every minute. |
+| **Offline** · in step 3 hours ago | There's no internet, or this Wi-Fi wants something first, on a page of its own. AncesTree tries again every minute. |
 | **Not in step since** Tue 1 Oct | Nothing has gone through for over a day. Click it to see why. |
+| **Waiting to be let in** | Your keeper hasn't let this computer in yet. The code to read to them is in **Settings → You and your family → Family folder**. |
+| **On its way here** | You've been let in, and the family is arriving for the first time. It can be changed here once it has. Or, on the keeper's new computer, it's coming back from the family folder: change nothing until it has arrived, as it takes the place of what's here. |
+| **Removed from the family** | Your keeper took this computer out: nothing new reaches it (see [Leaving the family](#leaving-the-family)). |
 | **Sign in to Google** | The sign-in has ended. Open **Settings → You and your family → Family folder**, and sign in again. |
-| **Family folder gone**, or **Not in step** | Something's in the way. Click it to see what. |
+| **Moving the family folder** | You're moving it to another Google account or project: finish in **Settings → You and your family → Family folder**, with **Rebuild it here**. |
+| **Family folder gone**, **Family folder to rebuild**, **Needs its Google project**, **Not keeping in step**, or **Not in step** | Something's in the way. Click it to see what. |
+
+In a smaller window, only its sign shows: a tick when all's well, a clock while it waits, a warning when something's in the way. Point at it, or click it, to read it.
 
 Click it to see when the family was last in step; when it last arrived, on a relative's computer, or when your last change went out, on the keeper's; and what waits. **Sync now** keeps in step at once.
 
@@ -986,7 +1004,7 @@ flowchart LR
   C --> V["Viewer: only your words about someone, which wait for the keeper"]
 ```
 
-Some things are the keeper's alone, whatever your role: the kinds of relationship, the map's hand-placed pins, importing spreadsheets, and restoring a backup.
+Some things are the keeper's alone, whatever your role: the kinds of relationship, the titles for uncles and aunts, the towns put on the map by hand, importing spreadsheets, and restoring a backup.
 
 When your keeper changes your computer's role, **Settings** shows a number, and **Settings → You and your family → Family folder** says **Your keeper changed what this computer may do**. Click **Got it** when you've read it. If it becomes a **Viewer** while you have changes of your own, AncesTree keeps them in a backup first (see **Settings → Backups**), then shows the family as your keeper keeps it.
 
@@ -1041,6 +1059,8 @@ Your keeper can hand the family to you. **Settings** shows a number, and **Setti
 
 Click **Accept** to keep it, or **Decline**. Accepting makes a backup first, then shows your recovery code: write it down, and keep it safe (see [Start the family folder](#start-the-family-folder), step 4).
 
+*If it doesn't work:* if AncesTree says the family is still arriving, wait until it has, then click **Accept** again. If your computer stops before it's done, nothing changes: your keeper still keeps the family, and still asks you. Click **Accept** again.
+
 ### Leaving the family
 
 - *What it's for:* taking this computer out of the family folder. The family stays on it as it is, as your own: nothing new arrives, and nothing you change goes to the keeper.
@@ -1051,6 +1071,43 @@ Click **Accept** to keep it, or **Decline**. Accepting makes a backup first, the
 3. Click **Leave**.
 
 You can ask to join again later, with an invitation.
+
+### If the keeper is gone
+
+- *What it's for:* carrying the family on when its keeper has died, is too ill, or has stopped, without handing the family over.
+- *Who does it:* one relative, agreed on by the family: its new keeper.
+- *Before you start:* on your own computer, open **Settings → Backups**, and click **Back up now**.
+
+The family isn't lost. Each relative's computer in the family folder has all of it: the people, their photos and their stories, as the keeper last sent them.
+
+AncesTree doesn't tell you that the keeper has stopped. It goes on saying **In step**, which means only that your computer has everything the keeper sent. If your changes have waited for weeks, ask after the keeper.
+
+Until the family is carried on, close nothing of the keeper's: not their Google account, nor the family folder in its Drive.
+
+Which way to go, the easiest first:
+
+| What you have | What to do |
+|---|---|
+| The keeper's computer, and it still opens AncesTree | On it, [hand the family to someone else](#hand-the-family-to-someone-else): to your computer. Nobody joins again. |
+| Their recovery code, and their Google account to sign in with | *Be the keeper again*, below. Nobody joins again. |
+| Neither | *Start again from your computer*, below. Everyone joins again. |
+
+*Be the keeper again*, in their place:
+
+1. If your computer is in the family folder, leave it: **Settings → You and your family → Family folder**, **Leave the family folder…**, then **Leave**.
+2. Follow [Be the keeper on a new computer](#be-the-keeper-on-a-new-computer) from its step 2, with their client's file, their Google account and their code. No client's file? Sign in to [console.cloud.google.com](https://console.cloud.google.com) with their Google account, and make another client in the same project.
+3. Make it yours: set up [a Google project](#your-familys-google-project) with your own Google account, then [move the family folder](#move-the-family-folder) to that project and account. Send everyone the new invitation.
+
+*Start again from your computer*, with neither:
+
+1. Ask everyone to write down their changes that still wait for the keeper: those are to be made again.
+2. Leave the family folder, as in step 1 above. The family stays on your computer, as your own.
+3. Set up [your family's Google project](#your-familys-google-project), and [start the family folder](#start-the-family-folder), with your own Google account. Keep the new recovery code safe.
+4. [Invite everyone](#invite-a-relative). On their computers they leave the old family folder, then [join](#join) with your invitation.
+
+People, photos, stories, titles and the places set on the map all come along. What was only on the keeper's computer doesn't: its Trash, its backups, and anything it hadn't sent yet.
+
+*If you're the keeper:* spare them this. Put your recovery code, the client's file, and a note of which Google account it is where someone you trust will find them; or hand the family over while you can.
 
 ## 19. For the keeper: start and look after the family folder
 
@@ -1099,7 +1156,7 @@ flowchart TD
 
    Click **Update**, then **Save**.
    <!-- picture: guide/project-5-scopes.png (Data Access, the two scopes added) -->
-6. Put it in production. Open **Audience**, and under **Publishing status**, click **Publish app**, then **Confirm**. Without this, each sign-in ends after a week. Google doesn't need to verify it: it's for your family alone, and up to 100 people can sign in through it.
+6. Put it in production. Open **Audience**, and under **Publishing status**, click **Publish app**, then **Confirm**. Without this, each sign-in ends after a week. Google doesn't need to verify it: it's for your family alone, and up to 100 Google accounts can sign in through it, over the project's whole life.
    <!-- picture: guide/project-6-publish.png (Audience: In production) -->
 7. Make its client. Open **Clients**, and click **Create client**. For **Application type**, choose **Desktop app**. Name it *AncesTree*, and click **Create**. Then click **Download JSON**: the client's file goes to your **Downloads** folder.
    <!-- picture: guide/project-7-client.png (the client made, with Download JSON) -->
@@ -1107,7 +1164,7 @@ flowchart TD
 
    ![Settings → You and your family → Family folder, before the family's Google project is chosen](guide/app-family-folder-project.png)
 
-Keep the client's file somewhere safe, as you keep your recovery code: you'll need it to be the keeper again on a new computer. It isn't your Google password, but share it only with your family: your invitations carry it to them. If it's lost, make another client in the same project.
+Keep the client's file somewhere safe, as you keep your recovery code: you'll need it to be the keeper again on a new computer. It isn't your Google password, but share it only with your family: your invitations carry it to them. Google gives the file only as the client is made, so keep the one you downloaded. If it's lost, make another client in the same project. Google also deletes a client nobody has used for six months, after an email to you: as long as one of the family's computers opens AncesTree now and then, it's in use.
 
 *If it doesn't work:*
 
@@ -1136,7 +1193,7 @@ Keep the client's file somewhere safe, as you keep your recovery code: you'll ne
 |---|---|
 | This family's, from when you kept it on another computer | Click **Cancel**. Don't start another: be its keeper again with your recovery code (see [Be the keeper on a new computer](#be-the-keeper-on-a-new-computer)). |
 | Another family's, such as the other side of yours | Click **Start another family's folder**. One Google account can hold several families' folders. |
-| You're not sure | Click **Cancel**, and look in your Google Drive: each family folder is named after its family. |
+| You're not sure | Click **Cancel**. The folder's name in Google Drive doesn't say whose it is, so that no one there can tell. If this family has a recovery code from before, use it as in the first line: it opens its own family's folder, and no other's. |
 
 *Lost your recovery code, or someone else may have seen it?* In **Settings → You and your family → Family folder**, click **Lost your recovery code?**, then **Make a new recovery code**, and **Make it**. Keep the new code as you kept the old. Once it's in your Google Drive, the old code opens nothing.
 
@@ -1235,9 +1292,12 @@ When a relative changes something, it waits for you, and **Settings** shows a nu
 2. Each change has a tick. Untick what you don't want.
    - A change that clashes with one of yours, or that takes something out, waits for its own tick.
    - Under **To check**, AncesTree asks whether someone new is someone already in the family.
-3. Write a note, if you like. It goes back to them with whatever you don't take.
-4. Click **Bring in … changes**. Or **Take none**, to send everything back with your note. **Not now** leaves it for later.
+   - A long life story shows only in part: click **All of it** to read the rest, as it comes in whole.
+3. Write a note, if you like. It goes to them with a list of what you don't take.
+4. Click **Bring in … changes**. Or **Take none**, to take nothing and send only your note. **Not now** leaves it for later.
    <img src="guide/keeper-6-review.png" alt="The review: each change with its tick, a note, and Bring in" width="800">
+
+What you don't take goes from their computer too, a life story included, and they can't get it back there. If some of it's worth keeping, ask them before you answer.
 
 Before anything comes in, AncesTree makes a backup. **Undo** takes back the people, details and links. **Settings → Import** keeps each bringing-in under **Earlier imports**; its **Take back…** undoes all of it, life stories and photos too. What you bring in reaches every computer in the family.
 
@@ -1283,7 +1343,7 @@ AncesTree stops sharing the family folder with that Google account, and gives th
 3. Click **Offer it**.
    <img src="guide/keeper-10-hand-over.png" alt="Hand the family to someone else: who keeps it, and this computer afterwards" width="416">
 
-Until they answer, nothing changes on your computer, and you can click **Withdraw the offer**.
+Until they answer, your computer waits: the family can't be changed on it, and it sends out nothing and reviews nothing. To carry on as before, click **Withdraw the offer**.
 
 When they accept, the family folder moves to their Google Drive, and your computer carries on as you chose. Handed to a computer of your own, the family folder stays where it is, and so does your recovery code. Your family signs in to Google through your Google Cloud project: add them as an **Owner** of it in the Google Cloud console (**IAM & Admin → IAM → Grant access**), so the family no longer depends on your Google account.
 
@@ -1300,7 +1360,7 @@ When they accept, the family folder moves to their Google Drive, and your comput
 3. Sign in with the Google account that holds the family folder.
 4. Click **The family's keeper, on a new computer?**, type your recovery code, and click **Be the keeper again**.
 
-The family comes back from the family folder. If your Google account holds several families' folders, the code finds its own. If photos and stories are still arriving, AncesTree says so, and waits for them before it sends anything.
+The family comes back from the family folder. Change nothing until it has arrived: it takes the place of what's here. If your Google account holds several families' folders, the code finds its own. If photos and stories are still arriving, AncesTree says so, and waits for them before it sends anything.
 
 The old computer, if it still runs, stops keeping the family by itself: its **Settings → You and your family → Family folder** says **Another computer keeps the family now**. Click **Leave the family folder…** there, then **Leave**, or [remove AncesTree](#26-removing-ancestree) from it.
 
@@ -1333,11 +1393,13 @@ A new family folder is made from this computer, with the same family, keys and h
 
 The old folder goes to Google Drive's bin, and relatives' computers follow the new one. After a move to another Google project, send relatives the new invitation (**Show the invitation**): their AncesTree asks for it.
 
+Your recovery code stays the same, but its sheet names the old account or project: write the new one on it.
+
 *If it doesn't work:* if AncesTree can't put the old folder in the bin, it says so: delete it in Google Drive yourself, then click **I've deleted it**.
 
 ### Copies for those without AncesTree
 
-For relatives on phones or tablets, or anyone who won't install AncesTree, make a [view-only copy](#a-copy-for-phones).
+For relatives on Android phones or tablets, or anyone who won't install AncesTree on their computer, make a [view-only copy](#a-copy-for-phones).
 
 ---
 
@@ -1368,7 +1430,7 @@ Restoring replaces everything in the family with what the backup holds. Everythi
 
 A backup is checked as a change in the app is, before anything is replaced: every date and place, and every link. One whose family doesn't hang together, with a date that can't be read, a loop of parents, or a child with three birth parents, is refused, saying what's wrong, and nothing changes. Checking a backup, with its double tick, says the same.
 
-On a relative's computer, restoring is the keeper's alone: the family comes from the family folder.
+On a relative's computer, restoring is the keeper's alone, so **Restore…** isn't there: the family comes from the family folder. To look inside a backup, download it, then add it as a family of its own.
 
 ### Copies in another place
 
@@ -1378,7 +1440,7 @@ On a relative's computer, restoring is the keeper's alone: the family comes from
 
 1. In **Settings → Backups**, under **Copies in another place**, click **Choose a place…**.
 2. Choose a place AncesTree found, such as a USB stick or OneDrive's folder. Or choose **Another folder**, and type where it is, such as `E:\AncesTree backups`.
-3. **Lock the copies with a password** is ticked. Keep it so, above all for a folder OneDrive, Dropbox or Google Drive keeps: anyone who gets a copy then can't read it. Type a password twice. AncesTree doesn't keep it, so keep it with your recovery code.
+3. **Lock the copies with a password** is ticked. Keep it so, above all for a folder OneDrive, Dropbox or Google Drive keeps: anyone who gets a copy then can't read it. Type a password of 10 characters or more, twice. AncesTree doesn't keep it, so keep it with your recovery code.
 4. Click **Copy them there**.
 
 ![Copies in another place, in Settings → Backups](guide/app-copies-elsewhere.png)
@@ -1429,6 +1491,7 @@ flowchart TD
 | The family folder in Google Drive | On the keeper's computer, **Rebuild the family folder**. Relatives' computers follow it. |
 | The keeper's computer, and the family folder | On another computer, restore the newest backup: a copy kept in another place, or one a relative makes and sends you. Then start a new family folder, and invite everyone again. Relatives leave the old family folder, and join with the new invitation. |
 | The family's Google project | Set up a new one, then [move the family folder](#move-the-family-folder) into it. Relatives paste the new invitation. |
+| The keeper | A relative carries the family on, from their own computer: see [If the keeper is gone](#if-the-keeper-is-gone). |
 | The recovery code | On the keeper's computer, **Make a new recovery code**. |
 | A change brought in by mistake | **Undo**, or **Take back…** under **Earlier imports**. Or restore an earlier backup on the keeper's computer: it reaches everyone. |
 
@@ -1447,7 +1510,7 @@ AncesTree can keep several families on one computer, such as your mother's side 
 2. Click **Add a family…**.
 3. Type its name, and click **Add and open it**. Or click **Add one from a backup…**: it opens with the backup restored.
 
-- Opening another family takes a few seconds: AncesTree keeps the open one in step once more, closes it, and opens the other. Undo starts afresh.
+- Opening another family takes about half a minute: AncesTree keeps the open one in step once more, closes it, and opens the other. Undo starts afresh.
 - Only the open family keeps in step with its family folder. The others catch up when you open them, and relatives' changes wait for you meanwhile.
 - Each family has its own family folder, or none. You can keep one family, and be a relative in another, each with its own invitation and Google account.
 
@@ -1462,7 +1525,7 @@ AncesTree can keep several families on one computer, such as your mother's side 
 
 ![Families, in Settings → You and your family](guide/app-settings-families.png)
 
-If you keep a family's family folder, removing it from this computer means nothing you change reaches relatives, and their changes wait. With your recovery code, you can be its keeper again on another computer.
+If you keep a family's family folder, removing it from this computer means nothing you change reaches relatives, and their changes wait. To be its keeper again on another computer, you need your recovery code, the client's file of its Google project, and the Google account that holds its family folder (see [Be the keeper on a new computer](#be-the-keeper-on-a-new-computer)).
 
 ### The example family
 
@@ -1500,7 +1563,9 @@ flowchart TD
 - *Who does it:* AncesTree, by itself. You only choose when.
 
 1. When there's a new version, a bar at the top says **A new version of AncesTree is ready**. Click **What's new** to see what it brings.
-2. Click **Restart to update**. Or carry on: it updates itself the next time AncesTree starts.
+2. Click **Restart to update**. Or carry on: it updates itself the next time AncesTree starts. On a slow line it may open your family first, and offer the new version a little later.
+
+If it says **It couldn't be installed**, your family is just as it was: click **Restart to update** again later.
 
 <img src="guide/update-ready.png" alt="The bar: A new version of AncesTree is ready, with What's new and Restart to update" width="800">
 
@@ -1537,14 +1602,17 @@ To open it on Windows, copy its name into the address bar of File Explorer and p
 
 Inside it:
 
-- `family`, `backups` and `neo4j`: the first family's photos, life stories and settings; its backups; and its database;
+- `family`, `backups` and `neo4j`: the first family's photos, life stories and settings; its backups; and its database. In `family`, `exports` keeps each view-only copy you make, besides the one in **Downloads**: delete those you don't need, above all any with no password;
 - `families`: each family added since, in a folder of its own, with the same three inside;
+- `maps`: the world's map and the countries you've downloaded, for every family. It can be the biggest: to make it smaller, click **Remove** beside a country in **Settings → Map**;
 - `removed`: families removed from this computer, for 30 days;
 - `families.json`: the list of the families, and which one is open;
 - `uninstall.ini`, on Windows: a note for AncesTree's uninstaller, of the families and where their backups are (see [Removing AncesTree](#26-removing-ancestree));
 - `logs`: notes AncesTree keeps of what it did. If something goes wrong, your keeper may ask for this folder.
 
 **Settings → About** shows where the open family's folders are.
+
+On a few Windows computers, the program that runs the database can't be in this folder: where your Windows user name is in letters it can't read there, such as Chinese or Jawi. It's then in `C:\ProgramData`, in a folder named `AncesTree-` and some letters and numbers. It holds nothing of your family, and removing AncesTree leaves it: delete it yourself afterwards.
 
 ## 25. When something goes wrong
 
@@ -1553,6 +1621,7 @@ Inside it:
 | **AncesTree needs the internet this once, to fetch its database** | Connect to the internet. AncesTree tries again by itself. |
 | **AncesTree's engine isn't answering.** | Click **Try again**: it may have been starting again. What you typed is still in the form. If it says the same again, do as for **AncesTree's engine stopped**, below. |
 | **AncesTree's engine stopped**, or **Can't reach the database** | Right-click the icon by the clock and choose **Quit AncesTree**. Then open AncesTree again. Nothing is lost: your family is safe on the disk. If it happens again, send your keeper the `logs` folder (see [Where AncesTree keeps the family](#24-where-ancestree-keeps-the-family)). |
+| **No one is here.** (on the tree, with a backup named) | If you didn't take everyone out yourself, the family's database on this computer was lost: don't begin again. With a family folder, the family comes back by itself. Without one, click **Restore…** beside that backup in **Settings → Backups**. |
 | The window has gone | AncesTree is still running. Click its icon by the clock. On a Mac, you can also click AncesTree in the Dock. |
 | No icon by the clock | On Windows, click the small **^** arrow beside the clock: the icon may be hidden there. If it isn't, AncesTree isn't running: open it from **Start** (Windows) or **Applications** (Mac). |
 | **That isn't an AncesTree invitation**, or **That invitation isn't whole** | Copy your keeper's whole message again, from its first line to its last, and paste it again. |
@@ -1564,11 +1633,16 @@ Inside it:
 | **The sign-in to Google has ended: sign in again** | Open **Settings → You and your family → Family folder**, and click **Sign in with Google**. |
 | **That was …**, and this computer's family folder is with another account | You signed in with another Google account. Sign in again, and on Google's page choose the account it names. If your browser keeps choosing the other one, click **Sign in with Google**, right-click **Open it** beside it, and copy the link. Paste it into a private window (**Ctrl+Shift+N**; on a Mac, **Shift+Command+N**), and sign in there afresh. |
 | **No internet just now** | Nothing to do: AncesTree tries again every minute. |
+| **What answered wasn't Google** | This Wi-Fi, such as a hotel's or an office's, most likely wants you to sign in or agree to something first. Open any web page in your browser, and do what it asks. AncesTree then carries on by itself. |
 | **AncesTree couldn't check Google's certificate on this computer** | Check that the computer's date and time are right: let it set them automatically. If they are right and it stays, send your keeper the `logs` folder (see [Where AncesTree keeps the family](#24-where-ancestree-keeps-the-family)). |
 | **Photos and stories are still arriving** | Leave AncesTree running: the family comes when they have. |
 | **The family folder isn't shared with this Google account any more** | Ask your keeper. If they started the family folder again, they'll send a new invitation: click **Leave the family folder…**, then join with it. |
-| **This computer was removed from the family** | Your keeper removed it. What's on it stays, but nothing new arrives. |
-| **This computer's part can't be opened here** | Its family folder was copied from another computer or another Windows user. Click **Leave the family folder…**, then **Leave**. Then join again, or, as the keeper, be the keeper again with your recovery code. |
+| **The family's database on this computer was gone, and a new one was made** | Nothing to do: AncesTree brought the family back from the family folder. If you had changed something here since it was last in step, make it again. |
+| **Photos or stories missing here** | Some have gone from this computer though nobody took them out, and there's no copy here to put back. Nobody else's have gone. If you moved AncesTree's `family` folder or the `people` folder in it, put it back where it was. Otherwise the keeper can restore a backup that has them. |
+| **This computer was removed from the family** | Your keeper removed it. What's on it stays, but nothing new arrives, and it can't be changed. To change it as your own, [leave the family folder](#leaving-the-family). To be in the family again, leave it, then ask your keeper for the invitation. |
+| **This computer's part can't be opened here** | Read what's under it. If it says that AncesTree tries again by itself, another program is most likely using its files: wait a few minutes, and if it stays, close AncesTree and the other program, then open AncesTree again. If it says to leave the family folder, its files are damaged, or were copied from another computer or another Windows user: click **Leave the family folder…**, then **Leave**. Then join again, or, as the keeper, be the keeper again with your recovery code. |
+| **The family's record carries on from an earlier point than this computer has** (a relative) | Nothing new reaches this computer, most likely as your keeper came back on a new one. Click **Leave the family folder…**, then **Leave**, and join again with your keeper's invitation. If you had changed something here that the keeper hadn't brought in, make it again. |
+| **This computer's disk is full** | Make some room on it: empty its bin, or move big files to another disk. AncesTree carries on by itself. |
 | **Another computer keeps the family now** (the keeper) | You became the keeper on another computer with your recovery code. Keep the family there. Click **Leave the family folder…** here, then **Leave**. |
 | **The family folder can't be found in your Google Drive** (the keeper) | If it's in Google Drive's bin, take it out. If it's gone, click **Rebuild the family folder** (see [When the family folder is lost](#when-the-family-folder-is-lost-rebuild-it)). |
 | **The family's old folder is still in Google Drive** (the keeper) | Delete the old family folder in Google Drive, then click **I've deleted it**. |

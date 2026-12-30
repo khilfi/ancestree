@@ -11,7 +11,7 @@ function Swatch({ colour, label }: { colour: string; label: string }) {
     <span className="inline-flex items-center gap-1">
       <span
         aria-hidden="true"
-        className="inline-block h-1.5 w-4 rounded-full"
+        className="inline-block h-1.5 w-4 rounded-full forced-color-adjust-none"
         style={{ background: colour }}
       />
       {label}

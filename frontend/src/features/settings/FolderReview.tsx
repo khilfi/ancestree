@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { useBringIn, useFolderReview, useTurnDown } from "@/api/familyFolder";
+import { LookAgainError } from "@/api/lookAgain";
 import type { FolderChanges, ImportDone } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -28,14 +29,36 @@ function brought(done: ImportDone): string {
   return parts.join(", ") || "nothing new";
 }
 
+/** A review as far as the keeper has got with it. */
+interface Begun {
+  answers: Record<string, string>;
+  ticks: Ticks;
+  note: string;
+}
+
+/** The reviews not finished, by computer: closed to look someone up in the tree, or read anew as
+ *  that computer sends more, one goes on where it was. Kept until it's brought in or turned
+ *  down, while AncesTree is open. */
+const unfinished = new Map<string, Begun & { proposal: number }>();
+
+function begun({ device, proposal }: FolderChanges): Begun {
+  const kept = unfinished.get(device);
+  if (!kept) return { answers: {}, ticks: {}, note: "" };
+  if (kept.proposal === proposal) return kept;
+  // They've sent more since: what you left out stays out, and what you ticked yourself, a clash
+  // or someone taken out, may not be what you ticked, so it waits for its tick again.
+  const ticks = Object.fromEntries(Object.entries(kept.ticks).filter(([, ticked]) => !ticked));
+  return { ...kept, ticks };
+}
+
 /**
  * The keeper's review of what a relative's computer sent through the family folder:
  * the review of M19, as it was for a copy to edit. What they changed is compared with
  * the family as your
  * record had it when they made their change, and with the tree now. A clash keeps yours unless
  * you tick theirs, look-alikes are asked about, and anything that takes something out waits for
- * its own tick. What you bring in reaches everyone; what you don't goes back to them, with your
- * note.
+ * its own tick. What you bring in reaches everyone; what you don't goes from their computer too,
+ * and they're told, with your note.
  */
 export function FolderReview({
   changes,
@@ -44,9 +67,14 @@ export function FolderReview({
   changes: FolderChanges;
   onClose: () => void;
 }) {
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [ticks, setTicks] = useState<Ticks>({});
-  const [note, setNote] = useState("");
+  const { device, proposal } = changes;
+  const [start] = useState(() => begun(changes));
+  const [answers, setAnswers] = useState(start.answers);
+  const [ticks, setTicks] = useState(start.ticks);
+  const [note, setNote] = useState(start.note);
+  useEffect(() => {
+    unfinished.set(device, { proposal, answers, ticks, note });
+  }, [device, proposal, answers, ticks, note]);
   const review = useFolderReview(changes, answers);
   const bringIn = useBringIn();
   const turnDown = useTurnDown();
@@ -56,15 +84,22 @@ export function FolderReview({
   const waiting = list.filter((change) => change.clash || change.removes);
   const busy = bringIn.isPending || turnDown.isPending;
 
+  function finished() {
+    unfinished.delete(device);
+    onClose();
+  }
+
   function bring() {
     bringIn.mutate(
       {
-        device: changes.device,
+        changes,
+        shown: list,
         body: {
           proposal: changes.proposal,
           answers,
           chosen: [...tickedIds(list, ticks)],
           note,
+          sending: shown?.sending ?? "",
         },
       },
       {
@@ -75,9 +110,12 @@ export function FolderReview({
               : "It reaches every computer in the family. Take back, under Settings → Import, undoes it.",
             duration: ACTION_MS,
           });
-          onClose();
+          finished();
         },
-        onError: showError,
+        onError: (error) => {
+          if (error instanceof LookAgainError) setTicks((now) => error.without(now));
+          showError(error);
+        },
       },
     );
   }
@@ -90,7 +128,7 @@ export function FolderReview({
           toast.success(`None of it was taken: ${changes.name} hears so.`, {
             duration: ACTION_MS,
           });
-          onClose();
+          finished();
         },
         onError: showError,
       },

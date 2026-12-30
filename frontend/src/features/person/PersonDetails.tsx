@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import type { PersonDetail } from "@/api/types";
 import { ageOf } from "@/lib/dates";
 import { formatPlace } from "@/lib/people";
+import { useToday } from "@/lib/today";
 
 const GENDER = { male: "Male", female: "Female", unknown: "Not recorded" } as const;
 
@@ -47,11 +48,14 @@ function formatStamp(stamp: string | null): string {
 /** Everything recorded about someone, read-only. Empty fields are left out. */
 export function PersonDetails({ person }: { person: PersonDetail }) {
   // "40 years old", or "died aged 73; born 88 years ago": their age at the time of viewing
-  const { age, bornAgo } = ageOf({
-    born: person.birth_date?.value,
-    died: person.death_date?.value,
-    living: person.is_living,
-  });
+  const { age, bornAgo } = ageOf(
+    {
+      born: person.birth_date?.value,
+      died: person.death_date?.value,
+      living: person.is_living,
+    },
+    useToday(),
+  );
   const rows: [string, ReactNode][] = [
     ["Full name", person.full_name],
     ["Title", person.title],

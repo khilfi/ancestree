@@ -118,6 +118,17 @@ describe("Family facts, and What's missing beside it", () => {
     await until("1 without a gender");
   });
 
+  it("lists each fact as a term and its answer, and nothing else among them", async () => {
+    // A line of its own stood in the list, which a screen reader then can't count, or leaves out.
+    await show("facts");
+    await until("1 person");
+    const rows = [...(document.querySelector("dl")?.children ?? [])];
+    expect(rows.length).toBeGreaterThan(2);
+    for (const row of rows) {
+      expect([...row.children].map((part) => part.tagName)).toEqual(["DT", "DD"]);
+    }
+  });
+
   it("opens What's missing from Fill them in…, as its second tab", async () => {
     await show("facts");
     await until("Fill them in…");

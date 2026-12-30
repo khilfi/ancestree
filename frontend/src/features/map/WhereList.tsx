@@ -66,6 +66,7 @@ export function WhereList({
   atParents,
   pins,
   editable,
+  pinsHere,
   onShow,
   onSelect,
   onPlace,
@@ -79,7 +80,8 @@ export function WhereList({
   unfound: Placed[]; // a country the map doesn't know
   atParents: Map<string, AtParents["whose"]>; // with no place of their own, at whose
   pins: Pin[];
-  editable: boolean; // the app, not a view-only copy
+  editable: boolean; // where a person can be changed: not in a copy, nor on a viewer's computer
+  pinsHere: boolean; // where places are put on the map by hand: the keeper's computer
   onShow: (ids: string[]) => void;
   onSelect: (id: string) => void;
   onPlace: (place: Place) => void;
@@ -217,7 +219,7 @@ export function WhereList({
                   {shortName(person)}
                 </button>
                 <span className="text-xs text-faint">{formatPlace(place)}</span>
-                {editable && place.town && (
+                {pinsHere && place.town && (
                   <Button
                     variant="ghost"
                     size="xs"
@@ -291,7 +293,7 @@ export function WhereList({
         </section>
       )}
 
-      {editable && pins.length > 0 && (
+      {pinsHere && pins.length > 0 && (
         <section className="pb-2">
           <Heading count={pins.length}>Put on the map by hand</Heading>
           <ul>

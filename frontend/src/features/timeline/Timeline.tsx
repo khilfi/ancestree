@@ -31,6 +31,7 @@ import { colourer } from "@/features/tree/toFlow";
 import { shortName } from "@/features/tree/words";
 import { typing } from "@/lib/keyboard";
 import { useTouch } from "@/lib/media";
+import { useToday } from "@/lib/today";
 import { cn } from "@/lib/utils";
 import { DRAWING } from "@/styles/drawing";
 import { ColourKey } from "./ColourKey";
@@ -56,6 +57,7 @@ import {
 
 const GREY = DRAWING.line;
 const SOFT = 18; // px: how far an approximate date's bar end fades
+const TODAY_WIDE = 40; // px: room for the word "today", kept whole at the window's edge
 
 /**
  * Everyone on a year axis: a photo at the birth year and a bar across
@@ -86,7 +88,8 @@ export function Timeline({
   const colours = settings.data?.colours ?? "branch";
   const [grouping, setGrouping] = useState<Grouping>("generation");
   const [sorting, setSorting] = useState<Sorting>("birth");
-  const today = useMemo(() => yearNow(), []);
+  const day = useToday();
+  const today = useMemo(() => yearNow(day), [day]);
   // The tree's filter narrows the timeline too: the others go, or stay faded.
   const filterKey = writeView({ layout: "rings", depth: null, filter, from: null }).toString();
   // biome-ignore lint/correctness/useExhaustiveDependencies: filterKey stands for the filter
@@ -304,6 +307,7 @@ export function Timeline({
   const focusAt = rows.find((row) => row.kind === "lane" && row.key === focused)?.top ?? null;
   const shown = drawnRows(rows, scrollTop - 200, scrollTop + size.height + 200, focusAt);
   const todayShown = today >= view.start && today <= view.end;
+  const todayAt = Math.min(x(today), size.width - TODAY_WIDE); // where the word is written
 
   return (
     <div className="flex h-full flex-col bg-background">
@@ -387,7 +391,7 @@ export function Timeline({
         aria-hidden="true"
       >
         {ticks
-          .filter((year) => !todayShown || Math.abs(x(year) - x(today) - 16) > 34)
+          .filter((year) => !todayShown || Math.abs(x(year) - todayAt - 16) > 34)
           .map((year) => (
             <span
               key={year}
@@ -400,7 +404,7 @@ export function Timeline({
         {todayShown && (
           <span
             className="absolute top-1.5 pl-1 font-medium text-today-foreground"
-            style={{ left: x(today) }}
+            style={{ left: todayAt }}
           >
             today
           </span>
@@ -566,7 +570,7 @@ function Lane({
     >
       {lane.start !== null && (
         <span
-          className="absolute top-1/2 h-1.5 -translate-y-1/2 rounded-full"
+          className="absolute top-1/2 h-1.5 -translate-y-1/2 rounded-full forced-color-adjust-none"
           style={{
             left: photoAt,
             width: Math.max(0, endAt - photoAt),

@@ -10,6 +10,7 @@ import {
   useState,
 } from "react";
 import { useNavigate, useSearchParams } from "react-router";
+import { useKeepersAlone } from "@/api/familyFolder";
 import { megabytes, useFetchPack, useMapPacks } from "@/api/mapPacks";
 import {
   useFamilyMap,
@@ -21,7 +22,7 @@ import {
   useTreeSettings,
 } from "@/api/queries";
 import type { AtParents, GraphPerson, MapTown, Place } from "@/api/types";
-import { useCopy } from "@/app/copy";
+import { useCanEdit, useCopy } from "@/app/copy";
 import { CouldNotLoad } from "@/app/StartAdvice";
 import { LoadingView } from "@/components/Loading";
 import { Button } from "@/components/ui/button";
@@ -84,7 +85,9 @@ export function MapPage() {
   const narrow = useNarrow();
   const width = usePanelWidth(); // the panel as wide as it was last
   const touch = useTouch();
-  const editable = useCopy() === null; // pins are the app's own, never a copy's
+  const inApp = useCopy() === null;
+  const canEdit = useCanEdit();
+  const pinsHere = useKeepersAlone(canEdit) === null; // put by hand by the family's keeper alone
   // A test page's, in a development build alone, as `sampleSize` reads it for the timeline.
   const sample = import.meta.env.DEV
     ? Math.min(5000, Math.max(0, Number(params.get("sample")) || 0))
@@ -238,7 +241,7 @@ export function MapPage() {
 
   // The world's pack of OpenStreetMap's tiles comes the first time the map opens. A copy
   // keeps its own light drawing, and the made-up family needs none.
-  const packs = useMapPacks(editable);
+  const packs = useMapPacks(inApp);
   const fetchPack = useFetchPack();
   const asked = useRef(false);
   useEffect(() => {
@@ -256,7 +259,7 @@ export function MapPage() {
   const canDraw = useMemo(() => drawsWebGL2(), []);
   const world = packs.data?.packs.find((pack) => pack.first);
   const detailed = drawnFromPacks({
-    inCopy: !editable,
+    inCopy: !inApp,
     worldHere: world?.installed === true,
     webgl2: canDraw,
     failed: cannotDraw,
@@ -308,7 +311,8 @@ export function MapPage() {
         unfound={found.unfound}
         atParents={found.atParents}
         pins={map.data?.pins ?? []}
-        editable={editable && !sample}
+        editable={canEdit && !sample}
+        pinsHere={canEdit && pinsHere && !sample}
         onShow={show}
         onSelect={sample ? () => {} : select}
         onPlace={setPlacing}

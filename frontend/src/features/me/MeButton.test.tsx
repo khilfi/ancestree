@@ -35,6 +35,8 @@ const HASSAN = {
   death_date: null,
 };
 
+const CLOSENESS = "Colour by closeness to me";
+
 let root: Root | undefined;
 let sent: unknown[] = [];
 
@@ -42,12 +44,14 @@ afterEach(() => {
   act(() => root?.unmount());
   document.body.replaceChildren();
   vi.unstubAllGlobals();
+  window.localStorage.clear();
   sent = [];
 });
 
-/** Me chosen as Hassan, who is in the tree, or in the Trash. */
-async function show(inTheTree: boolean) {
+/** Me chosen as Hassan, who is in the tree, or in the Trash; the tree in these colours. */
+async function show(inTheTree: boolean, colours = "branch") {
   let me: string | null = "hassan";
+  let settings = { centre: null, colours, married_in: "fans" };
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const request = input as Request;
     const path = new URL(request.url).pathname;
@@ -58,6 +62,11 @@ async function show(inTheTree: boolean) {
       return Response.json({ person: me });
     }
     if (path === "/api/family/me") return Response.json({ person: me });
+    if (path === "/api/settings" && request.method === "PUT") {
+      settings = await request.json();
+      sent.push(settings.colours);
+    }
+    if (path === "/api/settings") return Response.json(settings);
     if (path === "/api/persons/hassan" && inTheTree) return Response.json(HASSAN);
     return Response.json({ detail: "not here" }, { status: 404 });
   });
@@ -101,6 +110,8 @@ describe("Me in one place", () => {
     await act(async () => items.at(-1)?.click());
     await vi.waitFor(() => expect(sent).toEqual([{ person: null }]));
     await until("Me");
+    // The keyboard is on the button that took its menu's place, not lost with it.
+    await vi.waitFor(() => expect(document.activeElement).toBe(document.querySelector("button")));
   });
 
   it("says when the person chosen is in the Trash, and forgets them", async () => {
@@ -115,5 +126,35 @@ describe("Me in one place", () => {
     ]);
     await act(async () => items.at(-1)?.click());
     await vi.waitFor(() => expect(sent).toEqual([{ person: null }]));
+  });
+
+  // Unticked, it once gave the colours by branch, whatever they had been.
+  it("gives back the colours there were before closeness, after a restart too", async () => {
+    const tick = async () => {
+      const items = await openMenu("Me: Hassan bin Ismail");
+      const closeness = items.find((item) => item.textContent?.trim() === CLOSENESS);
+      const before = sent.length;
+      await act(async () => closeness?.click());
+      await vi.waitFor(() => expect(sent.length).toBe(before + 1));
+      await act(() => new Promise((done) => setTimeout(done, 20))); // saved, and drawn so
+    };
+    await show(true, "generation");
+    await tick();
+    await tick();
+    expect(sent).toEqual(["closeness", "generation"]);
+
+    await tick();
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+    await show(true, "closeness"); // as it was left
+    await tick();
+    expect(sent).toEqual(["closeness", "generation", "closeness", "generation"]);
+  });
+
+  it("gives the colours by branch where none are known from before", async () => {
+    await show(true, "closeness");
+    const items = await openMenu("Me: Hassan bin Ismail");
+    await act(async () => items.find((item) => item.textContent?.trim() === CLOSENESS)?.click());
+    await vi.waitFor(() => expect(sent).toEqual(["branch"]));
   });
 });

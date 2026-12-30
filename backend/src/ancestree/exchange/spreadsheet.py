@@ -144,15 +144,16 @@ def read_version(text: str) -> dict[str, bytes] | None:
 
 
 def guard(value: object) -> object:
-    """A cell Excel would run as a formula ("=HYPERLINK(...)"), made plain text."""
-    if isinstance(value, str) and _formula(value):
+    """A cell Excel would run as a formula ("=HYPERLINK(...)"), made plain text. So is one with
+    an apostrophe of its own before it, or `unguard` would take that for this one."""
+    if isinstance(value, str) and _formula(value.lstrip("'")):
         return "'" + value
     return value
 
 
 def unguard(text: str) -> str:
     """A guarded cell as it was written."""
-    if text.startswith("'") and _formula(text[1:]):
+    if text.startswith("'") and _formula(text.lstrip("'")):
         return text[1:]
     return text
 
@@ -212,10 +213,12 @@ def write_people_csv(data: FamilyData, *, addresses: bool = False) -> str:
         for _, other, status in sorted(spouses_of[member.id], key=lambda row: row[0]):
             if not real(other):
                 continue
-            noun = _SPOUSE[data.members[other].person.gender]
-            words.append(
-                f"{name(other)} ({'former ' if status is SpouseStatus.DIVORCED else ''}{noun})"
-            )
+            said = _SPOUSE[data.members[other].person.gender]
+            if status is SpouseStatus.DIVORCED:
+                said = f"former {said}"
+            elif status is SpouseStatus.WIDOWED:  # "(wife)" would come back as a marriage
+                said = "widowed"
+            words.append(f"{name(other)} ({said})")
         return "; ".join(words)
 
     def children(member: Member) -> str:

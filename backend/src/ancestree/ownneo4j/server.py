@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -18,7 +20,10 @@ from pathlib import Path
 from neo4j import GraphDatabase
 from neo4j.exceptions import Neo4jError, ServiceUnavailable
 
-from ancestree.ownneo4j.runtime import Runtime
+from ancestree.ownneo4j.runtime import Runtime, java_reads
+from ancestree.storage.files import moved, read_when_free
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -44,7 +49,36 @@ class AdminError(RuntimeError):
 ADMIN_WORDS: dict[tuple[str, ...], str] = {
     ("dbms", "set-initial-password"): "set the database's first password"
 }
+# As it's made, or was before 0.4.0 (base64, which "-" could begin); a damaged one is neither.
+PASSWORD = re.compile(r"[A-Za-z0-9_-]{16,}")
+UNLOCKED = {"dbms.security.auth_enabled": "false"}  # only while a lost password is set again
 ADMIN_LOG = "neo4j-admin.log"  # in the database's logs folder, beside Neo4j's own
+
+
+def short_name(folder: Path) -> Path:
+    """Windows' own short name for a folder that's there, "C:/Users/JOS~1" for "C:/Users/José":
+    the same folder, in plain letters. The folder as it is, where Windows keeps none."""
+    if sys.platform != "win32":
+        return folder
+    import ctypes
+
+    short = ctypes.create_unicode_buffer(32768)
+    ctypes.WinDLL("kernel32").GetShortPathNameW(str(folder), short, len(short))
+    return Path(short.value) if short.value else folder
+
+
+def for_java(path: Path) -> str:
+    """A path as Java can be given it. On Windows Java reads its command line in the letters of
+    Windows' own language: any others, such as Chinese or Jawi in the user's name where Windows
+    is in English or Malay, reach it as "?", and Neo4j never starts. Such a folder is given by
+    its short name."""
+    if java_reads(path):
+        return str(path)
+    short = short_name(path)
+    if not java_reads(short):
+        log.warning("Java can't be given the folder %s, as Windows keeps no short name of it", path)
+        return str(path)
+    return str(short)
 
 
 def _setting_name(line: str) -> str:
@@ -74,27 +108,58 @@ class OwnNeo4j:
         """Made once, kept in this folder, readable by this user alone where that's possible.
         Letters and digits alone: one starting with "-", as base64 can, reads as an option to
         Neo4j's admin tool, which then sets no password at all (0.4.0)."""
-        path = self.root / "password"
-        if path.is_file():
-            return path.read_text(encoding="utf-8").strip()
-        self.root.mkdir(parents=True, exist_ok=True)
+        kept = self._kept_password()
+        if kept:
+            return kept
         value = secrets.token_hex(24)
+        self._keep_password(value)
+        return value
+
+    def _kept_password(self) -> str:
+        """The password as it's kept; empty if there's none, or its file is damaged. One that
+        can't be read just now is neither: that's said, and nothing is changed."""
+        try:
+            kept = read_when_free(self.root / "password").strip()
+        except FileNotFoundError, UnicodeDecodeError:
+            return ""
+        return kept if PASSWORD.fullmatch(kept) else ""
+
+    def _keep_password(self, value: str) -> None:
+        path = self.root / "password"
+        self.root.mkdir(parents=True, exist_ok=True)
         partial = path.with_name(path.name + ".part")
         partial.unlink(missing_ok=True)
         # Readable by this user alone from its first byte: never, for a moment, by everyone.
         handle = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(handle, "w", encoding="utf-8") as written:
             written.write(value)
-        os.replace(partial, path)
-        return value
+            written.flush()
+            # On the disk before it has its name: after a power cut an empty one would be all
+            # there is, and Neo4j opens the family to no other password.
+            os.fsync(written.fileno())
+        moved(partial, path)
+
+    def _folder(self, name: str) -> str:
+        """The store's folder `name`, for Neo4j's settings. This Neo4j takes a letter beyond ASCII
+        there for its code, "\\u00E9" for "é": the store of a user named José went to
+        C:/Users/Jos/u00E9, which only an administrator may make, and the family never opened.
+        Windows' short name for it is read as it is."""
+        folder = self.store / name
+        if sys.platform != "win32" or str(folder).isascii():
+            return folder.as_posix()
+        coded = "".join(c if c.isascii() else f"\\u{ord(c):04X}" for c in str(self.store))
+        if (Path(coded) / "data" / "databases").is_dir():
+            return folder.as_posix()  # it could be made there, and the family is in it
+        self.store.mkdir(parents=True, exist_ok=True)
+        return (short_name(self.store) / name).as_posix()
 
     def settings(self, bolt_port: int, browser_port: int | None, memory: Memory) -> dict[str, str]:
         """Ours, in place of Neo4j's own where they differ."""
         return {
-            "server.directories.data": (self.store / "data").as_posix(),
-            "server.directories.logs": (self.store / "logs").as_posix(),
-            "server.directories.run": (self.store / "run").as_posix(),
-            "server.directories.import": (self.store / "import").as_posix(),
+            "server.directories.data": self._folder("data"),
+            "server.directories.logs": self._folder("logs"),
+            "server.directories.run": self._folder("run"),
+            "server.directories.import": self._folder("import"),
             # This computer only: Bolt for the app, and Neo4j Browser if asked for.
             "server.default_listen_address": "127.0.0.1",
             "server.bolt.listen_address": f"127.0.0.1:{bolt_port}",
@@ -116,18 +181,25 @@ class OwnNeo4j:
         }
 
     def configure(
-        self, bolt_port: int, browser_port: int | None = None, memory: Memory = FAMILY_SIZED
+        self,
+        bolt_port: int,
+        browser_port: int | None = None,
+        memory: Memory = FAMILY_SIZED,
+        stopping: threading.Event | None = None,
     ) -> None:
-        """Neo4j's shipped settings with ours in their place, and the password, the first time."""
+        """Neo4j's shipped settings with ours in their place, and the password: the first time,
+        or again if it was lost, which takes a start of its own (StoppedError if asked to stop)."""
         self.bolt_port = bolt_port
         self.memory = memory
-        ours = self.settings(bolt_port, browser_port, memory)
-        shipped = (self.runtime.neo4j_home / "conf" / "neo4j.conf").read_text(encoding="utf-8")
-        kept = [line for line in shipped.splitlines() if _setting_name(line) not in ours]
-        lines = [*kept, "", "# AncesTree's own settings", *(f"{k}={v}" for k, v in ours.items())]
-        self.conf_dir.mkdir(parents=True, exist_ok=True)
-        (self.conf_dir / "neo4j.conf").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        if not (self.store / "data" / "databases" / "system").exists():
+        self._write_settings(self.settings(bolt_port, browser_port, memory))
+        if (self.store / "data" / "databases" / "system").exists():
+            if not self._kept_password():
+                self._write_settings(self.settings(bolt_port, None, memory) | UNLOCKED)
+                try:
+                    self._set_password_again(stopping)
+                finally:
+                    self._write_settings(self.settings(bolt_port, browser_port, memory))
+        else:
             password = self.root / "password"
             if self.password().startswith("-"):
                 # Made before 0.4.0, and never set: Neo4j's admin tool took it for an option.
@@ -135,23 +207,51 @@ class OwnNeo4j:
             self.password()  # made now, if it's the first time
             # The tool reads it from its file, the user's alone, as "@<file>" (0.4.2): on a
             # command line, another account on the computer could see it while the tool runs.
-            self._admin("dbms", "set-initial-password", f"@{password.resolve()}")
+            self._admin("dbms", "set-initial-password", f"@{for_java(password.resolve())}")
+
+    def _write_settings(self, ours: dict[str, str]) -> None:
+        shipped = (self.runtime.neo4j_home / "conf" / "neo4j.conf").read_text(encoding="utf-8")
+        kept = [line for line in shipped.splitlines() if _setting_name(line) not in ours]
+        lines = [*kept, "", "# AncesTree's own settings", *(f"{k}={v}" for k, v in ours.items())]
+        self.conf_dir.mkdir(parents=True, exist_ok=True)
+        (self.conf_dir / "neo4j.conf").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _set_password_again(self, stopping: threading.Event | None) -> None:
+        """A new password for the family's database, whose own was lost with its file: without
+        one it could never be opened again. Neo4j is started once, answering this computer
+        alone as always, asking for none, and stopped as soon as the new one is set. The file is
+        written last, so one stopped half-way is done again."""
+        log.warning("The database's password was lost or can't be read, so another is set")
+        value = secrets.token_hex(24)
+        self.start()
+        try:
+            self._answering(None, 180.0, stopping)
+            with (
+                GraphDatabase.driver(self.uri) as driver,
+                driver.session(database="system") as session,
+            ):
+                session.run(
+                    "ALTER USER neo4j SET PASSWORD $new CHANGE NOT REQUIRED", new=value
+                ).consume()
+        finally:
+            self.stop()
+        self._keep_password(value)
 
     def _environment(self) -> dict[str, str]:
         environment = dict(os.environ)
         environment.update(
-            JAVA_HOME=str(self.runtime.java_home),
-            NEO4J_HOME=str(self.runtime.neo4j_home),
-            NEO4J_CONF=str(self.conf_dir),
+            JAVA_HOME=for_java(self.runtime.java_home),
+            NEO4J_HOME=for_java(self.runtime.neo4j_home),
+            NEO4J_CONF=for_java(self.conf_dir),
         )
         return environment
 
     def launcher(self, entry: str, *arguments: str) -> list[str]:
         """Neo4j's launcher, which starts the server itself: it only waits, so it's kept small."""
         small = ["-Xms16m", "-Xmx64m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1"]
-        home = self.runtime.neo4j_home
+        home = Path(for_java(self.runtime.neo4j_home))
         return [
-            str(self.runtime.java_program),
+            for_java(self.runtime.java_program),
             *small,
             "-cp",
             str(home / "lib" / "*"),
@@ -167,10 +267,10 @@ class OwnNeo4j:
         and, on Java 24 and later, leave to use sun.misc.Unsafe. A test checks this against
         the launcher's own command for the pinned version.
         """
-        home = self.runtime.neo4j_home
+        home, conf_dir = Path(for_java(self.runtime.neo4j_home)), Path(for_java(self.conf_dir))
         separator = ";" if self.runtime.system[0] == "windows" else ":"
         classpath = separator.join(
-            str(folder / "*") for folder in (home / "plugins", self.conf_dir, home / "lib")
+            str(folder / "*") for folder in (home / "plugins", conf_dir, home / "lib")
         )
         conf = (self.conf_dir / "neo4j.conf").read_text(encoding="utf-8").splitlines()
         additional = [
@@ -179,7 +279,7 @@ class OwnNeo4j:
             if _setting_name(line) == "server.jvm.additional"
         ]
         return [
-            str(self.runtime.java_program),
+            for_java(self.runtime.java_program),
             "-cp",
             classpath,
             *additional,
@@ -189,7 +289,7 @@ class OwnNeo4j:
             f"-Xmx{self.memory.heap_max}",
             "org.neo4j.server.Neo4jCommunity",
             f"--home-dir={home}",
-            f"--config-dir={self.conf_dir}",
+            f"--config-dir={conf_dir}",
             "--console-mode",
         ]
 
@@ -266,8 +366,12 @@ class OwnNeo4j:
 
     def wait_ready(self, timeout: float = 180.0, stopping: threading.Event | None = None) -> float:
         """Seconds until the family's database answers; StoppedError if asked to stop first."""
+        return self._answering(("neo4j", self.password()), timeout, stopping)
+
+    def _answering(
+        self, auth: tuple[str, str] | None, timeout: float, stopping: threading.Event | None
+    ) -> float:
         started = time.monotonic()
-        password = self.password()
         while True:
             if stopping is not None and stopping.is_set():
                 raise StoppedError
@@ -279,7 +383,7 @@ class OwnNeo4j:
             try:
                 # A plain session: execute_query would retry, and log each try.
                 with (
-                    GraphDatabase.driver(self.uri, auth=("neo4j", password)) as driver,
+                    GraphDatabase.driver(self.uri, auth=auth) as driver,
                     driver.session(database="neo4j") as session,
                 ):
                     session.run("RETURN 1").consume()

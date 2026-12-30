@@ -36,7 +36,7 @@ export function LanguageSwitch({ className }: { className?: string }) {
             disabled={!settings.data}
             onClick={() => {
               if (settings.data && language !== code) {
-                save.mutate({ ...settings.data, language: code }, { onError: showError });
+                save.mutate({ language: code }, { onError: showError });
               }
             }}
             className={cn(

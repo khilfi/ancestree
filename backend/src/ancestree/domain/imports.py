@@ -88,6 +88,7 @@ class ImportChange(BaseModel):
     column: str | None = None  # "set": the detail; "add_link": Parents, Spouses or Children
     before: str | None = None  # "set": what the tree has now; "" when nothing
     after: str | None = None  # "set": what the file says; "" when it clears the detail
+    whole: str = ""  # "story" and "said": all of what `after` holds some of
     detail: str | None = None  # "add_person": b. 1938 · Kota Bharu; "add_link": who, and how
     clash: bool = False  # changed in the tree too since the file was exported, or they changed it
     unsure: bool = False  # the file doesn't say what it started from (no Version)
@@ -141,6 +142,9 @@ class ChangesPreview(BaseModel):
     changes: list[ImportChange]
     left_out: list[ImportLeftOut]  # what they changed that can't come in, and why
     second_look: list[ImportSecondLook]
+    # The very sending these come from. Its computer can write another under the same number:
+    # what's brought in names this one, or isn't.
+    sending: str = ""
 
 
 class ImportDone(BaseModel):

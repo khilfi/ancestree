@@ -39,7 +39,8 @@ async function click(element: Element | null | undefined) {
   await act(async () => (element as HTMLElement).click());
 }
 
-describe("the guide in the app", () => {
+// A minute each: the guide is long, and slow to draw on a busy computer.
+describe("the guide in the app", { timeout: 60_000 }, () => {
   afterEach(() => {
     act(() => root?.unmount());
     document.body.replaceChildren();
@@ -138,7 +139,7 @@ describe("the guide in the app", () => {
     expect([...numbers(nested, "Seven"), ...numbers(nested, "Eight")]).toEqual([7, 8]);
   });
 
-  it("reads every section of the guide", { timeout: 60_000 }, async () => {
+  it("reads every section of the guide", async () => {
     for (const section of GUIDE.sections) {
       const host = document.createElement("div");
       document.body.append(host);

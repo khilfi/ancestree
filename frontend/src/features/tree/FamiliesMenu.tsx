@@ -1,7 +1,7 @@
 import { ChevronDownIcon } from "lucide-react";
 import { Fragment, useState } from "react";
-import { TREE_DEFAULTS, useSaveTreeSettings, useTreeSettings } from "@/api/queries";
-import type { Graph, TreeSettings } from "@/api/types";
+import { useSaveTreeSettings } from "@/api/queries";
+import type { Graph } from "@/api/types";
 import { useCopy } from "@/app/copy";
 import { Hint } from "@/components/Hint";
 import { Button } from "@/components/ui/button";
@@ -27,12 +27,10 @@ export function FamiliesMenu({
   onShow: (unit: string) => void;
   onHighlight: (people: ReadonlySet<string> | null) => void;
 }) {
-  const settings = useTreeSettings();
   const save = useSaveTreeSettings();
   // A view-only copy moves its centre only where it carries the seats for it.
   const copy = useCopy();
   const [open, setOpen] = useState(false);
-  const current: TreeSettings = settings.data ?? TREE_DEFAULTS;
   const byId = new Map(graph.people.map((person) => [person.id, person]));
   const name = (id: string | null) => {
     const person = id ? byId.get(id) : undefined;
@@ -48,7 +46,7 @@ export function FamiliesMenu({
   }
   function centreOn(centre: string | null) {
     close();
-    save.mutate({ ...current, centre }, { onError: showError });
+    save.mutate({ centre }, { onError: showError });
   }
   function show(unit: string) {
     close();
@@ -85,12 +83,16 @@ export function FamiliesMenu({
       <PopoverContent
         align="start"
         aria-label="Families in the tree"
-        className="w-[30rem] max-w-[calc(100vw-1.5rem)] gap-0 p-0"
+        // Within the window in a small one: the list scrolls, and what's under it stays in view.
+        className="max-h-(--radix-popover-content-available-height) w-[30rem] max-w-[calc(100vw-1.5rem)] gap-0 p-0"
       >
         <div className="border-b border-border px-3 py-2 text-xs font-semibold tracking-wide text-faint uppercase">
           Families in the tree
         </div>
-        <ul className="max-h-[60vh] overflow-y-auto py-1" onMouseLeave={() => onHighlight(null)}>
+        <ul
+          className="max-h-[60vh] min-h-0 overflow-y-auto py-1"
+          onMouseLeave={() => onHighlight(null)}
+        >
           {families.map((family, index) => (
             <Fragment key={family.unit}>
               <li

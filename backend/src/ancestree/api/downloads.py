@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from ancestree.api.deps import AppSettings, Ctx
 from ancestree.desktop import downloads
+from ancestree.domain.plain import plainly
 from ancestree.exchange.spreadsheet import ENCODING
 from ancestree.importing.template import template_csv
 from ancestree.services import exports, imports
@@ -63,7 +64,7 @@ async def _save(http: Request, folder: Path, name: str, data: bytes | Path) -> S
         path = await asyncio.to_thread(downloads.save, folder, name, data)
     except OSError as error:
         raise RuleError(
-            "not_saved", f"{name} couldn't be saved in {folder.name} ({error.strerror or error})."
+            "not_saved", f"{name} couldn't be saved in {folder.name}: {plainly(error)}."
         ) from error
     _said(http).add(path.name)
     return Saved(name=path.name, folder=folder.name)

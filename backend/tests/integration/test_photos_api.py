@@ -1,4 +1,5 @@
 import json
+import time
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
@@ -27,6 +28,27 @@ async def upload(
     return await client.put(f"/api/persons/{person_id}/photo", files=files, data=data)
 
 
+async def test_a_new_photo_never_has_a_version_used_before(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A browser keeps each photo by its version, for good. After an Undo took a photo back, the
+    next one had its version, and the window showed the one taken back: here, someone else's."""
+    now = time.time() // 60 * 60
+    monkeypatch.setattr(time, "time", lambda: now)
+    ali = await create_person(client, "Ali bin Hassan")
+    twice = await create_person(client, "Ali Hassan")
+    await upload(client, twice["id"])
+    merged = await client.post(f"/api/persons/{ali['id']}/merge", json={"other": twice["id"]})
+    assert merged.status_code == 200, merged.text
+    copied = (await get_person(client, ali["id"]))["photo_version"]
+    assert (await client.post("/api/history/undo")).status_code == 200
+
+    now += 3  # quicker than anyone chooses a photo
+    given = (await upload(client, ali["id"])).json()["photo_version"]
+
+    assert given != copied
+
+
 async def test_upload_serve_replace_recrop_and_remove(
     client: httpx.AsyncClient, settings: Settings
 ) -> None:
@@ -36,7 +58,7 @@ async def test_upload_serve_replace_recrop_and_remove(
     uploaded = await upload(client, person["id"], {"x": 10, "y": 10, "width": 50, "height": 75})
 
     assert uploaded.status_code == 200, uploaded.text
-    assert uploaded.json()["photo_version"] == 1
+    first = uploaded.json()["photo_version"]
     names = {p.name for p in profile.iterdir()}
     assert names >= {
         "original.jpg",
@@ -46,25 +68,25 @@ async def test_upload_serve_replace_recrop_and_remove(
         "avatar-512.webp",
     }
     avatar = await client.get(
-        f"/api/persons/{person['id']}/photo/avatar", params={"size": 512, "v": 1}
+        f"/api/persons/{person['id']}/photo/avatar", params={"size": 512, "v": first}
     )
     assert avatar.headers["content-type"] == "image/webp"
     assert "immutable" in avatar.headers["cache-control"]
     assert Image.open(BytesIO(avatar.content)).size == (512, 512)
     graph = (await client.get("/api/graph")).json()
-    assert [p["photo_version"] for p in graph["people"]] == [1]
+    assert [p["photo_version"] for p in graph["people"]] == [first]
     crop = await client.get(f"/api/persons/{person['id']}/photo/crop")
     assert crop.json() == {"x": 10, "y": 10, "width": 50, "height": 75}
 
     replaced = await upload(client, person["id"])
-    assert replaced.json()["photo_version"] == 2
+    assert replaced.json()["photo_version"] == first + 1
     assert len(list((profile / "previous").glob("*-original.jpg"))) == 1  # the old one is kept
 
     recropped = await client.put(
         f"/api/persons/{person['id']}/photo/crop",
         json={"x": 0, "y": 0, "width": 100, "height": 100},
     )
-    assert recropped.json()["photo_version"] == 3
+    assert recropped.json()["photo_version"] == first + 2
 
     removed = await client.delete(f"/api/persons/{person['id']}/photo")
     assert removed.json()["photo_version"] is None

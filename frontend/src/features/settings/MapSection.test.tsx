@@ -246,7 +246,8 @@ describe("Settings → Map", () => {
   it("says how many addresses its places placed more exactly as they came", async () => {
     await show({ ...PACKS, placed: { my: 34 } });
     expect(document.body.textContent).toContain(
-      "34 addresses in Malaysia placed on the map more exactly, as its places came. Undo takes them back.",
+      "34 addresses in Malaysia placed on the map more exactly, as its places came.",
     );
+    expect(document.body.textContent).not.toContain("Undo"); // it's no step of Undo's
   });
 });

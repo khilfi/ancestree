@@ -24,6 +24,8 @@ from io import BytesIO
 
 from PIL import Image, ImageOps
 
+from ancestree.media.limits import asks_too_much
+
 log = logging.getLogger(__name__)
 
 ORIENTATION = 0x0112
@@ -51,6 +53,8 @@ class MetadataError(ValueError):
 def without_metadata(data: bytes, extension: str) -> bytes:
     """`data`, a photo's original saved as `extension`, without its camera's metadata. One that
     can't be taken apart as its kind is encoded again, upright, without any."""
+    if asks_too_much(data):
+        raise MetadataError("a photo that would take far too long to read")
     orientation = _orientation(data)
     try:
         if extension == "jpg":
@@ -60,7 +64,11 @@ def without_metadata(data: bytes, extension: str) -> bytes:
         if extension == "webp":
             return _webp(data, orientation)
         if extension in ("tif", "heic"):
-            return _again(data, extension) if _holds_metadata(data, extension) else data
+            try:
+                holds = _holds_metadata(data, extension)
+            except EOFError, KeyError, SyntaxError, TypeError, ValueError:
+                holds = True  # its later pages can't be read: the first alone is kept
+            return _again(data, extension) if holds else data
     except MetadataError as error:
         log.warning("A photo's metadata was taken out by encoding it again: %s", error)
         return _again(data, extension)
@@ -71,8 +79,11 @@ def _holds_metadata(data: bytes, extension: str) -> bool:
     """Whether a TIFF or HEIC holds more than its picture, upright. Only then is it written
     again: one without any already, as every photo is once cleaned, is never encoded again."""
     with Image.open(BytesIO(data)) as image:
-        if getattr(image, "n_frames", 1) > 1:  # other pictures, each with metadata of its own
+        try:  # another picture, with metadata of its own? Never counted: Pillow takes minutes
+            image.seek(1)
             return True
+        except EOFError:
+            pass
         if extension == "tif":
             tags = getattr(image, "tag_v2", {})
             return bool(set(tags) - _TIFF_PICTURE) or tags.get(ORIENTATION, 1) != 1

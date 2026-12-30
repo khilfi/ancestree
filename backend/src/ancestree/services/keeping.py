@@ -13,7 +13,6 @@ beside the backups' contents but never in them) for Settings → Backups to say.
 
 import json
 import logging
-import os
 import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
@@ -21,8 +20,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ancestree.domain.exports import BackupsBinned
+from ancestree.domain.plain import plainly
 from ancestree.services import elsewhere
 from ancestree.services.context import Context
+from ancestree.storage.files import as_kept, read_when_free, write_json
 from ancestree.storage.system_bin import bin_name, to_bin
 
 KEEP_FOR = timedelta(days=92)  # 3 months
@@ -76,7 +77,7 @@ def tidy(folder: Path, now: datetime, binning: Callable[[Path], object] = to_bin
             done.binned.append(path.name)
         except OSError as error:  # BinError among them
             done.stayed.append(path.name)
-            done.why = done.why or str(error)
+            done.why = done.why or plainly(error)
     return done
 
 
@@ -96,9 +97,12 @@ def _note_path(ctx: Context) -> Path:
 
 def _read(ctx: Context) -> Note:
     try:
-        return Note(**json.loads(_note_path(ctx).read_text(encoding="utf-8")))
+        note = Note(**as_kept(Note, json.loads(read_when_free(_note_path(ctx)))))
+        if note.at:
+            datetime.fromisoformat(note.at)
     except OSError, ValueError, TypeError:
         return Note()
+    return note
 
 
 def keep_three_months(
@@ -138,11 +142,7 @@ def keep_three_months(
 
 
 def _write(ctx: Context, note: Note) -> None:
-    path = _note_path(ctx)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".part")
-    partial.write_text(json.dumps(asdict(note), indent=1), encoding="utf-8")
-    os.replace(partial, path)
+    write_json(_note_path(ctx), asdict(note))
 
 
 def binned(ctx: Context) -> BackupsBinned | None:

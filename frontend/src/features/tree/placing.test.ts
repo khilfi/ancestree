@@ -139,6 +139,59 @@ describe("the ways of placing married-in families", () => {
     expect(distance(families[0], host[0])).toBeGreaterThan(outer(families) + outer(host));
   });
 
+  it.each(WAYS.map(({ way }) => way))("%s: a family keeps off those not linked yet", (way) => {
+    // The oldest's wife stands to his left, and her family opens that way, where the tray is.
+    const waiting = ["w1", "w2", "w3", "w4", "w5", "w6"];
+    const hers: Record<string, Seat> = {
+      tok: seat("main:0", 1),
+      nek: seat("main:0", 1, { partner_of: "tok" }),
+      ali: seat("main:0", 2, { parent: "tok" }),
+      father: seat("cluster:nek", 1),
+      mother: seat("cluster:nek", 1, { partner_of: "father" }),
+      brother: seat("cluster:nek", 2, { parent: "father", order: 1 }),
+    };
+    const units = [unit("main:0", "tok", null), unit("cluster:nek", "father", "nek", 3)];
+    const together: Graph = {
+      people: [...Object.keys(hers), ...waiting].map(person),
+      links: [],
+      layout: { units, seats: hers, unlinked: waiting, centre_chosen: false },
+    };
+    const layout = ringLayout(together, allFamilies(together), way as Way);
+    expect(measure(together, layout).overlaps).toBe(0);
+    const { x, y, width, height } = layout.tray ?? { x: 0, y: 0, width: 0, height: 0 };
+    for (const id of ["father", "mother", "brother"]) {
+      const at = layout.points.get(id) ?? { x, y };
+      const inTray = at.x > x && at.x < x + width && at.y > y && at.y < y + height;
+      expect(inTray, id).toBe(false);
+    }
+  });
+
+  it.each(WAYS.map(({ way }) => way))("%s: families in a row, with no rings, apart", (way) => {
+    // Her two earlier husbands each had two other wives, and no one has children: four in a
+    // row for each, herself among them, and no ring to say how far it reaches.
+    const rows: Record<string, Seat> = {
+      tok: seat("main:0", 1),
+      her: seat("main:0", 1, { partner_of: "tok" }),
+    };
+    const units = [unit("main:0", "tok", null)];
+    for (const husband of ["first", "second"]) {
+      const family = `cluster:her:${husband}`;
+      rows[husband] = seat(family, 1);
+      for (const order of [1, 2])
+        rows[`${husband}-${order}`] = seat(family, 1, { partner_of: husband, order });
+      const beside = seat(family, 1, { partner_of: husband });
+      units.push({ ...unit(family, husband, "her", 3), anchor_seat: beside });
+    }
+    const family: Graph = {
+      people: Object.keys(rows).map(person),
+      links: [],
+      layout: { units, seats: rows, unlinked: [], centre_chosen: false },
+    };
+    const layout = ringLayout(family, allFamilies(family), way as Way);
+    expect(layout.points.size).toBe(8);
+    expect(measure(family, layout).overlaps).toBe(0);
+  });
+
   it("fans: each family's rings are arcs, its oldest generation nearest its person", () => {
     const layout = ringLayout(graph, everyone, "fans");
     const arcs = layout.rings.filter((ring) => ring.unit !== "main:0");
@@ -163,6 +216,37 @@ describe("the ways of placing married-in families", () => {
         70,
       );
     }
+  });
+
+  it("tucked in: her first husband beside her, and their child a ring further out", () => {
+    // He's in her own family's rings, not a family of his own: his brother married her sister.
+    const both: Record<string, Seat> = {
+      tok: seat("main:0", 1),
+      ali: seat("main:0", 2, { parent: "tok" }),
+      wife: seat("main:0", 2, { partner_of: "ali" }),
+      inlaw: seat("cluster:wife", 1),
+      sister: seat("cluster:wife", 2, { parent: "inlaw", order: 1 }),
+      hisBrother: seat("cluster:wife", 2, { partner_of: "sister" }),
+      firstHusband: seat("cluster:wife", 2, { partner_of: "wife" }),
+      theirs: seat("cluster:wife", 3, { parent: "wife" }),
+    };
+    const units = [unit("main:0", "tok", null), unit("cluster:wife", "inlaw", "wife", 5)];
+    const family: Graph = {
+      people: Object.keys(both).map(person),
+      links: [],
+      layout: { units, seats: both, unlinked: [], centre_chosen: false },
+    };
+    const layout = ringLayout(family, allFamilies(family), "tucked");
+    const middle = layout.middles.get("main:0");
+    const out = (id: string) => distance(layout.points.get(id), middle);
+    expect(measure(family, layout).overlaps).toBe(0);
+    expect(out("firstHusband")).toBeCloseTo(out("wife"));
+    // Which ring each is on, from the middle.
+    const radii = layout.rings.map((ring) => ring.radius);
+    const ring = (id: string) => radii.findIndex((radius) => Math.abs(out(id) - radius) < 1);
+    expect([ring("wife"), ring("theirs")]).toEqual([0, 1]);
+    const from = (id: string) => distance(layout.points.get("theirs"), layout.points.get(id));
+    expect(from("wife")).toBeLessThan(from("inlaw")); // out from her, not from her father
   });
 
   it.each(WAYS.map(({ way }) => way))("%s: a folded family is hidden, with its badge", (way) => {
@@ -213,6 +297,48 @@ function bigFamily(size: number): Graph {
   };
 }
 
+describe("a married-in family bigger than the family at the centre", () => {
+  // The wife's father had three children, and they had many each: his daughter's husband brings
+  // two families of his own, which open further out than the whole of hers.
+  const seats: Record<string, Seat> = {
+    tok: seat("main:0", 1),
+    wife: seat("main:0", 1, { partner_of: "tok" }),
+    father: seat("cluster:wife", 1),
+    son: seat("cluster:wife", 2, { parent: "father", order: 1 }),
+    daughter: seat("cluster:wife", 2, { parent: "father", order: 2 }),
+    husband: seat("cluster:wife", 2, { partner_of: "daughter" }),
+    youngest: seat("cluster:wife", 2, { parent: "father", order: 3 }),
+  };
+  for (const parent of ["son", "daughter", "youngest"]) {
+    for (let n = 0; n < 250; n++)
+      seats[`${parent}-${n}`] = seat("cluster:wife", 3, { parent, order: n });
+  }
+  for (const [family, count] of [
+    ["cluster:husband", 4],
+    ["cluster:husband:2", 3],
+  ] as const) {
+    seats[`${family}-1`] = seat(family, 1);
+    for (let n = 2; n <= count; n++)
+      seats[`${family}-${n}`] = seat(family, 2, { parent: `${family}-1`, order: n });
+  }
+  const units = [
+    unit("main:0", "tok", null),
+    unit("cluster:wife", "father", "wife", 755),
+    unit("cluster:husband", "cluster:husband-1", "husband", 4),
+    unit("cluster:husband:2", "cluster:husband:2-1", "husband", 3),
+  ];
+  const family: Graph = {
+    people: Object.keys(seats).map(person),
+    links: [],
+    layout: { units, seats, unlinked: [], centre_chosen: false },
+  };
+
+  it.each(WAYS.map(({ way }) => way))("%s: nobody on top of anyone", (way) => {
+    const layout = ringLayout(family, allFamilies(family), way as Way);
+    expect(measure(family, layout).overlaps).toBe(0);
+  });
+});
+
 describe("each way at 2,000 people", () => {
   const thousands = bigFamily(2000);
   const open = allFamilies(thousands);
@@ -239,4 +365,42 @@ describe("each way at 2,000 people", () => {
       expect(measure(thousands, ringLayout(thousands, open, way as Way)).overlaps).toBe(0);
     },
   );
+});
+
+describe("a married-in family of 1,500, beside thirty others", () => {
+  // Tok's thirty children married, and each husband or wife brings a family. The last one's
+  // father had thirty children, and they fifty each: it finds no room near, and thousands of
+  // places are tried for it, each with everyone in it.
+  const seats: Record<string, Seat> = { tok: seat("main:0", 1) };
+  const units = [unit("main:0", "tok", null)];
+  const brings = (anchor: string, children: number, grandchildren: number) => {
+    const family = `cluster:${anchor}`;
+    seats[`${anchor}-father`] = seat(family, 1);
+    for (let child = 0; child < children; child++) {
+      const id = `${anchor}-${child}`;
+      seats[id] = seat(family, 2, { parent: `${anchor}-father`, order: child });
+      for (let n = 0; n < grandchildren; n++)
+        seats[`${id}-${n}`] = seat(family, 3, { parent: id, order: n });
+    }
+    units.push(unit(family, `${anchor}-father`, anchor, 1 + children * (1 + grandchildren)));
+  };
+  for (let child = 0; child < 30; child++) {
+    seats[`c${child}`] = seat("main:0", 2, { parent: "tok", order: child });
+    seats[`s${child}`] = seat("main:0", 2, { partner_of: `c${child}` });
+    if (child < 29) brings(`s${child}`, 3, 3);
+  }
+  brings("s29", 30, 50);
+  const family: Graph = {
+    people: Object.keys(seats).map(person),
+    links: [],
+    layout: { units, seats, unlinked: [], centre_chosen: false },
+  };
+
+  it("fans: opens without the window standing still", () => {
+    const started = performance.now();
+    const layout = ringLayout(family, allFamilies(family), "fans");
+    const took = performance.now() - started;
+    expect(measure(family, layout).overlaps).toBe(0);
+    expect(took).toBeLessThan(2000);
+  });
 });

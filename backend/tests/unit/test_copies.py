@@ -3,13 +3,25 @@
 import json
 import shutil
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
 from ancestree.config import REPO_ROOT
-from ancestree.domain.person import DateQualifier, PartialDate
+from ancestree.domain.graph import GraphPerson
+from ancestree.domain.person import DateQualifier, Gender, PartialDate
 from ancestree.exchange import copy_app
-from ancestree.exchange.copies import MARKER, page, read_page, seal, unseal, year_only
+from ancestree.exchange.copies import (
+    MARKER,
+    hidden_graph_person,
+    hidden_row,
+    page,
+    read_page,
+    seal,
+    unseal,
+    year_only,
+)
+from ancestree.repo.mapping import date_props, place_props
 from ancestree.storage.biography import pictures_in
 
 APP = f"<html><head><title>AncesTree</title></head><body>{MARKER}</body></html>"
@@ -47,6 +59,10 @@ def test_what_is_sealed_is_unsealed() -> None:
     assert unseal(locked, "kunci rahsia") == snapshot
     assert set(locked["locked"]) == {"salt", "iv", "iterations", "data"}
     assert "Siti" not in json.dumps(locked)
+    # Two copies locked alike with one password would give each other away.
+    again = seal(snapshot, "kunci rahsia")
+    assert all(again["locked"][part] != locked["locked"][part] for part in ("salt", "iv", "data"))
+    assert locked["locked"]["iterations"] >= 600_000
 
 
 def test_the_copys_page_is_given_what_it_opens() -> None:
@@ -65,6 +81,47 @@ def test_year_only_keeps_the_year_and_how_sure_it_is() -> None:
     between = PartialDate(year=1938, year_to=1941, qualifier=DateQualifier.BETWEEN)
     assert year_only(between) == between
     assert year_only(None) is None
+
+
+def test_a_living_persons_birth_leaves_only_its_year_behind() -> None:
+    """Nor the words it was typed in, nor any part of the place, whatever one is kept as."""
+    between = PartialDate(
+        year=1978,
+        month=5,
+        year_to=1980,
+        qualifier=DateQualifier.BETWEEN,
+        original_text="between 3 May 1978 and 1980",
+    )
+    assert year_only(between) == PartialDate(
+        year=1978, year_to=1980, qualifier=DateQualifier.BETWEEN
+    )
+    kept_as = date_props("birth", None) | place_props("birth", None)
+    row = hidden_row({"full_name": "Ali bin Rosli"} | dict.fromkeys(kept_as, "said"))
+    assert {name for name, value in row.items() if value is not None} == {
+        *("full_name", "birth_year", "birth_year_to", "birth_qualifier")
+    }
+
+
+def test_a_living_person_on_the_tree_shows_no_more_than_in_their_panel() -> None:
+    """Nor where they were born, as the filters group it, nor a birth typed that can't be read."""
+    ali = GraphPerson(
+        id=UUID("00000000-0000-4000-8000-000000000003"),
+        full_name="Ali bin Rosli",
+        nickname=None,
+        gender=Gender.MALE,
+        birth_year=1980,
+        death_year=None,
+        birth_order=None,
+        placeholder=False,
+        photo_version=None,
+        birthplace="Ipoh, Perak",
+        born_in="Perak",
+        born=PartialDate(year=1980, month=2, day=21, original_text="21/2/1980"),
+        birth_text="31/2/1980",
+    )
+    shown = hidden_graph_person(ali).model_dump_json()
+    assert not [said for said in ("Ipoh", "Perak", "21", "31/2") if said in shown]
+    assert "1980" in shown
 
 
 def test_only_the_pictures_a_story_shows_go_with_it() -> None:

@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   avatarAddress,
+  displayPhotoAddress,
   exportAddress,
   storyPictureAddress,
   templateAddress,
@@ -239,6 +240,19 @@ describe("a view-only copy", () => {
     expect(await download.text()).toBe("0 HEAD\r\n0 TRLR\r\n");
     expect((await ask("/api/exports", "POST", { format: "archive" })).status).toBe(404);
     expect((await ask("/api/exports", "POST", { format: "copy" })).status).toBe(404);
+  });
+
+  // A life story shows the whole photo, which no copy carries: its picture was broken there.
+  it("hands out the panel's photo for the whole one, which it doesn't carry", async () => {
+    const panel = `data:image/webp;base64,${base64("panel")}`;
+    family.files[`/api/persons/${HASSAN}/photo/avatar?size=512`] = panel;
+    try {
+      expect(displayPhotoAddress(HASSAN, 1)).toBe(panel);
+      const answer = await fetch(new URL(`/api/persons/${HASSAN}/photo/display?v=1`, PAGE));
+      expect(await answer.text()).toBe("panel");
+    } finally {
+      delete family.files[`/api/persons/${HASSAN}/photo/avatar?size=512`];
+    }
   });
 
   it("hands out photos and pictures as the data it carries", () => {

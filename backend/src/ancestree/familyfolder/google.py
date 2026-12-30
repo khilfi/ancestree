@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -74,7 +75,27 @@ CERTIFICATE = (
 )
 
 
-def unreachable(error: OSError, what: str) -> OfflineError:
+class NotGoogleError(OfflineError):
+    """A page came back where Google's answer should be: a Wi-Fi's sign-in page, or a workplace's
+    filter. Tried again later, as no internet is, but said as itself, for only the person can
+    get past it."""
+
+
+NOT_GOOGLE = (
+    "What answered wasn't Google: this Wi-Fi's own sign-in page, most likely. Open any web page "
+    "in your browser to see what it asks for."
+)
+
+
+def answer_read(raw: bytes) -> Any:
+    """Google's answer, which is always JSON."""
+    try:
+        return json.loads(raw)
+    except ValueError as error:
+        raise NotGoogleError(NOT_GOOGLE) from error
+
+
+def unreachable(error: Exception, what: str) -> OfflineError:
     """Why Google couldn't be reached, said: a certificate this computer couldn't check, or, for
     anything else, no internet (`what`)."""
     if isinstance(getattr(error, "reason", error), ssl.SSLCertVerificationError):
@@ -142,7 +163,11 @@ class Client:
                 "when you download the client."
             )
         if not isinstance(secret, str) or not secret.strip():
-            raise ClientFileError("That client's file has no secret in it: download it again.")
+            raise ClientFileError(
+                "That client's file has no secret in it: Google gives that only as a client is "
+                "made. In the same Google project, make another client for a Desktop app, and "
+                "choose its file."
+            )
         project = installed.get("project_id") if isinstance(installed, dict) else None
         return cls(client_id, secret.strip(), project if isinstance(project, str) else "")
 
@@ -218,7 +243,7 @@ def _post(url: str, form: dict[str, str]) -> dict[str, Any]:
     )
     try:
         with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
-            answer: dict[str, Any] = json.load(response)
+            answer: dict[str, Any] = answer_read(response.read())
             return answer
     except urllib.error.HTTPError as error:
         try:
@@ -227,13 +252,14 @@ def _post(url: str, form: dict[str, str]) -> dict[str, Any]:
             said = {}
         if said.get("error") == "invalid_grant":
             raise SignedOutError("The sign-in to Google has ended: sign in again.") from error
-        if said.get("error") in ("invalid_client", "unauthorized_client"):
+        # "deleted_client": Google deletes one itself, after six months of nobody's using it.
+        if said.get("error") in ("invalid_client", "unauthorized_client", "deleted_client"):
             raise ProjectGoneError(
                 "Google doesn't know the family's Google project's client any more."
             ) from error
         reason = said.get("error_description") or f"Google said no ({error.code})"
         raise GoogleError(reason) from error
-    except (urllib.error.URLError, TimeoutError) as error:
+    except (OSError, http.client.HTTPException) as error:
         raise unreachable(error, "Google can't be reached just now") from error
 
 
@@ -265,6 +291,13 @@ class Session:
             self.tokens.access = answer["access_token"]
             self.tokens.expires = time.time() + float(answer.get("expires_in", 3600))
             return self.tokens.access
+
+    def spent(self, access: str) -> None:
+        """Google takes this access token no more, whatever this computer's clock says of it
+        (one had while the clock was fast, say): the next call gets a new one."""
+        with self._lock:
+            if self.tokens.access == access:
+                self.tokens.access = ""
 
 
 class SignIn:

@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
+from ancestree.storage.files import moved
+
 # A name as AncesTree gives its files: no folders, nothing hidden, nothing a system refuses. A
 # .json is the family's Google project's client file, saved again.
 _NAME = re.compile(r"[\w][\w .()-]{0,150}\.(csv|zip|html|ged|png|svg|json)")
@@ -125,7 +127,7 @@ def save(folder: Path, name: str, data: bytes | Path) -> Path:
         else:
             partial.write_bytes(data)
         path = free_name(folder, name)
-        os.replace(partial, path)  # nothing took the name between: none of ours did
+        moved(partial, path)  # nothing took the name between: none of ours did
         return path
     finally:
         partial.unlink(missing_ok=True)

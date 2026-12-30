@@ -1,4 +1,4 @@
-import { type RefObject, useLayoutEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 /**
  * Where the focus goes back to as a dialog or a card closes: to what had it as it
@@ -61,6 +61,26 @@ export function useTakeFocus(own: RefObject<HTMLElement | null>): void {
       if (!now || now === document.body || element?.contains(now)) giveFocusBack(back);
     };
   }, [own, back]);
+}
+
+/**
+ * For a part of the page whose controls come and go: a focus lost to the page with one of them,
+ * as Edit gives way to its form, is caught by the part, or by the form in it, so Tab goes on
+ * from there. Looked for as `when` changes, and once more for a dialog that led there and is
+ * still closing. A focus that's anywhere is left where it is.
+ */
+export function useCatchFocus(own: RefObject<HTMLElement | null>, when: unknown): void {
+  // biome-ignore lint/correctness/useExhaustiveDependencies: looked for again as `when` changes
+  useEffect(() => {
+    const look = () => {
+      const now = document.activeElement;
+      if (now && now !== document.body) return;
+      const part = own.current?.querySelector<HTMLElement>("form[tabindex]") ?? own.current;
+      part?.focus({ preventScroll: true });
+    };
+    const looks = [0, 400].map((ms) => setTimeout(look, ms));
+    return () => looks.forEach(clearTimeout);
+  }, [own, when]);
 }
 
 /**

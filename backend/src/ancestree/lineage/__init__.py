@@ -1,1 +1,1 @@
-"""Lineage facts: birth order now; the centre person and generations arrive in M3. No I/O here."""
+"""Lineage facts: birth order, and who sits where on the rings. No I/O here."""

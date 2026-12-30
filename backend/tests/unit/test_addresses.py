@@ -5,15 +5,22 @@ people are made up; the places are real."""
 
 import csv
 import io
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from typing import Any
 from uuid import uuid7
 
 import pytest
 from pydantic import ValidationError
 
-from ancestree.domain.person import Gender, Person, Place
-from ancestree.domain.views import PersonDetail, at_parents
-from ancestree.exchange.copies import hidden_detail, hidden_family
+from ancestree.domain.person import Gender, PartialDate, Person, Place
+from ancestree.domain.views import ChildGroup, PersonDetail, Relative, at_parents
+from ancestree.exchange.copies import (
+    hidden_detail,
+    hidden_family,
+    living_people,
+    relatives_hidden,
+    towns_only,
+)
 from ancestree.exchange.family import FamilyData, Member
 from ancestree.exchange.gedcom import write_gedcom
 from ancestree.exchange.records import person_record
@@ -100,7 +107,7 @@ AINA = Person(
     gender=F,
     residence=HOME,
     birth_place=Place(
-        town="Kajang", address="Hospital Kajang", lat=2.9934, lon=101.7862, exact="spot"
+        town="Kajang", address="Hospital Kajang", lat=2.9934, lon=101.786238, exact="spot"
     ),
 )
 MADE_AT = datetime(2026, 10, 14, tzinfo=UTC)
@@ -115,7 +122,7 @@ def test_gedcom_holds_addresses_only_when_chosen() -> None:
     for kept in (
         "1 RESI\n2 PLAC Kajang, Selangor, Malaysia\n3 MAP\n4 LATI N2.993\n4 LONG E101.788\n"
         "2 ADDR No. 12, Jalan Melati 3\n3 POST 43000",
-        "1 BIRT\n2 PLAC Kajang, Malaysia\n3 MAP\n4 LATI N2.9934\n4 LONG E101.786\n"
+        "1 BIRT\n2 PLAC Kajang, Malaysia\n3 MAP\n4 LATI N2.9934\n4 LONG E101.786238\n"
         "2 ADDR Hospital Kajang",
     ):
         assert kept.replace("\n", "\r\n") in full, kept
@@ -159,6 +166,70 @@ def test_a_copy_hiding_living_people_doesnt_say_their_parents_live_apart() -> No
         None,
         None,
     )
+
+
+@pytest.mark.parametrize(
+    ("known", "may_be_living"),
+    [
+        ({}, True),  # nothing to go on
+        ({"birth_date": PartialDate(year=1917)}, True),
+        ({"birth_date": PartialDate(year=1916)}, False),  # 110 years and more
+        ({"birth_date": PartialDate(year=1900), "living": True}, True),  # as set by hand
+        ({"birth_date": PartialDate(year=1980), "living": False}, False),
+        ({"birth_date": PartialDate(year=1980), "death_date": PartialDate(year=2001)}, False),
+    ],
+)
+def test_a_copy_hiding_living_people_hides_whoever_may_be_alive(
+    known: dict[str, Any], may_be_living: bool
+) -> None:
+    ali = Person(id=uuid7(), full_name="Ali bin Hassan", **known)
+    hidden = living_people(family_with(ali), date(2026, 10, 14))
+    assert hidden == ({str(ali.id)} if may_be_living else set())
+
+
+def test_a_copy_hiding_living_people_shows_the_deads_places_to_the_town() -> None:
+    """Each of them: someone living may live where they were born, or died, still."""
+    died = PersonDetail.model_construct(  # type: ignore[call-arg]
+        birth_place=HOME, death_place=HOME, residence=HOME
+    )
+    shown = towns_only(died)
+    for place in (shown.birth_place, shown.death_place, shown.residence):
+        assert place == Place(town="Kajang", state="Selangor", district="Hulu Langat")
+
+
+def test_a_copy_hiding_living_people_hides_their_birthdays_in_their_relatives_panels() -> None:
+    def someone(name: str) -> Relative:
+        return Relative(
+            id=uuid7(),
+            full_name=name,
+            nickname=None,
+            gender=F,
+            birth_year=1980,
+            death_year=None,
+            photo_version=None,
+            placeholder=False,
+            born=PartialDate(year=1980, month=2, day=21),
+            label="",
+            link_id=None,
+        )
+
+    names = ("a parent", "a wife", "a sister", "the other parent", "a child")
+    people = [someone(name) for name in names]
+    parent, wife, sister, other, child = people
+    group = ChildGroup(other_parents=[other], order_decided=True, children=[child])
+    detail = PersonDetail.model_construct(  # type: ignore[call-arg]
+        parents=[parent], spouses=[wife], siblings=[sister], child_groups=[group]
+    )
+
+    def birthdays(living: set[str]) -> list[PartialDate | None]:
+        shown = relatives_hidden(detail, living)
+        [children] = shown.child_groups
+        lists = (shown.parents, shown.spouses, shown.siblings)
+        groups = (children.other_parents, children.children)
+        return [each.born for people in (*lists, *groups) for each in people]
+
+    assert birthdays({str(each.id) for each in people}) == [PartialDate(year=1980)] * 5
+    assert birthdays(set()) == [each.born for each in people]  # those who have died keep theirs
 
 
 def test_a_relatives_computer_sends_every_part_and_the_keeper_reads_it() -> None:

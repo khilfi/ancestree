@@ -237,6 +237,7 @@ export function FilterMenu({
         <Button
           variant="outline"
           size="sm"
+          data-filter
           className={cn(active && "border-highlight-border bg-highlight-soft")}
         >
           <FilterIcon />
@@ -246,7 +247,8 @@ export function FilterMenu({
       <PopoverContent
         align="start"
         aria-label="Filter"
-        className="max-h-[70vh] w-[26rem] gap-4 overflow-y-auto p-4"
+        collisionPadding={8}
+        className="max-h-[70vh] w-[26rem] max-w-[calc(100vw-1.5rem)] gap-4 overflow-y-auto p-4"
       >
         <div className="flex items-center justify-between">
           <h2 className="font-semibold">Filter</h2>
@@ -482,6 +484,17 @@ export function FilterMenu({
   );
 }
 
+/** Where the focus goes as a filter's ✕, or **Clear all**, goes with it: the next filter's, or
+ *  the one before, else **Filter** itself. */
+function leaveChip(pressed: HTMLButtonElement): void {
+  const row = [...(pressed.closest("[data-chips]")?.querySelectorAll("button") ?? [])];
+  const left = row.filter((each) => each.matches("[data-chip]") && each !== pressed);
+  const next = pressed.matches("[data-chip]")
+    ? (left.find((each) => row.indexOf(each) > row.indexOf(pressed)) ?? left.at(-1))
+    : null;
+  (next ?? document.querySelector<HTMLElement>("[data-filter]"))?.focus({ preventScroll: true });
+}
+
 /** The active filters as chips under the toolbar: ✕ takes one away. */
 export function FilterChips({
   graph,
@@ -498,7 +511,7 @@ export function FilterChips({
   const found = chips(filter, (id) => names.get(id) ?? "someone");
   if (!found.length) return null;
   return (
-    <div className="flex flex-wrap items-center gap-1.5">
+    <div data-chips className="flex flex-wrap items-center gap-1.5">
       {found.map((chip) => (
         <span
           key={chip.key}
@@ -507,9 +520,13 @@ export function FilterChips({
           {chip.label}
           <button
             type="button"
+            data-chip
             aria-label={`Remove: ${chip.label}`}
             className="rounded-full p-0.5 hover:bg-highlight-tint"
-            onClick={() => onChange(chip.without(filter))}
+            onClick={(event) => {
+              leaveChip(event.currentTarget);
+              onChange(chip.without(filter));
+            }}
           >
             <XIcon className="size-3" />
           </button>
@@ -519,7 +536,10 @@ export function FilterChips({
         <button
           type="button"
           className="text-xs text-link underline-offset-2 hover:underline"
-          onClick={() => onChange({ ...NO_FILTER, others: filter.others })}
+          onClick={(event) => {
+            leaveChip(event.currentTarget);
+            onChange({ ...NO_FILTER, others: filter.others });
+          }}
         >
           Clear all
         </button>

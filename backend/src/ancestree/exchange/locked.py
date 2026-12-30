@@ -34,6 +34,8 @@ from typing import BinaryIO
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from ancestree.storage.files import written_whole
+
 MAGIC = b"AncesTree locked backup 1\n"
 SUFFIX = ".locked"
 ROUNDS = 600_000
@@ -121,15 +123,10 @@ def lock(source: Path, target: Path, key: Key) -> Path:
         separators=(",", ":"),
     ).encode()
     cipher = AESGCM(key.key)
-    partial = target.with_name(target.name + ".partial")
-    try:
-        with source.open("rb") as plain, partial.open("wb") as out:
-            out.write(MAGIC + header + b"\n")
-            for number, (piece, last) in enumerate(_pieces(plain, PIECE)):
-                out.write(cipher.encrypt(_nonce(nonce, number), piece, _aad(header, number, last)))
-        partial.replace(target)
-    finally:
-        partial.unlink(missing_ok=True)
+    with written_whole(target) as partial, source.open("rb") as plain, partial.open("wb") as out:
+        out.write(MAGIC + header + b"\n")
+        for number, (piece, last) in enumerate(_pieces(plain, PIECE)):
+            out.write(cipher.encrypt(_nonce(nonce, number), piece, _aad(header, number, last)))
     return target
 
 
@@ -143,7 +140,7 @@ def _header(locked: BinaryIO) -> tuple[bytes, dict[str, object]]:
         found = json.loads(header)
         rounds, piece = int(found["rounds"]), int(found["piece"])
         _unb64(found["salt"]), _unb64(found["nonce"])
-    except (ValueError, KeyError, TypeError) as error:
+    except (ValueError, KeyError, TypeError, OverflowError) as error:
         raise LockedError(
             "That locked backup is damaged: its first lines can't be read."
         ) from error
@@ -162,26 +159,17 @@ def key_for(locked_path: Path, password: str) -> Key:
 def unlock(source: Path, target: Path, key: Key) -> Path:
     """A locked backup opened, written whole to `target`; nothing is written unless every
     piece checks out."""
-    partial = target.with_name(target.name + ".partial")
-    try:
-        with source.open("rb") as locked, partial.open("wb") as out:
-            header, found = _header(locked)
-            if not hmac.compare_digest(str(found.get("check", "")), _check(key.key)):
+    with written_whole(target) as partial, source.open("rb") as locked, partial.open("wb") as out:
+        header, found = _header(locked)
+        if not hmac.compare_digest(str(found.get("check", "")), _check(key.key)):
+            raise LockedError("That password doesn't open this backup. Check it, and try again.")
+        cipher = AESGCM(key.key)
+        nonce, size = _unb64(str(found["nonce"])), int(str(found["piece"])) + TAG
+        for number, (piece, last) in enumerate(_pieces(locked, size)):
+            try:
+                out.write(cipher.decrypt(_nonce(nonce, number), piece, _aad(header, number, last)))
+            except InvalidTag as error:
                 raise LockedError(
-                    "That password doesn't open this backup. Check it, and try again."
-                )
-            cipher = AESGCM(key.key)
-            nonce, size = _unb64(str(found["nonce"])), int(str(found["piece"])) + TAG
-            for number, (piece, last) in enumerate(_pieces(locked, size)):
-                try:
-                    out.write(
-                        cipher.decrypt(_nonce(nonce, number), piece, _aad(header, number, last))
-                    )
-                except InvalidTag as error:
-                    raise LockedError(
-                        "That locked backup is damaged: part of it doesn't check out."
-                    ) from error
-        partial.replace(target)
-    finally:
-        partial.unlink(missing_ok=True)
+                    "That locked backup is damaged: part of it doesn't check out."
+                ) from error
     return target

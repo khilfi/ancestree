@@ -16,9 +16,15 @@ const place = z.object({
   exact: z.enum(["spot", "street", "postcode", "town", "hand"]).nullable(),
 });
 
+/** Someone's name: needed, and with something in it to see, as the backend has it too. */
+export const nameField = z
+  .string()
+  .trim()
+  .regex(/[^\p{Cc}\p{Cf}\s]/u, "A name is needed.");
+
 /** The form mirrors the backend's PersonInput; the backend has the final say (dates, blanks). */
 export const personSchema = z.object({
-  full_name: z.string().trim().min(1, "A name is needed."),
+  full_name: nameField,
   nickname: z.string(),
   title: z.string(),
   name_jawi: z.string(),
@@ -36,7 +42,7 @@ export const personSchema = z.object({
   occupation: z.string(),
   notes: z
     .string()
-    .max(5000, "Keep notes under 5,000 characters; the biography is for longer text."),
+    .max(5000, "Keep notes under 5,000 characters; the life story is for longer text."),
 });
 
 export type PersonFormValues = z.infer<typeof personSchema>;
@@ -73,6 +79,26 @@ export function formValues(person?: PersonDetail): PersonFormValues {
     occupation: person?.occupation ?? "",
     notes: person?.notes ?? "",
   };
+}
+
+function same(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || !a || !b) return false;
+  const [one, other] = [a as Record<string, unknown>, b as Record<string, unknown>];
+  return Object.keys({ ...one, ...other }).every((key) => same(one[key], other[key]));
+}
+
+/** What the form changed since it opened, over the person as they are now; the rest as it is
+ *  now. A date or a place is taken whole. */
+export function changedOver(
+  values: PersonFormValues,
+  opened: PersonFormValues,
+  now: PersonFormValues,
+): PersonFormValues {
+  const changed = Object.entries(values).filter(
+    ([field, value]) => !same(value, opened[field as keyof PersonFormValues]),
+  );
+  return { ...now, ...Object.fromEntries(changed) };
 }
 
 /** Blank fields go as "" and places as typed: the backend turns both into "unknown". Dates go

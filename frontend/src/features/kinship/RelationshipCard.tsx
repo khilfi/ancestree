@@ -5,7 +5,7 @@ import {
   LanguagesIcon,
   XIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link } from "react-router";
 import { useKinshipLanguage } from "@/api/queries";
 import type {
@@ -19,6 +19,7 @@ import type {
 import { PersonAvatar } from "@/components/PersonAvatar";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useCatchFocus } from "@/lib/focus";
 import { cn } from "@/lib/utils";
 import { LANGUAGE_NAMES, LanguageSwitch } from "./LanguageSwitch";
 import { ladderRows } from "./ladder";
@@ -48,14 +49,24 @@ export function RelationshipCard({
   const lit = answer?.relations[shown] ?? main;
   const language = useKinshipLanguage();
   const [explaining, setExplaining] = useState(false);
+  // It takes the place of the panel, or of the bar, where the second person was chosen, and the
+  // focus went with it.
+  const own = useRef<HTMLElement>(null);
+  useCatchFocus(own, answer);
 
   return (
-    <aside aria-label="Relationship" className="flex h-full flex-col bg-card">
+    <aside
+      ref={own}
+      tabIndex={-1}
+      aria-label="Relationship"
+      className="flex h-full flex-col bg-card outline-none"
+    >
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
         <h2 className="text-base font-semibold">How are they related?</h2>
         <div className="flex items-center gap-1">
           <LanguageSwitch className="mr-1" />
-          <Button variant="ghost" size="sm" onClick={onSwap} disabled={!answer}>
+          {/* On while the other way round is on its way: switched off, it would lose the focus. */}
+          <Button variant="ghost" size="sm" onClick={onSwap} disabled={!answer && error !== null}>
             <ArrowLeftRightIcon />
             Swap
           </Button>

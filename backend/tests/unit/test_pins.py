@@ -6,11 +6,13 @@ in the gazetteer's own lines, after real ones; the people are made up."""
 
 import json
 import threading
+import urllib.request
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, ClassVar
 
 import pytest
+import truststore
 
 from ancestree.domain.person import Place
 from ancestree.maps import photon
@@ -277,3 +279,25 @@ def test_photon_is_trusted_no_further_than_places(stand_in: tuple[str, type[_Pho
     assert {(f.lat, f.lon) for f in found} == {(3.0006, 101.7869)}
     # What it's asked for is compared in small letters, as the page compares it.
     assert photon.query("Jalan Straße 1, MALAYSIA", "Malaysia") == "Jalan Straße 1, MALAYSIA"
+
+
+def test_photons_certificate_is_checked_as_the_computer_checks_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The engine hands the checking of certificates to the computer as it starts, once
+    the app has been read. The address lookup kept the way from before it, so it said "no
+    internet" where everything else was reached: behind an antivirus that reads https, say."""
+    contexts: list[object] = []
+
+    def refuse(self: Any, request: object) -> None:
+        contexts.append(self._context)
+        raise OSError("nothing is reached")
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", refuse)
+    truststore.inject_into_ssl()
+    try:
+        with pytest.raises(photon.PhotonError, match="couldn't be reached"):
+            photon.look_up("https://photon.invalid/api/", "Kajang", "Malaysia")
+    finally:
+        truststore.extract_from_ssl()
+    assert [type(context) for context in contexts] == [truststore.SSLContext]

@@ -7,7 +7,9 @@ computer's own bin, and nothing reads the families of the AncesTree installed on
 from __future__ import annotations
 
 import configparser
+import ctypes
 import json
+import os
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
@@ -126,6 +128,24 @@ def test_a_name_of_every_kind_is_in_the_note_as_it_is(tmp_path: Path) -> None:
     assert note["family2"]["name"] == "Famille modèle"
 
 
+def test_the_note_is_on_the_disk_before_it_takes_its_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A power cut just after never leaves an empty one: the uninstaller would find no family
+    in it whose backups to keep."""
+    families = Families.load(tmp_path, "Keluarga Contoh")
+    synced: list[int] = []
+    fsync = os.fsync
+
+    def noted(file: int) -> None:
+        synced.append(file)
+        fsync(file)
+
+    monkeypatch.setattr(os, "fsync", noted)
+    write_note(families)
+    assert synced
+
+
 def test_the_note_follows_the_families_list(tmp_path: Path) -> None:
     """Each time families.json is saved, the engine writes the note again."""
     families = Families.load(tmp_path, "Keluarga Contoh")
@@ -231,6 +251,25 @@ def test_every_familys_backups_are_saved_to_a_folder_each(tmp_path: Path) -> Non
     assert copy.read_bytes() == b"not that backup"
     assert (copy.parent / "ancestree-backup-2026-11-01T09-00-00-automatic (2).zip").is_file()
     assert not list((stick / KEPT).rglob("*.partial"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="held as only Windows can hold a folder")
+def test_backups_that_cant_be_listed_are_never_said_to_be_saved(tmp_path: Path) -> None:
+    """The backups' folder another program's to itself: AncesTree said that all of them were
+    saved, none, just before it was removed."""
+    families, first, _second = two_families(tmp_path / "AncesTree")
+    folder = with_backups(families, first, "ancestree-backup-2026-10-01T09-00-00.zip")
+    usb = tmp_path / "usb"
+    usb.mkdir()
+    windows = ctypes.WinDLL("kernel32")
+    windows.CreateFileW.restype = ctypes.c_void_p
+    alone = windows.CreateFileW(str(folder), 0x80000000, 0, None, 3, 0x02000000, None)
+    try:
+        with pytest.raises(PermissionError):
+            save_backups(families, usb)
+    finally:
+        windows.CloseHandle(ctypes.c_void_p(alone))
+    assert save_backups(families, usb).backups == 1
 
 
 def test_backups_are_never_saved_into_ancestrees_own_folder_or_nowhere(tmp_path: Path) -> None:

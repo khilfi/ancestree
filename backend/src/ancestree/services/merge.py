@@ -23,7 +23,7 @@ from ancestree.domain.person import Gender, death_places
 from ancestree.domain.relationship import BIOLOGICAL, SpouseStatus
 from ancestree.domain.views import PersonSaved
 from ancestree.exchange.spreadsheet import shown
-from ancestree.media.photos import Crop
+from ancestree.media.photos import Crop, PhotoError, process_photo
 from ancestree.repo import history as history_repo
 from ancestree.repo import kinds as kinds_repo
 from ancestree.repo import links as links_repo
@@ -310,6 +310,15 @@ async def merge_people(
         raise NotFoundError("They're no longer both in the tree.")
     photo, story = await asyncio.to_thread(_files_say, ctx, kept, merging)
     theirs = await asyncio.to_thread(_theirs, ctx, merging, photo, story)
+    if theirs.photo is not None:
+        try:
+            await asyncio.to_thread(process_photo, *theirs.photo)
+        except PhotoError as error:  # before anything changes, not once they're one
+            raise RuleError(
+                "their_photo",
+                f"{merging['full_name']}'s photo can't be read, so it can't be copied. Take it "
+                "off them first, then make them one.",
+            ) from error
     ends = {str(link["source"]) for link in before} | {str(link["target"]) for link in before}
     links = [str(link["props"]["id"]) for link in before]
     async with history.change(ctx, {keep, other, *ends}, links, files_of=[keep]) as change:

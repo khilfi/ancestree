@@ -3,7 +3,7 @@ import type { Graph, GraphPerson } from "@/api/types";
 import graphFile from "@/features/timeline/example-graph.json";
 import { ringsArrangement } from "./layouts";
 import type { PersonFlowNode } from "./PersonNode";
-import { drawTree, type Measure, type TreeSnapshot, wrapName } from "./picture";
+import { drawTree, type Measure, type TreeSnapshot, tooSmallAsPng, wrapName } from "./picture";
 import { allFamilies, WAYS } from "./placing";
 import { ringText } from "./rings";
 import { type TreeEdge, toFlow } from "./toFlow";
@@ -101,6 +101,27 @@ describe("names under a photo", () => {
     expect(lines).toHaveLength(2);
     expect(lines[1]?.endsWith("…")).toBe(true);
     expect(measure(lines[1] ?? "", "")).toBeLessThanOrEqual(128);
+  });
+
+  it("break a word longer than their place, which would run over the next person", () => {
+    const lines = wrapName("Sitinurhalizahfatimahazzahra Ali", 128, measure);
+    expect(lines).toEqual(["Sitinurhalizahfatim", "ahazzahra Ali"]);
+  });
+});
+
+it("leaves out of a name the marks that no picture can hold", () => {
+  const { svg } = drawTree(
+    { ...snapshot, nodes: [node(person("p", "Pasted\u0002 bin\ufffe Contoh"), 0, 0)], edges: [] },
+    { photos: new Map(), fontFace: "", measure },
+  );
+  expect(svg).toContain("Pasted bin Contoh");
+});
+
+describe("a PNG of the picture", () => {
+  it("is too small to read when the tree is far bigger than a PNG can be", () => {
+    expect(tooSmallAsPng({ width: 12_000, height: 900 })).toBe(false);
+    expect(tooSmallAsPng({ width: 51_000, height: 900 })).toBe(true);
+    expect(tooSmallAsPng({ width: 900, height: 17_000 })).toBe(true);
   });
 });
 

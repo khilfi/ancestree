@@ -10,6 +10,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopFamilies } from "@/api/desktop";
+import { useDiscardGuard } from "@/features/person/useDiscardGuard";
 import { FamiliesSection } from "@/features/settings/FamiliesSection";
 import { until } from "@/viewer/looking";
 import { AddFamilyDialog, ExampleBar, FamilyMenu, familyPlace } from "./FamilyMenu";
@@ -136,6 +137,39 @@ describe("Several families on one computer", () => {
     expect(asked).toContain("POST /api/desktop/families/removed/cccccccccccccccc/put-back");
   });
 
+  it("asks before opening another while a form on the page isn't saved", async () => {
+    function Typed() {
+      const { question } = useDiscardGuard(
+        () => true,
+        () => {},
+      );
+      return <>{question}</>;
+    }
+    answer(TWO);
+    await show(
+      <>
+        <FamilyMenu />
+        <Typed />
+      </>,
+      "Keluarga Contoh",
+    );
+    const menu = document.querySelector<HTMLElement>("[data-family-menu]");
+    act(() => {
+      menu?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await until("Keluarga Ibu");
+    const other = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((item) =>
+      item.textContent?.includes("Keluarga Ibu"),
+    );
+    act(() => other?.click());
+    await until("Discard your changes?");
+    await settle();
+    expect(asked).not.toContain("POST /api/desktop/families/bbbbbbbbbbbbbbbb/open");
+    act(() => button("Discard").click());
+    await until("Opening Keluarga Ibu…");
+    expect(asked).toContain("POST /api/desktop/families/bbbbbbbbbbbbbbbb/open");
+  });
+
   it("removes a family to the Trash, once sure", async () => {
     answer(TWO);
     await show(<FamiliesSection />, "Keluarga Ibu");
@@ -147,6 +181,25 @@ describe("Several families on one computer", () => {
     expect(asked).toContain("DELETE /api/desktop/families/bbbbbbbbbbbbbbbb");
   });
 
+  it("says all it takes to keep a family again before the one this computer keeps goes", async () => {
+    const [open, other] = TWO.families;
+    if (!open || !other) throw new Error("no families");
+    answer({
+      ...TWO,
+      families: [
+        { ...open, role: "" },
+        { ...other, role: "keeper" },
+      ],
+    });
+    await show(<FamiliesSection />, "Keluarga Ibu");
+    act(() => button("Remove…").click());
+    await until("Remove Keluarga Ibu from this computer?");
+    // The recovery code alone doesn't do it, as the recovery sheet says too.
+    expect(document.body.textContent).toContain(
+      "you need your recovery code, the client's file of its Google project, and the Google account",
+    );
+  });
+
   it("adds the example family as a family of its own, and opens it", async () => {
     answer(TWO);
     await show(<AddFamilyDialog open onClose={() => {}} />, "the example family");
@@ -155,6 +208,17 @@ describe("Several families on one computer", () => {
     expect(asked).toContain("POST /api/desktop/families/example");
     expect(asked).toContain(`POST /api/desktop/families/${EXAMPLE.id}/open`);
     expect(familyPlace(EXAMPLE)).toBe("The example family: made up, to look around in");
+  });
+
+  it("never says in step of a family this computer was removed from, or waits to be let in to", () => {
+    const [kept] = TWO.families as [DesktopFamilies["families"][number]];
+    expect(familyPlace(kept)).toContain("in step just now");
+    expect(familyPlace({ ...kept, role: "removed" })).toBe(
+      "Removed from its family folder: nothing new arrives",
+    );
+    expect(familyPlace({ ...kept, role: "waiting" })).toBe(
+      "Waiting to be let in to its family folder",
+    );
   });
 
   it("offers to open the example family when it's here already", async () => {

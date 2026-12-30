@@ -36,7 +36,7 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-function show(answer: KinshipAnswer): HTMLElement {
+function show(answer: KinshipAnswer | undefined): HTMLElement {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
   client.setQueryData(keys.kinshipSettings, { language: "en", titles: [], youngest: "su" });
   const noop = () => {};
@@ -95,5 +95,18 @@ describe("the relationship card", () => {
     );
     expect(text).toContain("Tok Ismail is Irfan's paternal great-grandfather");
     expect(text).toContain("Tok Ismail is Irfan's maternal great-grandfather");
+  });
+
+  it("takes the focus, lost with what asked for it, and Swap keeps it as it's pressed", async () => {
+    const card = show(answerFor("Acan", "Rokiah"));
+    await act(() => new Promise((done) => setTimeout(done, 20)));
+    expect(document.activeElement).toBe(card.querySelector("aside"));
+    act(() => root?.unmount());
+
+    // The other way round, on its way.
+    const swap = [...show(undefined).querySelectorAll("button")].find(
+      (each) => each.textContent === "Swap",
+    );
+    expect(swap?.disabled).toBe(false);
   });
 });

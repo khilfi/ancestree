@@ -20,7 +20,9 @@ import csv
 import gzip
 import io
 import json
-from collections.abc import Collection, Mapping
+import logging
+from collections.abc import AsyncIterator, Collection, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -39,6 +41,7 @@ from ancestree.domain.imports import (
     ImportSecondLook,
     ImportTakenBack,
 )
+from ancestree.domain.plain import plainly
 from ancestree.domain.relationship import BIOLOGICAL, SpouseStatus
 from ancestree.exchange.returned import Returned, webp_bytes
 from ancestree.exchange.spreadsheet import ENCODING, guard
@@ -82,6 +85,8 @@ from ancestree.services.snapshots import refresh_snapshots
 from ancestree.storage import biography as stories_storage
 from ancestree.storage import files
 from ancestree.storage import imports as storage
+
+log = logging.getLogger("uvicorn.error")
 
 # People brought in from a relative's computer carry "folder:<the import's id>" as their
 # source; from a copy to edit, as it was, "copy:<the import's id>".
@@ -149,6 +154,7 @@ class Sent:
     sent_at: datetime
     packed: bytes  # what it sent, gzipped JSON: kept with the import
     words_only: bool = False  # a viewer's: only its words about people are taken
+    fingerprint: str = ""  # which sending this is, by all it says: a number can be written again
 
 
 async def _compare_sent(ctx: Context, sent: Sent, answers: Mapping[str, str]) -> _Compared:
@@ -250,6 +256,9 @@ async def _set(tx: Tx, operation: SetDetail, change: ImportChange, done: _Done) 
         done.refuse(change, "They're no longer in the tree.")
         return
     before = {key: now.get(key) for key in operation.props}
+    if any(before.get(key) != value for key, value in operation.was.items()):
+        done.refuse(change, "It has been changed in the app since, so it's kept.")
+        return
     await people_repo.update_person(tx, operation.person, operation.props)
     done.changed.append(
         {
@@ -265,6 +274,10 @@ async def _relink(tx: Tx, operation: Relink, change: ImportChange, done: _Done) 
     link = await links_repo.fetch_link(tx, operation.link)
     if link is None:
         done.refuse(change, "That link is no longer in the tree.")
+        return
+    now = (link["props"].get("kind"), link["props"].get("status"))
+    if operation.was is not None and now != operation.was:
+        done.refuse(change, "It has been changed in the app since, so it's kept.")
         return
     record = {
         "link": operation.link,
@@ -558,6 +571,7 @@ async def preview_sent(ctx: Context, sent: Sent, answers: Mapping[str, str]) -> 
         changes=changes,
         left_out=[*plan.left_out, *done.refused],
         second_look=[*plan.second_look, *done.notices],
+        sending=sent.fingerprint,
     )
 
 
@@ -606,6 +620,14 @@ def _write_words(ctx: Context, operation: Words) -> dict[str, Any] | str:
     return {"person": operation.person, "before": now, "after": text or None}
 
 
+def _not_saved(error: OSError) -> str:
+    """Why a story or photo couldn't be written here, its file in use or the disk full. The rest
+    is in the tree already, so it's left out, as what the rules refuse is: a failure would lose
+    the record of it all, which Take back goes by."""
+    log.warning("Something they sent couldn't be saved: %r", error)
+    return f"It couldn't be saved: {plainly(error)}."
+
+
 async def _stories(ctx: Context, plan: ReturnedPlan, done: _Done, returned: Returned) -> None:
     """Stories, and what people say about them, after the people they're about."""
     by_id = {change.id: change for change in plan.changes}
@@ -615,15 +637,44 @@ async def _stories(ctx: Context, plan: ReturnedPlan, done: _Done, returned: Retu
         if any(need in done.refused_ids for need in by_id[change_id].needs):
             done.refuse(by_id[change_id], "They couldn't come in, so neither can their story.")
             continue
-        async with folder_lock(operation.person):
-            if isinstance(operation, Words):
-                result = await asyncio.to_thread(_write_words, ctx, operation)
-            else:
-                result = await asyncio.to_thread(_write_story, ctx, operation, returned)
+        try:
+            async with folder_lock(operation.person):
+                if isinstance(operation, Words):
+                    result = await asyncio.to_thread(_write_words, ctx, operation)
+                else:
+                    result = await asyncio.to_thread(_write_story, ctx, operation, returned)
+        except OSError as error:
+            result = _not_saved(error)
         if isinstance(result, str):
             done.refuse(by_id[change_id], result)
         else:
             done.stories.append(result)
+
+
+async def _photo(ctx: Context, operation: Photo) -> dict[str, Any] | str:
+    """Their photo as they sent it, or taken off: what was done, or why not."""
+    pid = operation.person
+    props = await read(ctx, partial(people_repo.fetch_person, person_id=pid))
+    if props is None:
+        return "They're no longer in the tree."
+    now = props.get("photo_version") if props.get("has_photo") else None
+    if now != operation.version:
+        return "Their photo has been changed in the app since, so it's kept."
+    if operation.display is None:
+        stamp = await asyncio.to_thread(files.remove_photo, ctx.data_dir, pid)
+        has_photo = False
+    else:
+        data = webp_bytes(operation.display)
+        try:
+            if data is None:
+                raise PhotoError("not a picture")
+            processed = await asyncio.to_thread(process_photo, data, operation.crop)
+        except PhotoError:
+            return "The photo they sent can't be read, so it's left out."
+        stamp = await asyncio.to_thread(files.store_photo, ctx.data_dir, pid, data, processed)
+        has_photo = True
+    version = await write(ctx, partial(people_repo.set_photo, person_id=pid, has_photo=has_photo))
+    return {"person": pid, "had": now is not None, "stamp": stamp, "version": version}
 
 
 async def _photos(ctx: Context, plan: ReturnedPlan, done: _Done) -> None:
@@ -635,36 +686,15 @@ async def _photos(ctx: Context, plan: ReturnedPlan, done: _Done) -> None:
         if any(need in done.refused_ids for need in change.needs):
             done.refuse(change, "They couldn't come in, so neither can their photo.")
             continue
-        props = await read(ctx, partial(people_repo.fetch_person, person_id=operation.person))
-        if props is None:
-            done.refuse(change, "They're no longer in the tree.")
-            continue
-        now = props.get("photo_version") if props.get("has_photo") else None
-        if now != operation.version:
-            done.refuse(change, "Their photo has been changed in the app since, so it's kept.")
-            continue
-        if operation.display is None:
-            stamp = await asyncio.to_thread(files.remove_photo, ctx.data_dir, operation.person)
-            has_photo = False
+        try:
+            async with folder_lock(operation.person):
+                result = await _photo(ctx, operation)
+        except OSError as error:
+            result = _not_saved(error)
+        if isinstance(result, str):
+            done.refuse(change, result)
         else:
-            data = webp_bytes(operation.display)
-            try:
-                if data is None:
-                    raise PhotoError("not a picture")
-                processed = await asyncio.to_thread(process_photo, data, operation.crop)
-            except PhotoError:
-                done.refuse(change, "The photo they sent can't be read, so it's left out.")
-                continue
-            stamp = await asyncio.to_thread(
-                files.store_photo, ctx.data_dir, operation.person, data, processed
-            )
-            has_photo = True
-        version = await write(
-            ctx, partial(people_repo.set_photo, person_id=operation.person, has_photo=has_photo)
-        )
-        done.photos.append(
-            {"person": operation.person, "had": now is not None, "stamp": stamp, "version": version}
-        )
+            done.photos.append(result)
 
 
 # --- The import --------------------------------------------------------------------------------
@@ -801,7 +831,7 @@ async def _bring_in(
         raise
     await _stories(ctx, plan, done, returned)
     await _photos(ctx, plan, done)
-    await refresh_snapshots(ctx, done.touched())
+    await refresh_snapshots(ctx, done.touched() | people)  # and both ends of each link it made
     return _Brought(plan, done, backup.name, import_id, folder, now, tag)
 
 
@@ -814,11 +844,23 @@ class SentDone:
     left_out: list[str]
 
 
+def _in_words(change: ImportChange) -> str:
+    """A change that wasn't taken, for who made it: someone they took out, who comes back, is
+    said to be taken out. Never what they had written, which someone new's line in the review
+    says all of: the answer goes in the family's own folder, which every relative's computer
+    copies and can open."""
+    if change.kind == "remove_person":
+        return f"{change.name}: taken out"
+    if change.kind == "add_person":
+        return f"{change.name}: someone new"
+    return f"{change.name}: {change.column or change.detail or change.kind.replace('_', ' ')}"
+
+
 def _not_taken(brought: _Brought) -> list[str]:
-    """What wasn't taken, as the review named it: unticked, refused by the rules, or left out."""
+    """What wasn't taken: unticked, refused by the rules, or left out."""
     plan, done = brought.plan, brought.done
     words = [
-        f"{change.name}: {change.column or change.detail or change.kind.replace('_', ' ')}"
+        _in_words(change)
         for change in plan.changes
         if change.id not in done.carried and change.id not in done.refused_ids
     ]
@@ -879,10 +921,7 @@ async def run_sent(
 
 def everything_left(plan: ReturnedPlan) -> list[str]:
     """Everything a computer sent, in words: what isn't taken when it's turned down."""
-    words = [
-        f"{change.name}: {change.column or change.detail or change.kind.replace('_', ' ')}"
-        for change in plan.changes
-    ]
+    words = [_in_words(change) for change in plan.changes]
     return words + [f"{item.column}: {item.written}. {item.why}" for item in plan.left_out]
 
 
@@ -896,14 +935,18 @@ async def plan_sent(ctx: Context, sent: Sent) -> ReturnedPlan:
 
 
 async def _relink_back(ctx: Context, relinked: list[Mapping[str, Any]]) -> tuple[int, int]:
-    """Links it changed, as they were, while they're as it left them: (put back, kept)."""
+    """Links it changed, as they were, while they're as it left them: (put back, kept). One put
+    back already, by Undo, is neither."""
     put_back = kept = 0
     for item in relinked:
 
-        async def work(tx: Tx, item: Mapping[str, Any] = item) -> bool:
+        async def work(tx: Tx, item: Mapping[str, Any] = item) -> bool | None:
             link = await links_repo.fetch_link(tx, str(item["link"]))
             if link is None:
                 return False
+            was_so = (link["source"], link["target"]) == (item["source"], item["target"])
+            if was_so and all(link["props"].get(k) == v for k, v in item["before"].items()):
+                return None
             if link["type"] == "SPOUSE_OF":
                 if link["props"].get("status") != item["after"].get("status"):
                     return False
@@ -940,10 +983,9 @@ async def _relink_back(ctx: Context, relinked: list[Mapping[str, Any]]) -> tuple
                 return False
             return True
 
-        if await write(ctx, work):
-            put_back += 1
-        else:
-            kept += 1
+        done = await write(ctx, work)
+        put_back += done is True
+        kept += done is False
     return put_back, kept
 
 
@@ -964,6 +1006,7 @@ async def _link_back(ctx: Context, link: Mapping[str, Any]) -> bool:
                     link["source"],
                     link["target"],
                     str(link["props"].get("status") or SpouseStatus.MARRIED.value),
+                    link["props"].get("order"),
                 )
             else:
                 kinds = await kinds_repo.fetch_kinds(tx)
@@ -996,7 +1039,8 @@ async def _unknown_back(ctx: Context, props: Mapping[str, Any]) -> None:
 
 
 async def _put_back_details(ctx: Context, changed: list[Mapping[str, Any]]) -> tuple[int, int]:
-    """Details it changed, as they were, unless changed again since: (put back, kept)."""
+    """Details it changed, as they were, unless changed again since: (put back, kept). One put
+    back already, by Undo, is neither."""
     if not changed:
         return 0, 0
 
@@ -1011,7 +1055,7 @@ async def _put_back_details(ctx: Context, changed: list[Mapping[str, Any]]) -> t
             if all(current.get(key) == value for key, value in item["after"].items()):
                 await people_repo.update_person(tx, str(item["person"]), dict(item["before"]))
                 put_back += 1
-            else:
+            elif any(current.get(key) != value for key, value in item["before"].items()):
                 kept += 1
         return put_back, kept
 
@@ -1049,6 +1093,32 @@ async def _photo_back(ctx: Context, item: Mapping[str, Any]) -> bool:
     return True
 
 
+@dataclass
+class TakingBack:
+    """Taking an import back, on its way: whether any of it is done yet."""
+
+    begun: bool = False
+
+
+@asynccontextmanager
+async def taking_back(history: History) -> AsyncIterator[TakingBack]:
+    """One take-back, no other change among it. Stopped on its way, by a full disk or a file
+    open elsewhere, it says that part of it is done: asked again, it does the rest."""
+    going = TakingBack()
+    async with history.lock:
+        try:
+            yield going
+        except (OSError, RuleError) as error:
+            if not going.begun:
+                raise  # nothing was changed, as it says
+            history.clear()  # steps before it may name what changed
+            raise RuleError(
+                "partly_taken_back",
+                "Only part of it was taken back: a file is open in another program, or the disk "
+                "is full. Put that right, then take it back again: it does the rest.",
+            ) from error
+
+
 async def take_back_changes(
     ctx: Context, history: History, record: Mapping[str, Any]
 ) -> ImportTakenBack:
@@ -1058,20 +1128,34 @@ async def take_back_changes(
     and birth orders it changed, the stories and photos, all go back as they were, unless
     changed again since; and whoever it removed comes back from the Trash."""
     people = [str(pid) for pid in record["people"]]
-    async with history.lock:
+    async with taking_back(history) as going:
         present = await read(ctx, lambda tx: imports_repo.people_present(tx, people))
         for pid in people:
             if pid in present:
                 await people_service.delete_person(ctx, UUID(pid))
+                going.begun = True
+        going.begun = True
 
-        async def unlink(tx: Tx) -> None:
+        async def unlink(tx: Tx) -> dict[str, history_repo.Link]:
             links = await history_repo.links_by_id(tx, [str(lid) for lid in record["link_ids"]])
             await history_repo.delete_links(tx, list(links))
             for pid in record.get("placeholders", []):
                 if not await people_repo.fetch_links_of(tx, str(pid)):
                     await people_repo.delete_person(tx, str(pid))
+            return links
 
-        await write(ctx, unlink)
+        # Everyone whose links change, to write their person.json again.
+        ends = {
+            str(link[end])
+            for link in (
+                *(await write(ctx, unlink)).values(),
+                *(link for filled in record.get("filled", []) for link in filled["links"]),
+                *record.get("unlinked", []),
+                *record.get("relinked", []),
+            )
+            for end in ("source", "target")
+        }
+        ends |= {str(filled["parent"]) for filled in record.get("filled", [])}
         links = 0
         for filled in record.get("filled", []):
             await _unknown_back(ctx, filled["placeholder"])
@@ -1093,9 +1177,14 @@ async def take_back_changes(
                 stories += await asyncio.to_thread(_story_back, ctx, item)
         photos = 0
         for item in reversed(record.get("photos", [])):
-            photos += await _photo_back(ctx, item)
+            async with folder_lock(str(item["person"])):
+                photos += await _photo_back(ctx, item)
         history.clear()  # steps before it may name what changed: none can be undone now
-    touched = {*present, *(str(item["person"]) for item in record.get("changed", []))}
+    touched = ends | {
+        str(item["person"])
+        for what in ("changed", "stories", "photos")
+        for item in record.get(what, [])
+    }
     await refresh_snapshots(ctx, touched - set(people))
     return ImportTakenBack(
         moved=len(present),
